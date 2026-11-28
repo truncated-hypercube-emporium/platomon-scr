@@ -54,8 +54,9 @@ pub const MAX_SOLIDS: usize = 32;
 const GROUP: u32 = 8;
 
 /// Storage buffers: frame, solids, planes, cells, palette, pixels, overlay,
-/// the floor pattern's items, the halo's lines, the last traced picture.
-const BUFFERS: usize = 10;
+/// the floor pattern's items, the halo's lines, the last traced picture,
+/// the dynamic lights, the text stream's tints.
+const BUFFERS: usize = 12;
 const B_FRAME: usize = 0;
 const B_SOLIDS: usize = 1;
 const B_PLANES: usize = 2;
@@ -66,6 +67,8 @@ const B_OVERLAY: usize = 6;
 const B_WAVES: usize = 7;
 const B_HALO: usize = 8;
 const B_TRACED: usize = 9;
+const B_LIGHTS: usize = 10;
+const B_TINTS: usize = 11;
 
 /// Whether the GPU can render `scene` (otherwise the CPU does).
 pub fn supports(scene: &Scene) -> bool {
@@ -100,6 +103,8 @@ struct FrameData {
     ov_off: [u32; 4],
     pat: [f32; 4],
     halo: [f32; 4],
+    /// dynamic lights, unused x3
+    dyn_lights: [u32; 4],
 }
 
 
@@ -221,6 +226,8 @@ pub struct GpuRenderer {
     glyphs: Vec<u8>,
     depth: Vec<f32>,
     ids: Vec<u8>,
+    /// Per cell the dynamic lights' tint (empty without them).
+    tint: Vec<u32>,
     proj: Option<Projection>,
 }
 
@@ -393,6 +400,7 @@ impl GpuRenderer {
                 glyphs: Vec::new(),
                 depth: Vec::new(),
                 ids: Vec::new(),
+                tint: Vec::new(),
                 proj: None,
             };
             me.ensure(B_FRAME, size_of::<FrameData>() as u64)?;
@@ -405,6 +413,8 @@ impl GpuRenderer {
             me.ensure(B_WAVES, 16)?;
             me.ensure(B_HALO, 16)?;
             me.ensure(B_TRACED, 16)?;
+            me.ensure(B_LIGHTS, (crate::scene::lights::MAX_DYN_LIGHTS * 32) as u64)?;
+            me.ensure(B_TINTS, 16)?;
             Ok(me)
         }
     }
@@ -537,6 +547,7 @@ impl GpuRenderer {
         if solids.is_empty() {
             solids.push(SolidData::default());
         }
+        let presenting_out = out.is_some();
         let (pix, pix2, pix3, colors) = match out {
             Some(o) => pixel_fields(&o, 2),
             None => ([0; 4], [0; 4], [0; 4], &[][..]),
@@ -569,7 +580,21 @@ impl GpuRenderer {
             ov_off: out.map_or([0; 4], |o| o.ov_off),
             pat,
             halo: out.map_or([0.0; 4], |o| o.halo),
+            dyn_lights: [scene.dyn_lights.len() as u32, 0, 0, 0],
         };
+        // dynamic lights: centre, radius; colour, emission
+        let lights: Vec<[f32; 4]> = scene
+            .dyn_lights
+            .lights
+            .iter()
+            .flat_map(|l| [v4(l.center, l.radius), [l.color[0], l.color[1], l.color[2], l.emission]])
+            .collect();
+        if !lights.is_empty() {
+            self.ensure(B_LIGHTS, std::mem::size_of_val(&lights[..]) as u64)?;
+            self.upload(B_LIGHTS, &lights);
+        }
+        let tints = !presenting_out && !lights.is_empty();
+        self.ensure(B_TINTS, if tints { (w * h * 4) as u64 } else { 16 })?;
         if !items.is_empty() {
             self.ensure(B_WAVES, std::mem::size_of_val(&items[..]) as u64)?;
             self.upload(B_WAVES, &items);
@@ -672,6 +697,12 @@ impl GpuRenderer {
         self.glyphs.extend(cells.iter().map(|c| (c[0] & 0xff) as u8));
         self.ids.extend(cells.iter().map(|c| ((c[0] >> 8) & 0xff) as u8));
         self.depth.extend(cells.iter().map(|c| f32::from_bits(c[1])));
+        self.tint.clear();
+        if !scene.dyn_lights.is_empty() {
+            // SAFETY: the shader wrote `n` tints (the buffer was sized for
+            // them); visible after the same wait and barrier.
+            self.tint.extend_from_slice(unsafe { std::slice::from_raw_parts(self.bufs[B_TINTS].ptr as *const u32, n) });
+        }
         Ok(())
     }
 
@@ -978,7 +1009,7 @@ impl GpuRenderer {
     /// The last text-stream frame: luminance, glyph levels and the
     /// overlays' depth and ids.
     pub fn view(&self) -> Option<FrameView<'_>> {
-        Some(FrameView { radiance: &[], lum: Some(&self.lum), glyphs: Some(&self.glyphs), depth: &self.depth, ids: &self.ids, proj: self.proj? })
+        Some(FrameView { radiance: &[], lum: Some(&self.lum), glyphs: Some(&self.glyphs), depth: &self.depth, ids: &self.ids, tint: &self.tint, proj: self.proj? })
     }
 }
 
@@ -1057,6 +1088,37 @@ mod tests {
                 assert!((lv as i32 - ((l * ramp as f32) as i32).min(ramp as i32 - 1)).abs() <= 1);
             }
         }
+    }
+
+    #[test]
+    fn dynamic_lights_match_cpu() {
+        let mut g = match GpuRenderer::new() {
+            Ok(g) => g,
+            Err(e) => return eprintln!("no GPU here ({e}): skipped"),
+        };
+        let mut scene = Scene::demo(&AnimParams::default());
+        scene.set_dynamic_lights(6, crate::scene::lights::LightMotion::Orbit, &[0xff2000, 0x00ff40, 0x3060ff], 5);
+        scene.dyn_lights.advance(3.0);
+        let (w, h) = (96, 36);
+        let rs = RenderSettings { spp: 64, ..RenderSettings::default() };
+        g.render(&scene, w, h, &rs, 1.0, 16).unwrap();
+        let gv = g.view().unwrap();
+        let mut cpu = Renderer::new();
+        cpu.render(&scene, w, h, &rs);
+        let cv = cpu.view().unwrap();
+        assert_eq!((gv.tint.len(), cv.tint.len()), (w * h, w * h));
+        let mut cl = Vec::new();
+        crate::ascii::tone_buffer(cv.radiance, 1.0, &mut cl);
+        let gl = gv.lum.unwrap();
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        assert!((mean(gl) - mean(&cl)).abs() < 0.01, "mean {} vs {}", mean(gl), mean(&cl));
+        // the same cells tinted, by about as much
+        let weight = |t: &[u32]| t.iter().map(|&x| (x >> 24) as f32 / 255.0).sum::<f32>() / t.len() as f32;
+        let (wg, wc) = (weight(gv.tint), weight(cv.tint));
+        assert!(wc > 0.02 && (wg - wc).abs() < 0.2 * wc, "tint weight GPU {wg} vs CPU {wc}");
+        let lit = |t: &[u32]| t.iter().filter(|&&x| x >> 24 > 20).count();
+        let (a, b) = (lit(gv.tint) as f32, lit(cv.tint) as f32);
+        assert!((a - b).abs() < 0.1 * b.max(1.0), "tinted cells GPU {a} vs CPU {b}");
     }
 
     #[test]

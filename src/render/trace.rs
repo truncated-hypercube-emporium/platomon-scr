@@ -184,15 +184,71 @@ fn direct_light(scene: &Scene, p: Vec3A, n: Vec3A, rng: &mut fastrand::Rng, s: &
     l.emission * ndl * 2.0 * (1.0 - cos_max)
 }
 
+/// The dynamic lights' part of a camera ray's radiance: per colour
+/// channel (each light's share times its colour) and in all (`[3]`).
+pub type Tint = [f32; 4];
+
+/// Distance along the ray to the nearest dynamic light, and which.
+#[inline]
+fn dyn_light_hit(scene: &Scene, ro: Vec3A, rd: Vec3A) -> Option<(f32, usize)> {
+    let mut best: Option<(f32, usize)> = None;
+    for (i, l) in scene.dyn_lights.lights.iter().enumerate() {
+        let oc = ro - l.center;
+        let b = oc.dot(rd);
+        let disc = b * b - (oc.length_squared() - l.radius * l.radius);
+        if disc < 0.0 {
+            continue;
+        }
+        let t = -b - disc.sqrt();
+        if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
+            best = Some((t, i));
+        }
+    }
+    best
+}
+
+/// The dynamic lights at `p` (normal `n`), times `albedo`: each sampled
+/// over its sphere with a shadow ray (soft shadows), added up in all and
+/// per colour channel.
+#[inline]
+fn dyn_direct(scene: &Scene, p: Vec3A, n: Vec3A, albedo: f32, rng: &mut fastrand::Rng, s: &TraceSettings) -> Tint {
+    let mut out = [0.0f32; 4];
+    for l in &scene.dyn_lights.lights {
+        let to_c = l.center - p;
+        let d2 = to_c.length_squared();
+        let d = d2.sqrt();
+        if d <= l.radius {
+            continue;
+        }
+        let w = to_c / d;
+        let cos_max = (1.0 - (l.radius * l.radius / d2).min(1.0)).sqrt();
+        let cos_t = 1.0 - rng.f32() * (1.0 - cos_max);
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let (sp, cp) = sin_cos_table()[lut_index(rng)];
+        let (t, b) = onb(w);
+        let dir = t * (cp * sin_t) + b * (sp * sin_t) + w * cos_t;
+        let ndl = n.dot(dir);
+        if ndl <= 0.0 || march_solids_in(scene, p, dir, 0.0, d - l.radius, s.max_steps, ALL_SOLIDS).is_some() {
+            continue;
+        }
+        let e = albedo * l.emission * ndl * 2.0 * (1.0 - cos_max);
+        for k in 0..3 {
+            out[k] += e * l.color[k];
+        }
+        out[3] += e;
+    }
+    out
+}
+
 /// Radiance along one camera ray.
 pub fn radiance(scene: &Scene, ro: Vec3A, rd: Vec3A, rng: &mut fastrand::Rng, s: &TraceSettings) -> f32 {
     radiance_primary(scene, ro, rd, rng, s, ALL_SOLIDS, None).0
 }
 
 /// Radiance along one camera ray, plus the primary hit (`None` when the ray
-/// escapes or sees the light first). `primary_solids`: the solids the camera
-/// ray can possibly hit (from the screen-tile table; [`ALL_SOLIDS`] if
-/// unknown).
+/// escapes or sees the light first) and the dynamic lights' part of it.
+/// `primary_solids`: the solids the camera ray can possibly hit (from the
+/// screen-tile table; [`ALL_SOLIDS`] if unknown).
 pub fn radiance_primary(
     scene: &Scene,
     mut ro: Vec3A,
@@ -201,11 +257,13 @@ pub fn radiance_primary(
     s: &TraceSettings,
     primary_solids: u64,
     shadows: Option<&ShadowGrid>,
-) -> (f32, Option<Hit>) {
+) -> (f32, Option<Hit>, Tint) {
     let (ro0, rd0) = (ro, rd);
     let mut acc = 0.0f32;
     let mut throughput = 1.0f32;
     let mut primary = None;
+    let mut tint: Tint = [0.0; 4];
+    let dyn_on = !scene.dyn_lights.is_empty();
 
     for depth in 0..=s.bounces {
         let allowed = if depth == 0 { primary_solids } else { ALL_SOLIDS };
@@ -215,7 +273,15 @@ pub fn radiance_primary(
             if let Some(tl) = light_hit(scene, ro, rd)
                 && hit.is_none_or(|h| tl < h.t)
             {
-                return (scene.light.emission, None);
+                return (scene.light.emission, None, tint);
+            }
+            // a dynamic light in front of everything: its glow, in its colour
+            if dyn_on
+                && let Some((tl, i)) = dyn_light_hit(scene, ro, rd)
+                && hit.is_none_or(|h| tl < h.t)
+            {
+                let l = &scene.dyn_lights.lights[i];
+                return (l.emission, None, [l.emission * l.color[0], l.emission * l.color[1], l.emission * l.color[2], l.emission]);
             }
             primary = hit;
         }
@@ -242,6 +308,11 @@ pub fn radiance_primary(
             _ => ALL_SOLIDS,
         };
         acc += throughput * albedo * direct_light(scene, origin, n, rng, s, occluders);
+        // the dynamic lights: on what the camera sees first only
+        if depth == 0 && dyn_on {
+            tint = dyn_direct(scene, origin, n, albedo, rng, s);
+            acc += tint[3];
+        }
 
         if depth == s.bounces {
             // Truncated path: approximate the remaining sky light.
@@ -259,14 +330,47 @@ pub fn radiance_primary(
         if k > 0.0 {
             let k = k * k * (3.0 - 2.0 * k);
             acc += (scene.background - acc) * k;
+            tint = tint.map(|v| v * (1.0 - k));
         }
     }
-    (acc, primary)
+    (acc, primary, tint)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_lights_light_and_tint_what_the_camera_sees() {
+        use crate::render::{RenderSettings, Renderer};
+        use crate::scene::lights::LightMotion;
+        use crate::scene::{AnimParams, Scene};
+        let rs = RenderSettings { spp: 16, ..RenderSettings::default() };
+        let (w, h) = (80, 30);
+        let mut flat = Scene::demo(&AnimParams::default());
+        let mut lit = flat.clone();
+        lit.set_dynamic_lights(4, LightMotion::Random, &[0xff0000], 2);
+        let mut r = Renderer::new();
+        r.render(&flat, w, h, &rs);
+        assert!(r.view().unwrap().tint.is_empty(), "no lights, no tint");
+        let before: f32 = r.view().unwrap().radiance.iter().sum();
+        r.render(&lit, w, h, &rs);
+        let v = r.view().unwrap();
+        let after: f32 = v.radiance.iter().sum();
+        assert!(after > before * 1.02, "more light: {before} -> {after}");
+        let tinted: Vec<u32> = v.tint.iter().copied().filter(|&t| t != 0).collect();
+        assert!(tinted.len() > w * h / 10, "much of the picture tinted: {}", tinted.len());
+        assert!(tinted.iter().all(|&t| t & 0xffffff == 0xff0000), "red lights tint red");
+        // a light the camera looks straight at glows its full emission
+        flat.set_dynamic_lights(1, LightMotion::Orbit, &[0x00ff00], 1);
+        let c = flat.dyn_lights.lights[0].center;
+        let cam = flat.camera.pos;
+        let mut rng = fastrand::Rng::with_seed(1);
+        let (l, hit, t) = radiance_primary(&flat, cam, (c - cam).normalize(), &mut rng, &TraceSettings::default(), ALL_SOLIDS, None);
+        if hit.is_none() && l == crate::scene::lights::DYN_EMISSION {
+            assert_eq!(t, [0.0, l, 0.0, l]);
+        }
+    }
 
     #[test]
     fn far_ground_matches_the_sampled_average() {

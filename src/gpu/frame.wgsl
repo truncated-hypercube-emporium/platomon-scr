@@ -58,6 +58,8 @@ struct Frame {
     // the sound halo over discrete pixels: brightness, half the line's
     // width (pixels), solids with a halo, on (overlay.rs: halo_lines)
     halo: vec4<f32>,
+    // dynamic lights (src/scene/lights.rs), unused x3
+    dyn_lights: vec4<u32>,
 }
 
 struct Solid {
@@ -98,6 +100,10 @@ struct Solid {
 // the last traced discrete pixels, before the halo: colour (0xRRGGBB, the
 // solid hit in the top byte), depth bits; halo-only frames redraw from it
 @group(0) @binding(9) var<storage, read_write> traced: array<vec2<u32>>;
+// the dynamic lights: per light centre xyz, radius; colour rgb, emission
+@group(0) @binding(10) var<storage, read> dyn_lights: array<vec4<f32>>;
+// the text stream's per-cell tint from them (color.rs: pack_tint)
+@group(0) @binding(11) var<storage, read_write> tints: array<u32>;
 
 const INF: f32 = 3.4e38;
 const TAU: f32 = 6.2831853;
@@ -689,9 +695,59 @@ fn far_ground_radiance(p: vec3<f32>, albedo: f32) -> f32 {
     return albedo * (frame.shade.x * ndl * 2.0 * (1.0 - cos_max) + frame.shade.y * AMBIENT_OCCLUSION);
 }
 
+// The dynamic lights at p (normal n), times albedo (trace.rs: dyn_direct):
+// per colour channel and in all (w).
+fn dyn_direct(p: vec3<f32>, n: vec3<f32>, albedo: f32) -> vec4<f32> {
+    var out = vec4<f32>(0.0);
+    for (var i = 0u; i < frame.dyn_lights.x; i++) {
+        let lc = dyn_lights[i * 2u];
+        let col = dyn_lights[i * 2u + 1u];
+        let to_c = lc.xyz - p;
+        let d2 = dot(to_c, to_c);
+        let d = sqrt(d2);
+        if d <= lc.w {
+            continue;
+        }
+        let w = to_c / d;
+        let cos_max = sqrt(1.0 - min(lc.w * lc.w / d2, 1.0));
+        let cos_t = 1.0 - rnd() * (1.0 - cos_max);
+        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+        let ph = TAU * rnd();
+        let dir = onb_t(w) * (cos(ph) * sin_t) + onb_b(w) * (sin(ph) * sin_t) + w * cos_t;
+        let ndl = dot(n, dir);
+        if ndl <= 0.0 || march_solids(p, dir, 0.0, d - lc.w).ok {
+            continue;
+        }
+        let e = albedo * col.w * ndl * 2.0 * (1.0 - cos_max);
+        out += vec4<f32>(col.xyz * e, e);
+    }
+    return out;
+}
+
+// The nearest dynamic light along the ray: distance (INF: none), and which.
+fn dyn_light_hit(ro: vec3<f32>, rd: vec3<f32>) -> vec2<f32> {
+    var best = vec2<f32>(INF, 0.0);
+    for (var i = 0u; i < frame.dyn_lights.x; i++) {
+        let lc = dyn_lights[i * 2u];
+        let oc = ro - lc.xyz;
+        let b = dot(oc, rd);
+        let disc = b * b - (dot(oc, oc) - lc.w * lc.w);
+        if disc < 0.0 {
+            continue;
+        }
+        let t = -b - sqrt(disc);
+        if t > 0.0 && t < best.x {
+            best = vec2<f32>(t, f32(i));
+        }
+    }
+    return best;
+}
+
 struct Sample {
     l: f32,
     primary: Hit,
+    // the dynamic lights' part: per channel, in all
+    tint: vec4<f32>,
 }
 
 fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> Sample {
@@ -700,13 +756,21 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> Sample {
     var acc = 0.0;
     var throughput = 1.0;
     var primary = MISS;
+    var tint = vec4<f32>(0.0);
     let bounces = frame.dims.w;
     for (var depth = 0u; depth <= bounces; depth++) {
         let h = march(ro, rd);
         if depth == 0u {
             let tl = light_hit(ro, rd);
             if tl < INF && (!h.ok || tl < h.t) {
-                return Sample(frame.shade.x, MISS);
+                return Sample(frame.shade.x, MISS, tint);
+            }
+            if frame.dyn_lights.x > 0u {
+                let dl = dyn_light_hit(ro, rd);
+                if dl.x < INF && (!h.ok || dl.x < h.t) {
+                    let col = dyn_lights[u32(dl.y) * 2u + 1u];
+                    return Sample(col.w, MISS, vec4<f32>(col.xyz * col.w, col.w));
+                }
             }
             primary = h;
         }
@@ -728,6 +792,10 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> Sample {
         let n = normal(h.id, p);
         let origin = p + n * RAY_OFFSET;
         acc += throughput * albedo * direct_light(origin, n);
+        if depth == 0u && frame.dyn_lights.x > 0u {
+            tint = dyn_direct(origin, n, albedo);
+            acc += tint.w;
+        }
         if depth == bounces {
             acc += throughput * albedo * frame.shade.y * AMBIENT_OCCLUSION;
             break;
@@ -747,9 +815,10 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> Sample {
         if k > 0.0 {
             k = k * k * (3.0 - 2.0 * k);
             acc += (frame.shade.z - acc) * k;
+            tint *= 1.0 - k;
         }
     }
-    return Sample(acc, primary);
+    return Sample(acc, primary, tint);
 }
 
 // ------------------------------------------------------------------ one cell
@@ -784,7 +853,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             if ix >= 0 && iy >= 0 && ix < i32(frame.dims.x) && iy < i32(frame.dims.y) {
                 let c = trace_cell(u32(ix), u32(iy));
-                colour = pixel_color(c.lum, c.id, max(frame.misc.w, 1u));
+                colour = pixel_color(c.lum, c.id, max(frame.misc.w, 1u), c.tint);
                 id = c.id;
                 depth = c.depth;
             }
@@ -808,12 +877,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         depth_bits = bitcast<u32>(c.depth);
     }
     cells[gid.y * w + gid.x] = vec2<u32>(level | (c.id << 8u) | (lum16 << 16u), depth_bits);
+    if frame.dyn_lights.x > 0u {
+        tints[gid.y * w + gid.x] = c.tint;
+    }
 }
 
 struct Traced {
     lum: f32,
     depth: f32,
     id: u32,
+    // packed (color.rs: pack_tint)
+    tint: u32,
+}
+
+// The dynamic lights' part of a cell's light, packed (color.rs: pack_tint).
+fn pack_tint(t: vec4<f32>, total: f32) -> u32 {
+    if !(t.w > 0.0 && total > 0.0) {
+        return 0u;
+    }
+    let w = clamp(t.w / total, 0.0, 1.0);
+    let m = max(t.x, max(t.y, t.z));
+    if !(m > 0.0) {
+        return 0u;
+    }
+    let c = clamp(t.xyz / m, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5;
+    return (u32(w * 255.0 + 0.5) << 24u) | (u32(c.x) << 16u) | (u32(c.y) << 8u) | u32(c.z);
 }
 
 // Cell (or pixel) (gx, gy): its display luminance (Reinhard + gamma 2.2)
@@ -822,6 +910,7 @@ fn trace_cell(gx: u32, gy: u32) -> Traced {
     rng = hash((gy * frame.dims.x + gx) ^ hash(frame.misc.z));
     let spp = max(frame.dims.z, 1u);
     var sum = 0.0;
+    var tsum = vec4<f32>(0.0);
     var depth = INF;
     var id = NO_HIT;
     for (var s = 0u; s < spp; s++) {
@@ -842,13 +931,14 @@ fn trace_cell(gx: u32, gy: u32) -> Traced {
             id = smp.primary.id;
         }
         sum += smp.l;
+        tsum += smp.tint;
     }
     let x = max(sum / f32(spp) * frame.shade.w, 0.0);
     var lum = pow(x / (1.0 + x), 1.0 / 2.2);
     if !(lum >= 0.0) {
         lum = 0.0;
     }
-    return Traced(min(lum, 1.0), depth, id);
+    return Traced(min(lum, 1.0), depth, id, pack_tint(tsum, sum));
 }
 
 // Picture pixel centre (px, py), showing `colour` (solid `id` at `depth`):
@@ -898,7 +988,7 @@ fn with_halo(px: f32, py: f32, colour: u32, id: u32, depth: f32) -> u32 {
     var hc = 0u;
     if info.z == NONE {
         // the colour under it, at the halo's brightness
-        hc = pixel_color(lum, id, max(frame.misc.w, 1u));
+        hc = pixel_color(lum, id, max(frame.misc.w, 1u), 0u);
     } else {
         hc = pack_rgb(f32((info.z >> 16u) & 0xffu) * lum, f32((info.z >> 8u) & 0xffu) * lum, f32(info.z & 0xffu) * lum);
     }
@@ -953,9 +1043,23 @@ fn pick(first: u32, count: u32, l: f32) -> u32 {
     return palette[first + min(u32(l * f32(count)), count - 1u)];
 }
 
-// A discrete pixel's colour (PixelPalette::color): its glyph's ink, scaled
-// by its luminance.
-fn pixel_color(l: f32, id: u32, ramp_len: u32) -> u32 {
+// `base` (0xRRGGBB) moved toward a packed tint by its weight, at base's own
+// brightness (color.rs: tinted).
+fn tinted(base: u32, tint: u32) -> u32 {
+    let w = f32(tint >> 24u) / 255.0;
+    if w <= 0.0 {
+        return base;
+    }
+    let b = vec3<f32>(f32((base >> 16u) & 0xffu), f32((base >> 8u) & 0xffu), f32(base & 0xffu));
+    let v = max(b.x, max(b.y, b.z)) / 255.0;
+    let t = vec3<f32>(f32((tint >> 16u) & 0xffu), f32((tint >> 8u) & 0xffu), f32(tint & 0xffu)) * v;
+    let m = clamp(b + (t - b) * w, vec3<f32>(0.0), vec3<f32>(255.0)) + 0.5;
+    return (u32(m.x) << 16u) | (u32(m.y) << 8u) | u32(m.z);
+}
+
+// A discrete pixel's colour (PixelPalette::color): its glyph's ink, its hue
+// moved toward the dynamic lights' (tint), scaled by its luminance.
+fn pixel_color(l: f32, id: u32, ramp_len: u32, tint: u32) -> u32 {
     let flags = frame.pix.w;
     let n_bg = frame.pix.y;
     let n_solid = frame.pix.z;
@@ -973,6 +1077,7 @@ fn pixel_color(l: f32, id: u32, ramp_len: u32) -> u32 {
     if c == NONE {
         c = frame.pix2.x;
     }
+    c = tinted(c & 0x00ffffffu, tint);
     let r = u32(f32((c >> 16u) & 0xffu) * l + 0.5);
     let g = u32(f32((c >> 8u) & 0xffu) * l + 0.5);
     let b = u32(f32(c & 0xffu) * l + 0.5);

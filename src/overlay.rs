@@ -1552,10 +1552,10 @@ pub struct HaloUpdate<'a> {
 /// Colour of one cell with luminance `l`, as [`Overlays::colorize`] gives it.
 fn cell_color(cm: &ColorMap, frame: &FrameView<'_>, ramp: &Ramp, levels: &[f32], n_solids: usize, i: usize, l: f32) -> u32 {
     let id = frame.ids.get(i).copied().unwrap_or(crate::render::NO_HIT) as usize;
-    if id < n_solids {
-        cm.solid_color(levels.get(id).copied(), l, ramp.level(l), ramp.len())
-    } else {
-        cm.bg_color(l)
+    let c = if id < n_solids { cm.solid_color(levels.get(id).copied(), l, ramp.level(l), ramp.len()) } else { cm.bg_color(l) };
+    match frame.tint.get(i) {
+        Some(&t) if t != 0 => color::tinted(c, t),
+        _ => c,
     }
 }
 
@@ -1822,7 +1822,10 @@ impl Overlays {
             } else {
                 pick(solid_lum, l)
             };
-            self.colors.push(c);
+            self.colors.push(match frame.tint.get(i) {
+                Some(&t) if t != 0 => color::tinted(c, t),
+                _ => c,
+            });
         }
     }
 
@@ -2102,9 +2105,10 @@ impl PixelPalette {
     }
 
     /// The colour of a pixel of luminance `l` showing solid `id` (one of
-    /// `n_solids`, or the floor / sky beyond).
+    /// `n_solids`, or the floor / sky beyond), its hue moved toward the
+    /// dynamic lights' by `tint` ([`color::pack_tint`]; 0 = none).
     #[inline]
-    pub fn color(&self, l: f32, id: usize, n_solids: usize) -> u32 {
+    pub fn color(&self, l: f32, id: usize, n_solids: usize, tint: u32) -> u32 {
         let l = if l.is_finite() { l.clamp(0.0, 1.0) } else { 0.0 };
         let pick = |pal: &[u32]| match pal.len() {
             0 => color::NONE,
@@ -2121,6 +2125,7 @@ impl PixelPalette {
             pick(&self.colors[self.n_bg..self.n_bg + self.n_solid])
         };
         let c = if c == color::NONE { self.ink } else { c & 0x00ff_ffff };
+        let c = if tint != 0 { color::tinted(c, tint) } else { c };
         let ch = |s: u32| (((c >> s) & 0xff) as f32 * l + 0.5) as u32;
         (ch(16) << 16) | (ch(8) << 8) | ch(0)
     }
@@ -2140,7 +2145,7 @@ pub fn pixel_colors(frame: &FrameView<'_>, exposure: f32, palette: &PixelPalette
     out.clear();
     out.extend(lum.iter().enumerate().map(|(i, &l)| {
         let id = frame.ids.get(i).copied().unwrap_or(crate::render::NO_HIT) as usize;
-        palette.color(l, id, n_solids)
+        palette.color(l, id, n_solids, frame.tint.get(i).copied().unwrap_or(0))
     }));
 }
 /// Cell `i`'s ramp level: from the renderer's text stream (glyph levels,

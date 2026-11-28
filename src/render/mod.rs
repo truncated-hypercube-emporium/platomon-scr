@@ -104,6 +104,9 @@ pub struct FrameView<'a> {
     pub glyphs: Option<&'a [u8]>,
     pub depth: &'a [f32],
     pub ids: &'a [u8],
+    /// Per cell, how the dynamic lights tint it ([`crate::color::pack_tint`]);
+    /// empty without dynamic lights.
+    pub tint: &'a [u32],
     pub proj: Projection,
 }
 
@@ -113,6 +116,7 @@ pub struct Renderer {
     buf: Vec<f32>,
     depth: Vec<f32>,
     ids: Vec<u8>,
+    tint: Vec<u32>,
     proj: Option<Projection>,
     frame: u64,
     /// Per-frame lookup tables ([`lut`]): solids per screen tile, and solids
@@ -153,29 +157,44 @@ impl Renderer {
         let tiles = &self.tiles;
         self.shadows.build(scene);
         let shadows = &self.shadows;
+        let tinted = !scene.dyn_lights.is_empty();
+        self.tint.clear();
+        if tinted {
+            self.tint.resize(w * h, 0);
+        }
+        // (an empty tint buffer gives every row an empty chunk)
+        let tint_rows: Vec<&mut [u32]> = if tinted { self.tint.chunks_mut(w).collect() } else { (0..h).map(|_| &mut [][..]).collect() };
 
         self.buf
             .par_chunks_mut(w)
             .zip(self.depth.par_chunks_mut(w))
             .zip(self.ids.par_chunks_mut(w))
+            .zip(tint_rows)
             .enumerate()
-            .for_each(|(y, ((row, drow), irow))| {
+            .for_each(|(y, (((row, drow), irow), trow))| {
                 let mut rng = fastrand::Rng::with_seed(seed(frame, y));
                 let tile_row = &tiles[(y / TILE) * tx..(y / TILE + 1) * tx];
                 for (x, out) in row.iter_mut().enumerate() {
                     let allowed = tile_row[x / TILE];
                     let mut sum = 0.0;
+                    let mut tsum = [0.0f32; 4];
                     for s in 0..spp {
                         // First sample through the pixel centre, which also fills the G-buffer.
                         let (jx, jy) = if s == 0 { (0.5, 0.5) } else { (rng.f32(), rng.f32()) };
                         let rd = proj.ray(x as f32 + jx, y as f32 + jy);
-                        let (l, hit) = trace::radiance_primary(scene, origin, rd, &mut rng, &ts, allowed, Some(shadows));
+                        let (l, hit, t) = trace::radiance_primary(scene, origin, rd, &mut rng, &ts, allowed, Some(shadows));
                         if s == 0 {
                             (drow[x], irow[x]) = hit.map_or((f32::INFINITY, NO_HIT), |h| (h.t, h.id));
                         }
                         sum += l;
+                        for k in 0..4 {
+                            tsum[k] += t[k];
+                        }
                     }
                     *out = sum * inv_spp;
+                    if let Some(slot) = trow.get_mut(x) {
+                        *slot = crate::color::pack_tint(tsum, sum);
+                    }
                 }
             });
         &self.buf
@@ -183,7 +202,7 @@ impl Renderer {
 
     /// The last rendered frame with its G-buffer.
     pub fn view(&self) -> Option<FrameView<'_>> {
-        Some(FrameView { radiance: &self.buf, lum: None, glyphs: None, depth: &self.depth, ids: &self.ids, proj: self.proj? })
+        Some(FrameView { radiance: &self.buf, lum: None, glyphs: None, depth: &self.depth, ids: &self.ids, tint: &self.tint, proj: self.proj? })
     }
 }
 

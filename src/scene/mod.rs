@@ -3,8 +3,10 @@
 
 pub mod camera;
 pub mod ground;
+pub mod lights;
 pub mod orbit;
 pub mod sdf;
+pub mod solar;
 
 use glam::{Mat3A, Vec2, Vec3A};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,8 @@ pub use camera::{Camera, CameraParams, CameraRig};
 pub use ground::{Ground, GroundParams, GroundShade, Pattern, PatternShape};
 pub use orbit::{OrbitCenter, OrbitParams, Orbits};
 use sdf::{Polyhedron, SolidKind, inverse_rotation};
+use lights::sun_light;
+use solar::Solar;
 pub use sdf::MAX_AXES;
 
 /// Circumradius of every solid at scale 1.
@@ -295,10 +299,13 @@ pub enum Layout {
     /// One solid in the centre, the others on orbits of different sizes
     /// around it ([`orbit`]).
     Orbit,
+    /// A solar system: the largest solid in the centre, planets round it,
+    /// moons round the planets ([`solar`]).
+    Solar,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 5] = [Layout::Rings, Layout::Sphere, Layout::Line, Layout::Stack, Layout::Orbit];
+    pub const ALL: [Layout; 6] = [Layout::Rings, Layout::Sphere, Layout::Line, Layout::Stack, Layout::Orbit, Layout::Solar];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -307,6 +314,7 @@ impl Layout {
             Layout::Line => "line",
             Layout::Stack => "stack",
             Layout::Orbit => "orbit",
+            Layout::Solar => "solar",
         }
     }
 }
@@ -320,7 +328,8 @@ impl std::str::FromStr for Layout {
             "line" | "row" => Ok(Self::Line),
             "stack" | "column" | "tower" => Ok(Self::Stack),
             "orbit" | "orbits" => Ok(Self::Orbit),
-            _ => Err(format!("unknown layout '{s}' (rings|sphere|line|stack|orbit)")),
+            "solar" | "solar-system" | "planets" => Ok(Self::Solar),
+            _ => Err(format!("unknown layout '{s}' (rings|sphere|line|stack|orbit|solar)")),
         }
     }
 }
@@ -383,6 +392,9 @@ pub struct Arrangement {
     /// largest halo clears the floor. Off, they rest just above it (the
     /// solids never touch it, but a large halo can dip into it).
     pub halo_clearance: bool,
+    /// Solar layout: a glowing sun light in the centre instead of the
+    /// largest solid (every solid then orbits).
+    pub sun: bool,
 }
 
 /// How far below a solid's centre the lowest thing to keep off the floor
@@ -403,6 +415,7 @@ impl Default for Arrangement {
             orbit: OrbitParams::default(),
             center_slot: None,
             halo_clearance: true,
+            sun: false,
         }
     }
 }
@@ -446,6 +459,9 @@ fn nearest_factors(k: f32, pos: &[Vec3A]) -> Vec<f32> {
         })
         .collect()
 }
+
+/// With a sun light, the scene's main light keeps this share of its radiance.
+const SUN_MAIN_LIGHT: f32 = 0.5;
 
 /// Camera distance multiplier for the sphere layout.
 const SPHERE_FRAMING: f32 = 1.45;
@@ -498,10 +514,14 @@ pub struct Scene {
     challenger: Option<(usize, f32)>,
     /// Orbit layout: the orbits (`ring_pos` follows them every frame).
     pub orbits: Option<Orbits>,
+    /// Solar layout: the system (`ring_pos` follows it every frame).
+    pub solar: Option<Solar>,
     /// Distance scaling factor, -2..=2 (0 = off).
     distance_scale: f32,
     /// Per solid: its size multiplier from distance scaling.
     pub size_factor: Vec<f32>,
+    /// The dynamic lights (none unless [`Scene::set_dynamic_lights`]).
+    pub dyn_lights: lights::DynLights,
 }
 
 impl Scene {
@@ -526,7 +546,10 @@ impl Scene {
         let max_r = BASE_RADIUS * anim.max_scale.max(anim.min_scale);
         let (reach_k, gap) = floor_reach(arr.halo_clearance);
         let float_z = max_r * reach_k + gap;
-        let k_dist = clamp_distance_scale(arr.distance_scale);
+        // (the solar system keeps every solid its own size: its rings are
+        // spaced for that)
+        let k_dist = if layout == Layout::Solar { 0.0 } else { clamp_distance_scale(arr.distance_scale) };
+        let solar = (layout == Layout::Solar).then(|| Solar::new(&order, &arr.orbit, arr.sun, SPACING * spacing, max_r, float_z, arr.seed));
         // Orbits: the centre is raised so the lowest point of any orbit
         // keeps the largest halo clear of the ground.
         // (each orbit 10% of its radius beyond the last at the standard
@@ -551,6 +574,15 @@ impl Scene {
             Layout::Orbit => {
                 let o = orbits.as_ref().expect("orbit layout has orbits");
                 (order.iter().map(|&i| o.position(i)).collect(), order.iter().map(|&i| o.index[i]).collect(), o.centre)
+            }
+            Layout::Solar => {
+                let s = solar.as_ref().expect("solar layout has a system");
+                let tier = |r: solar::Role| match r {
+                    solar::Role::Sun => 0,
+                    solar::Role::Planet(_) => 1,
+                    solar::Role::Moon { .. } => 2,
+                };
+                (order.iter().map(|&i| s.position(i)).collect(), order.iter().map(|&i| tier(s.roles()[i])).collect(), s.centre)
             }
             Layout::Rings => {
                 let (p, idx) = ring_layout_spaced(&rings, spacing);
@@ -577,7 +609,7 @@ impl Scene {
         let max_r = max_r * grow;
         let float_z = max_r * reach_k + gap;
         // (orbiting solids reach their apoapsis, wherever they start)
-        let reach = orbits.as_ref().map_or(0.0, |o| o.reach);
+        let reach = orbits.as_ref().map_or(0.0, |o| o.reach).max(solar.as_ref().map_or(0.0, |s| s.reach));
         let extent =
             ring_pos.iter().map(|p| (*p - centroid).length()).fold(reach, f32::max) + BASE_RADIUS * anim.max_scale * grow;
         // Float the solids so their largest halo clears the ground: rings
@@ -587,7 +619,7 @@ impl Scene {
         let grounded = matches!(layout, Layout::Rings | Layout::Line);
         let (mut ring_pos, mut centroid) = (ring_pos, centroid);
         match layout {
-            Layout::Orbit => {}
+            Layout::Orbit | Layout::Solar => {}
             Layout::Rings | Layout::Line => centroid.z += float_z - (max_r + HOVER),
             Layout::Sphere | Layout::Stack => {
                 let low = ring_pos.iter().map(|p| p.z).fold(f32::INFINITY, f32::min) - max_r * reach_k;
@@ -623,6 +655,10 @@ impl Scene {
                 let tilt = orbits.as_ref().map_or(0.0, |o| o.max_tilt.sin());
                 extent * (1.0 + (ORBIT_FRAMING_TILTED - 1.0) * tilt)
             }
+            Layout::Solar => {
+                let tilt = solar.as_ref().map_or(0.0, |s| s.max_tilt.sin());
+                extent * (1.0 + (ORBIT_FRAMING_TILTED - 1.0) * tilt)
+            }
             Layout::Rings | Layout::Line => extent,
         };
         let rig = CameraRig::new(cam, centroid, frame_extent);
@@ -652,11 +688,18 @@ impl Scene {
             focus: None,
             challenger: None,
             orbits,
+            solar,
             distance_scale: k_dist,
             size_factor,
+            dyn_lights: lights::DynLights::default(),
         };
         for i in 0..s.solids.len() {
             s.set_scale(i, anim.min_scale * s.size_factor[i]);
+        }
+        // a sun light in the centre: the scene's own light dims to let it lead
+        if let Some(sys) = s.solar.as_ref().filter(|sys| sys.sun_light()) {
+            s.dyn_lights.set_sun(Some(lights::sun_light(sys.centre, sys.sun_radius, 0.0)));
+            s.light.emission *= SUN_MAIN_LIGHT;
         }
         s.refresh_transforms();
         s
@@ -698,6 +741,16 @@ impl Scene {
         if let Some(s) = self.solids.get_mut(i).filter(|s| s.poly.kind() != kind) {
             s.poly = Polyhedron::new(kind).with_curvature(s.poly.curvature());
         }
+    }
+
+    /// `n` dynamic lights moving by `motion`, coloured from `colors` in
+    /// turn, ranging over the layout (out to its extent, from just above
+    /// the floor to above the highest solids). The same `seed`, the same paths.
+    pub fn set_dynamic_lights(&mut self, n: usize, motion: lights::LightMotion, colors: &[u32], seed: u64) {
+        let top = self.centroid.z + 0.5 * self.extent + self.max_radius;
+        let sun = self.dyn_lights.sun();
+        self.dyn_lights = lights::DynLights::new(n, motion, colors, seed, self.centroid, self.extent, (0.4, top.max(2.0)));
+        self.dyn_lights.set_sun(sun);
     }
 
     /// Set solid `i`'s curvature, -10 (dished faces) to +10 (a sphere).
@@ -804,6 +857,18 @@ impl Scene {
                 self.size_factor = nearest_factors(self.distance_scale, &self.ring_pos);
             }
         }
+        if let Some(s) = &mut self.solar {
+            s.advance(channels, dt);
+            for (i, p) in self.ring_pos.iter_mut().enumerate() {
+                *p = s.position(i);
+            }
+            // the sun light breathes with the system's activity
+            if s.sun_light() {
+                let live: Vec<f32> = channels.iter().filter(|c| c.available).map(|c| c.level.clamp(0.0, 1.0)).collect();
+                let a = if live.is_empty() { 0.0 } else { live.iter().sum::<f32>() / live.len() as f32 };
+                self.dyn_lights.set_sun(Some(sun_light(s.centre, s.sun_radius, a)));
+            }
+        }
         for i in 0..self.solids.len() {
             let c = channels.get(i).copied().unwrap_or_default();
             let (level, sy, sx) = if c.available { (c.level, c.spin_y, c.spin_x) } else { (0.0, 0.0, 0.0) };
@@ -829,6 +894,7 @@ impl Scene {
         }
         self.camera = self.rig.camera();
         self.ground.advance(dt);
+        self.dyn_lights.advance(dt);
     }
 }
 
@@ -999,6 +1065,34 @@ mod tests {
         assert!((s.solids[4].scale - anim.min_scale).abs() < 1e-6);
         let dyaw = (s.angles[4].1 - before.1).rem_euclid(TAU);
         assert!((dyaw - anim.idle_spin).abs() < 1e-5);
+    }
+
+    #[test]
+    fn solar_system_with_and_without_a_sun_light() {
+        let anim = AnimParams::default();
+        let slots: Vec<SlotLayout> = DEFAULT_SOLIDS.iter().map(|&solid| SlotLayout { solid, ring: None }).collect();
+        let lit = |sun| {
+            let arr = Arrangement { layout: Layout::Solar, sun, seed: 2, ..Arrangement::default() };
+            Scene::arranged(&slots, &anim, &CameraParams::default(), &arr)
+        };
+        let plain = lit(false);
+        assert!(plain.dyn_lights.sun().is_none());
+        let s = plain.solar.as_ref().unwrap();
+        let sun_slot = s.roles().iter().position(|r| *r == solar::Role::Sun).unwrap();
+        assert!((plain.solids[sun_slot].center - s.centre).length() < 1e-4, "the largest (first placed) solid in the centre");
+        let mut with = lit(true);
+        let sun = with.dyn_lights.sun().expect("a sun light");
+        assert!((with.light.emission - plain.light.emission * SUN_MAIN_LIGHT).abs() < 1e-4, "main light dimmed");
+        assert!(with.solar.as_ref().unwrap().roles().iter().all(|r| *r != solar::Role::Sun), "every solid orbits");
+        // it breathes with activity, and survives the dynamic lights being set
+        with.set_dynamic_lights(3, lights::LightMotion::Orbit, &[0xff0000], 1);
+        assert_eq!(with.dyn_lights.len(), 4);
+        with.update(&full(5), &anim, 0.1);
+        let busy = with.dyn_lights.sun().unwrap();
+        assert!(busy.radius > sun.radius && busy.emission > sun.emission, "{busy:?} vs {sun:?}");
+        for i in &with.solids {
+            assert!((i.center - busy.center).length() > busy.radius + i.scale, "no solid inside the sun");
+        }
     }
 
     #[test]

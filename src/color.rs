@@ -452,6 +452,48 @@ impl FromStr for TagColor {
     }
 }
 
+/// A cell's dynamic-light tint, packed: how much of its light the dynamic
+/// lights gave (0..=255, top byte) and their mixed colour (`0xRRGGBB`, the
+/// brightest channel full). `tint` is their light per channel and in all
+/// (`[3]`), `total` all the cell's light (both summed over its samples).
+/// 0 = no tint.
+pub fn pack_tint(tint: [f32; 4], total: f32) -> u32 {
+    if !(tint[3] > 0.0 && total > 0.0) {
+        return 0;
+    }
+    let w = (tint[3] / total).clamp(0.0, 1.0);
+    let m = tint[0].max(tint[1]).max(tint[2]);
+    if m.is_nan() || m <= 0.0 {
+        return 0;
+    }
+    let ch = |v: f32| ((v / m).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    ((w * 255.0 + 0.5) as u32) << 24 | ch(tint[0]) << 16 | ch(tint[1]) << 8 | ch(tint[2])
+}
+
+/// `base` (`0xRRGGBB`) moved toward a packed tint ([`pack_tint`]) by its
+/// weight, at `base`'s own brightness (its brightest channel), so a glyph's
+/// or pixel's brightness still follows its luminance and only its hue
+/// shifts toward the lights' colour. An uncoloured `base` ([`NONE`]) is
+/// taken as [`MONO_INK`].
+#[inline]
+pub fn tinted(base: u32, tint: u32) -> u32 {
+    let w = (tint >> 24) as f32 / 255.0;
+    if w <= 0.0 {
+        return base;
+    }
+    let base = if base == NONE { MONO_INK } else { base };
+    let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f32;
+    let v = ch(base, 16).max(ch(base, 8)).max(ch(base, 0)) / 255.0;
+    let mix = |s: u32| {
+        let t = ch(tint, s) * v;
+        ((ch(base, s) + (t - ch(base, s)) * w).clamp(0.0, 255.0) + 0.5) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Monochrome text's ink when the dynamic lights colour it anyway.
+pub const MONO_INK: u32 = 0xC0C0C0;
+
 /// Append the SGR code that sets the foreground to palette colour `c`
 /// ([`NONE`] = default).
 pub fn push_sgr(out: &mut String, c: u32) {
@@ -630,6 +672,14 @@ mod tests {
         assert_eq!(bg_gradient("ice", None, ColorBy::Lum).unwrap(), Some(ice.clone()));
         assert!(bg_gradient("plaid", None, ColorBy::Lum).is_err());
         // background only: solids uncoloured, tags pick from the background's gradient
+        // dynamic-light tints: weight and colour, applied at the base's brightness
+        assert_eq!(pack_tint([0.0; 4], 1.0), 0);
+        let t = pack_tint([2.0, 1.0, 0.0, 2.0], 4.0);
+        assert_eq!((t >> 24, t & 0xffffff), (128, 0xff8000), "half the light, orange");
+        assert_eq!(tinted(0x808080, 0), 0x808080, "no tint");
+        assert_eq!(tinted(0x404040, (255 << 24) | 0xff0000), 0x400000, "all tint: its hue at the base's brightness");
+        assert_eq!(tinted(0x808080, (128 << 24) | 0x00ff00), 0x408040, "half way to green at the same brightness");
+        assert_eq!(tinted(NONE, (255 << 24) | 0x0000ff), MONO_INK & 0xff, "uncoloured: tints the mono ink");
         let m = ColorMap::new(None, ColorBy::Lum, 32, Some(ice.clone())).unwrap();
         assert_eq!((m.solid.is_none(), m.gradient == ice), (true, true));
         assert_eq!(m.solid_color(None, 0.5, 3, 16), NONE);

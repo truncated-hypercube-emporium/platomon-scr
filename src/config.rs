@@ -9,6 +9,7 @@ use crate::clock::FpsCurve;
 use crate::color::{self, ColorBy, ColorMap, Gradient, HaloColor};
 use crate::scene::{Arrangement, DISTANCE_SCALE_RANGE, Layout, OrbitCenter, OrbitParams, Ordering, SPACING_RANGE};
 use crate::drive::{Binding, Curve, DELTA_PERIOD_RANGE, INPUTS, Input, MAX_SOLIDS};
+use crate::scene::lights::{LightMotion, MAX_DYN_LIGHTS};
 use crate::scene::sdf::CURVATURE_RANGE;
 use crate::metrics::{MetricKind, MetricSpec};
 use crate::overlay::{LEGEND_SIZE_MAX, LEGEND_SIZE_MIN, LegendParams, LegendPos, TagPlace};
@@ -240,6 +241,14 @@ pub struct Config {
     /// Draw the ground plane 8x further out, shaded cheaply (averaged, no
     /// sampling) past the normal render distance.
     pub far_ground: bool,
+    /// Dynamic lights: how many (0..=10), how they move, and their colours
+    /// (`rainbow` or another gradient preset, `white`, or `match`: the
+    /// solids' gradient).
+    pub dyn_lights: u32,
+    pub dyn_motion: LightMotion,
+    /// Solar layout: a glowing sun in the centre instead of the largest solid.
+    pub solar_sun: bool,
+    pub dyn_palette: String,
     /// Minimum floor distance: solids float so even their largest halo
     /// clears the floor (off: they rest just above it).
     pub floor_clearance: bool,
@@ -382,6 +391,10 @@ impl Default for Config {
             focus_tau: 1.5,
             auto_distance: false,
             far_ground: false,
+            dyn_lights: 0,
+            dyn_motion: LightMotion::Random,
+            solar_sun: false,
+            dyn_palette: "rainbow".into(),
             floor_clearance: true,
             tag_fixed_len: false,
             tag_place: TagPlace::Circle,
@@ -454,6 +467,20 @@ impl SlotSpec {
     pub fn drives(slots: &[SlotSpec]) -> Vec<(SolidKind, [Input; INPUTS], Curve)> {
         slots.iter().map(|s| (s.solid, s.inputs.clone(), s.curvature)).collect()
     }
+
+    /// Its curvature with its curvature input (if any) at `level` (0..=1).
+    pub fn curvature_at(&self, level: f32) -> f32 {
+        if self.inputs[4].metric.is_some() { self.curvature.at(level) } else { self.curvature.value }
+    }
+
+    /// The costliest curvature it can reach (to time the worst frame): the
+    /// most negative (dished faces trace about twice as slowly as flat or
+    /// bulging ones), else the most curved.
+    pub fn worst_curvature(&self) -> f32 {
+        let reach = [self.curvature_at(0.0), self.curvature_at(1.0)];
+        let low = reach[0].min(reach[1]);
+        if low < 0.0 { low } else { reach[0].max(reach[1]) }
+    }
 }
 
 fn finite_or(v: f32, d: f32) -> f32 {
@@ -518,6 +545,7 @@ impl Config {
         self.distance_scale = finite_or(self.distance_scale, 0.0).clamp(DISTANCE_SCALE_RANGE.0, DISTANCE_SCALE_RANGE.1);
         self.delta_period = finite_or(self.delta_period, d.delta_period).clamp(DELTA_PERIOD_RANGE.0, DELTA_PERIOD_RANGE.1);
         self.curvature = finite_or(self.curvature, 0.0).clamp(CURVATURE_RANGE.0, CURVATURE_RANGE.1);
+        self.dyn_lights = self.dyn_lights.min(MAX_DYN_LIGHTS as u32);
         let o = self.orbit_params().sanitized();
         (self.orbit_velocity, self.orbit_inclination, self.orbit_eccentricity, self.orbit_variation) =
             (o.velocity, o.inclination, o.eccentricity, o.variation);
@@ -614,6 +642,7 @@ impl Config {
             orbit: self.orbit_params(),
             center_slot,
             halo_clearance: self.floor_clearance,
+            sun: self.solar_sun,
         }
     }
 
@@ -672,7 +701,30 @@ impl Config {
             Some(if self.color_reverse { g.reversed() } else { g })
         };
         let bg = color::bg_gradient(&self.bg_color, solid.as_ref(), self.color_by)?;
-        Ok(ColorMap::new(solid, self.color_by, self.colors, bg))
+        let map = ColorMap::new(solid, self.color_by, self.colors, bg);
+        // monochrome with dynamic lights: plain ink, for them to tint
+        if map.is_none() && self.dyn_lights > 0 {
+            let ink = Gradient::from_stops(&[color::MONO_INK, color::MONO_INK]);
+            return Ok(ColorMap::new(Some(ink.clone()), ColorBy::Lum, self.colors, Some(ink)));
+        }
+        Ok(map)
+    }
+
+    /// The dynamic lights' colours, one per light: evenly along the
+    /// palette's gradient (`white`: all white; `match`: the solids'
+    /// gradient, else the rainbow).
+    pub fn dyn_light_colors(&self) -> Vec<u32> {
+        let n = self.dyn_lights.min(MAX_DYN_LIGHTS as u32) as usize;
+        let spec = self.dyn_palette.trim().to_ascii_lowercase();
+        if spec == "white" {
+            return vec![0xffffff; n];
+        }
+        let g = match spec.as_str() {
+            "match" => Gradient::parse(&self.color).ok(),
+            s => Gradient::parse(s).ok(),
+        }
+        .unwrap_or_else(|| Gradient::parse("rainbow").expect("built-in gradient"));
+        (0..n).map(|i| g.sample((i as f32 + 0.5) / n.max(1) as f32, 1.0)).collect()
     }
 
     pub fn legend_params(&self) -> LegendParams {
@@ -793,6 +845,26 @@ pub fn split_assignment(s: &str) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curvature_for_snapshots_and_the_speed_test() {
+        let cfg = Config {
+            bindings: vec![
+                "cube|cpu|cpu|cpu|off|-6".into(),
+                "cube|cpu|cpu|cpu|off|8@ram".into(),
+                "cube|cpu|cpu|cpu|off|8@ram@both".into(),
+                "cube|cpu|cpu|cpu|off|-4@ram".into(),
+                "cube|cpu".into(),
+            ],
+            curvature: 3.0,
+            ..Config::default()
+        };
+        let s = cfg.resolve_slots().unwrap();
+        let at = |l: f32| s.iter().map(|x| x.curvature_at(l)).collect::<Vec<_>>();
+        assert_eq!(at(0.5), [-6.0, 4.0, 0.0, -2.0, 3.0], "fixed, one way, both ways, one way down, the global curvature");
+        let worst: Vec<f32> = s.iter().map(SlotSpec::worst_curvature).collect();
+        assert_eq!(worst, [-6.0, 8.0, -8.0, -4.0, 3.0], "± reaches its dished end when idle");
+    }
 
     #[test]
     fn split_cpu_makes_a_solid_per_core() {

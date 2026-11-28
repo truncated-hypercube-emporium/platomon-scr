@@ -165,10 +165,25 @@ struct Cli {
     /// Extended floor: draw the ground plane 8x further out (shaded cheaply past the normal distance).
     #[arg(long)]
     far_ground: bool,
+    /// Dynamic lights: this many (0..10) small coloured lights moving among
+    /// the solids, lighting and tinting what the camera sees.
+    #[arg(long, value_name = "0..10")]
+    dyn_lights: Option<u32>,
+    /// How the dynamic lights move: random (wandering), orbit, pogo (hopping).
+    #[arg(long, value_name = "random|orbit|pogo")]
+    light_motion: Option<platomon::scene::lights::LightMotion>,
+    /// The dynamic lights' colours: rainbow or another gradient preset (see
+    /// --list gradients), white, or match (the solids' gradient).
+    #[arg(long, value_name = "PALETTE")]
+    light_colors: Option<String>,
     /// Let the solids rest just above the floor instead of floating so their
     /// largest halo clears it (a big halo can then dip into the floor).
     #[arg(long)]
     no_floor_clearance: bool,
+    /// Solar layout: a glowing sun in the centre instead of the largest
+    /// solid; every solid orbits it as a planet or a moon.
+    #[arg(long)]
+    solar_sun: bool,
 
     // ---- colour
     /// Colour gradient: off, a preset (see --list gradients) or hex stops like "#000:#f80:#fff".
@@ -387,8 +402,20 @@ fn apply_cli(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     if cli.gpu {
         cfg.gpu = true;
     }
+    if let Some(n) = cli.dyn_lights {
+        cfg.dyn_lights = n;
+    }
+    if let Some(m) = cli.light_motion {
+        cfg.dyn_motion = m;
+    }
+    if let Some(p) = &cli.light_colors {
+        cfg.dyn_palette = p.trim().to_string();
+    }
     if cli.far_ground {
         cfg.far_ground = true;
+    }
+    if cli.solar_sun {
+        cfg.solar_sun = true;
     }
     if cli.no_floor_clearance {
         cfg.floor_clearance = false;
@@ -664,8 +691,10 @@ fn camera_params(cfg: &Config) -> CameraParams {
 }
 
 fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
-    Scene::arranged(&layouts(slots), &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots))
-        .with_ground(&cfg.ground_params())
+    let mut scene = Scene::arranged(&layouts(slots), &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots))
+        .with_ground(&cfg.ground_params());
+    scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
+    scene
 }
 
 fn render_settings(cfg: &Config, ratio: Option<f32>) -> RenderSettings {
@@ -694,6 +723,10 @@ fn snapshot(cfg: &Config, slots: &[SlotSpec], ratio: Option<f32>, (w, h): (usize
             Channel { available: true, level: l, spin_y: l, spin_x: 0.2, activity: l }
         })
         .collect();
+    // Curvature: fixed, or from its input at the snapshot's made-up level.
+    for (i, (s, c)) in slots.iter().zip(&ch).enumerate() {
+        scene.set_curvature(i, s.curvature_at(c.level));
+    }
     // Step in ≤0.1 s increments, the way the live loop would.
     let secs = if secs.is_finite() { secs.clamp(0.0, 86_400.0) } else { 0.3 };
     let steps = (secs / 0.1).ceil().max(1.0) as usize;

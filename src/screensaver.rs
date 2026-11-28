@@ -11,6 +11,7 @@ use crate::metrics::{Channel, MetricKind, MetricSpec};
 use crate::render::{RenderSettings, Renderer, TraceSettings};
 use crate::scene::camera::{CameraMode, CameraParams, OrbitDir};
 use crate::scene::ground::{Pattern, Spin};
+use crate::scene::lights::{LightMotion, MAX_DYN_LIGHTS};
 use crate::scene::sdf::SolidKind;
 use crate::scene::{AnimParams, Layout, OrbitCenter, Ordering, Scene, SlotLayout};
 use crate::color::{self, ColorBy};
@@ -82,7 +83,8 @@ pub fn randomize(rng: &mut fastrand::Rng, d: &Display) -> Config {
         6..=11 => Layout::Sphere,
         12..=14 => Layout::Line,
         15..=16 => Layout::Stack,
-        _ => Layout::Orbit,
+        17..=18 => Layout::Orbit,
+        _ => Layout::Solar,
     };
     // orbits of their own each run (the Layout dialog's sliders override)
     c.orbit_velocity = round2(range(rng, 0.2, 0.6));
@@ -179,7 +181,10 @@ pub fn camera_params(cfg: &Config) -> CameraParams {
 /// The scene for `cfg`'s resolved slots, with its layout and background.
 pub fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
     let layouts: Vec<SlotLayout> = slots.iter().map(|s| SlotLayout { solid: s.solid, ring: s.ring }).collect();
-    Scene::arranged(&layouts, &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots)).with_ground(&cfg.ground_params())
+    let mut scene =
+        Scene::arranged(&layouts, &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots)).with_ground(&cfg.ground_params());
+    scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
+    scene
 }
 
 /// Render settings for `cfg` (no picture-ratio framing: the screen is filled).
@@ -201,6 +206,10 @@ pub fn seconds_per_cell(cfg: &Config) -> Result<f32, String> {
     let mut scene = build_scene(cfg, &slots);
     // Worst case: every solid at full size.
     let ch = vec![Channel { available: true, level: 1.0, spin_y: 1.0, spin_x: 0.3, activity: 1.0 }; slots.len()];
+    // ...each at the costliest curvature it can reach
+    for (i, s) in slots.iter().enumerate() {
+        scene.set_curvature(i, s.worst_curvature());
+    }
     for _ in 0..5 {
         scene.update(&ch, &anim, 0.1);
     }
@@ -336,6 +345,10 @@ pub fn plan_config(d: &Display, seed: u64, s: &ScrSettings) -> Config {
     config.auto_distance = s.auto_distance;
     config.far_ground = s.far_ground;
     config.floor_clearance = s.floor_clearance;
+    config.dyn_lights = s.dyn_lights as u32;
+    config.solar_sun = s.solar_sun;
+    config.dyn_motion = s.dyn_motion;
+    config.dyn_palette = s.dyn_palette.clone();
     config.tag_fixed_len = s.tag_fixed;
     config.tag_place = s.tag_place;
     config.halo_color = s.halo_color;
@@ -591,6 +604,12 @@ pub struct ScrSettings {
     pub far_ground: bool,
     /// Minimum floor distance: solids float so their largest halo clears the floor.
     pub floor_clearance: bool,
+    /// Dynamic lights: how many (0..=10), how they move, their colours.
+    pub dyn_lights: u8,
+    pub dyn_motion: LightMotion,
+    /// Solar layout: a dynamic sun light replaces the central solid.
+    pub solar_sun: bool,
+    pub dyn_palette: String,
     /// Fixed tag length: leader lines keep one length.
     pub tag_fixed: bool,
     /// Solid tags: each solid's metric floats at a fixed place on screen,
@@ -658,6 +677,10 @@ impl Default for ScrSettings {
             auto_distance: false,
             far_ground: false,
             floor_clearance: true,
+            dyn_lights: 0,
+            dyn_motion: LightMotion::Random,
+            solar_sun: false,
+            dyn_palette: "rainbow".into(),
             tag_fixed: false,
             tags: true,
             tag_color: crate::color::TagColor::Complement,
@@ -790,10 +813,10 @@ pub const TUNABLES: [Tunable; 40] = [
     tunable!(Tuning, "exposure", "Exposure", 0.3, 3.0, 0.1, "Overall picture brightness before it is turned into glyphs."),
     tunable!(Layout, "spacing_exp", "Spacing", -2.0, 2.0, 0.1, "Distance between neighbouring solids (and between rings and shells) on a doubling scale: 0 = standard, +1 = twice as far, -1 = half, -2..+2 = a quarter to four times. Orbits are 10% of their radius apart at 0, stretched the same way (2.5% to 40%)."),
     tunable!(Layout, "distance_scale", "Distance scaling", -2.0, 2.0, 0.1, "Scales each solid's size by how far away its nearest neighbour is: size x (1 + this x (distance / standard spacing - 1)). Positive grows solids with room around them and shrinks crowded ones; negative does the reverse; 0 is off. Moving solids (Orbit layout) resize smoothly as they pass each other."),
-    tunable!(Layout, "orbit_velocity", "Orbit velocity", 0.05, 2.0, 0.05, "Orbit layout: how fast the innermost orbit goes round, in radians per second (0.35 is about 18 s per turn). Outer orbits take longer."),
-    tunable!(Layout, "orbit_inclination", "Orbital inclination", 0.0, 90.0, 5.0, "Orbit layout: how far the orbits tilt from the floor, in degrees (0 = flat, 90 = upright)."),
+    tunable!(Layout, "orbit_velocity", "Orbit velocity", 0.05, 2.0, 0.05, "Orbit and Solar layouts: how fast the innermost orbit goes round, in radians per second (0.35 is about 18 s per turn). Outer orbits take longer."),
+    tunable!(Layout, "orbit_inclination", "Orbital inclination", 0.0, 90.0, 5.0, "Orbit and Solar layouts: how far the orbits tilt from the floor, in degrees (0 = flat, 90 = upright)."),
     tunable!(Layout, "orbit_eccentricity", "Orbital eccentricity", 0.0, 0.8, 0.05, "Orbit layout: 0 = circular orbits, higher = longer ellipses, the solids speeding up as they swing close to the centre."),
-    tunable!(Layout, "orbit_variation", "Orbital variation", 0.0, 1.0, 0.05, "Orbit layout: 0 = every orbit alike, higher = each orbit gets its own spacing, speed, tilt, shape and direction."),
+    tunable!(Layout, "orbit_variation", "Orbital variation", 0.0, 1.0, 0.05, "Orbit and Solar layouts: 0 = every orbit alike, higher = each orbit gets its own spacing, speed, tilt, shape and direction."),
     tunable!(Rendering, "spp", "Samples per cell", 1.0, 4.0, 1.0, "Light paths traced per character cell: more is smoother and less noisy, and costs that many times the work."),
     tunable!(Rendering, "bounces", "Light bounces", 0.0, 4.0, 1.0, "Indirect bounces after the first hit: 0 gives hard direct light only, more fills shadows with reflected light at more cost."),
     tunable!(Rendering, "max_steps", "March steps", 16.0, 256.0, 8.0, "Most sphere-tracing steps per ray: fewer is faster but can miss thin edges and grazing surfaces."),
@@ -937,7 +960,8 @@ pub fn help(key: &str) -> &'static str {
     match key {
         "random" => "Random start. On: every run starts with a new random look (layout, camera, colours, background...). Off: the look chosen in this group (and its Background options) is used every time.",
         "reroll" => "Roll random values into every setting of this group and into the Background options and Tuning dialogs now (and turn Random start off so they are kept). Nothing is saved until OK or Apply.",
-        "layout" => "Rings: the solids stand in rings on the floor. Sphere: they float on concentric spherical shells. Line: one evenly spaced row. Stack: one above another in the centre. Orbit: one solid in the centre and the others orbiting it. Ordering, spacing and the orbits are in the Layout dialog.",
+        "layout" => "Rings: the solids stand in rings on the floor. Sphere: they float on concentric spherical shells. Line: one evenly spaced row. Stack: one above another in the centre. Orbit: one solid in the centre and the others orbiting it. Solar: a solar system, the largest solid in the centre as the sun, the larger half of the rest orbiting it as planets and the smaller half circling the planets as moons (roles follow the solids' sizes). Ordering, spacing, the orbits and the dynamic sun are in the Layout dialog.",
+        "solar_sun" => "Solar layout: a glowing sun takes the centre instead of the largest solid, and every solid orbits it as a planet or a moon. It lights the planets with soft shadows and tints them its warm colour, and it swells and brightens as the system gets busier; the scene's own light dims to let it lead.",
         "orbit_center" => "Orbit layout: the solid the others orbit. CPU, RAM, Network or Disk: that metric's solid. Size: whichever solid is largest at the moment. Spin: whichever spins fastest. A new centre glides in smoothly.",
         "ordering" => "Which solid takes which place: in metric order, from the simplest solid (fewest edges) to the most complex, the reverse, or shuffled. The first place is the inner ring's front, the inner shell, the line's left end or the stack's bottom.",
         "adaptive" => "When frames run late, render with fewer samples, then fewer bounces, and step back up when there is time again.",
@@ -986,6 +1010,9 @@ pub fn help(key: &str) -> &'static str {
         "halo_swing" => "How far the sound halo grows and shrinks around 1.2x the solid's size: +-10%, +-30% or +-60% of its radius.",
         "halo_color" => "Colour of the sound halo (with a colour gradient on). Under: whatever it passes over. Solid: its own solid's colour. Size: quiet halos at the gradient's start, loud ones at its end. Bass: the bass level, which also sets its brightness.",
         "halo_bands" => "On: each solid's halo follows its own frequency band, simple solids the bass and complex ones the treble. Off: every halo follows the overall level.",
+        "dyn_lights" => "Small coloured lights (0 to 10) that move among the solids, lighting and tinting whatever the camera sees, with soft shadows; looking straight at one shows its glow. Each light costs about one more shadow ray per sample, so many of them slow rendering (the governor makes up for it).",
+        "dyn_motion" => "How the dynamic lights move. Random: each wanders smoothly over and among the solids. Orbit: each circles the scene at its own radius, height, speed and direction. Pogo: each hops from spot to spot in high arcs, touching down near the floor.",
+        "dyn_palette" => "The dynamic lights' colours, spread evenly along the palette: a colour preset (Rainbow gives every light its own hue), White, or Match (the solids' colour). Each is used at full brightness.",
         "floor_clearance" => "Keep the solids off the floor so nothing clips into it: they float high enough that even the largest sound halo clears the floor (the camera aims higher with them). Off, they rest just above the floor at any size: lower and grounded, but a big halo can dip into the floor.",
         "far_ground" => "Draw the floor 8 times further out, toward the horizon. Past the normal distance it is shaded cheaply (averaged pattern, exact lighting, no sampling), so it costs little.",
         "tag_fixed" => "For tags beside, below or trailing their solids. On: placed for each solid's current size, so the leader line keeps one length as it grows and shrinks. Off: placed for the solid at full size, so tags hold still.",
@@ -1174,6 +1201,12 @@ pub fn generate_gradient(how: Harmony, first: u32, n: usize, rng: &mut fastrand:
     }
 }
 
+/// The Light colours drop-down: (INI value, shown text).
+pub fn dyn_palettes() -> Vec<(String, String)> {
+    let mut v = vec![("white".to_string(), "White".to_string()), ("match".to_string(), "Match (the solids' colour)".to_string())];
+    v.extend(color::PRESETS.iter().map(|(id, _, _)| (id.to_string(), capitalized(id))));
+    v
+}
 /// INI keys of the Metrics dialog's solids, in order (unused ones unset).
 pub const SOLID_KEYS: [&str; MAX_SOLIDS] =
     ["solid1", "solid2", "solid3", "solid4", "solid5", "solid6", "solid7", "solid8", "solid9", "solid10", "solid11", "solid12"];
@@ -1265,6 +1298,7 @@ pub fn choices() -> Vec<Choice> {
             ],
         ),
         in_panel(Panel::Layout, "orbit_center", "Orbit centre", OrbitCenter::ALL.iter().map(|c| opt(c.id(), c.label())).collect()),
+        in_panel(Panel::Layout, "solar_sun", "Dynamic sun", on_off()),
         in_panel(
             Panel::Rendering,
             "renderer",
@@ -1331,6 +1365,8 @@ pub fn choices() -> Vec<Choice> {
             "Palette size",
             color::PALETTE_SIZES.iter().map(|n| opt(&n.to_string(), &format!("{n} colours"))).collect(),
         ),
+        always("dyn_lights", "Dynamic lights", (0..=MAX_DYN_LIGHTS).map(|n| opt(&n.to_string(), &n.to_string())).collect()),
+        always("dyn_motion", "Light movement", vec![opt("random", "Random"), opt("orbit", "Orbit"), opt("pogo", "Pogo")]),
         styled("sound", "Sound halo", on_off()),
         tuning_styled(
             "halo_swing",
@@ -1349,6 +1385,7 @@ pub fn choices() -> Vec<Choice> {
             ],
         ),
         always("auto_distance", "Dynamic camera distance", on_off()),
+        styled("dyn_palette", "Light colours", dyn_palettes()),
         styled("far_ground", "Extended floor distance", on_off()),
         styled("floor_clearance", "Minimum floor distance", on_off()),
         styled("tag_fixed", "Fixed tag length", on_off()),
@@ -1451,6 +1488,10 @@ impl ScrSettings {
             ("auto_distance", on_off(self.auto_distance)),
             ("far_ground", on_off(self.far_ground)),
             ("floor_clearance", on_off(self.floor_clearance)),
+            ("dyn_lights", self.dyn_lights.to_string()),
+            ("solar_sun", on_off(self.solar_sun)),
+            ("dyn_motion", self.dyn_motion.id().into()),
+            ("dyn_palette", self.dyn_palette.clone()),
             ("tag_fixed", on_off(self.tag_fixed)),
             ("tags", on_off(self.tags)),
             ("tag_color", self.tag_color.id()),
@@ -1566,6 +1607,10 @@ impl ScrSettings {
             auto_distance: flag("auto_distance", d.auto_distance),
             far_ground: flag("far_ground", d.far_ground),
             floor_clearance: flag("floor_clearance", d.floor_clearance),
+            dyn_lights: num("dyn_lights").filter(|n| *n <= MAX_DYN_LIGHTS as u32).map_or(d.dyn_lights, |n| n as u8),
+            dyn_motion: val("dyn_motion").and_then(|v| v.parse().ok()).unwrap_or(d.dyn_motion),
+            solar_sun: flag("solar_sun", d.solar_sun),
+            dyn_palette: val("dyn_palette").filter(|v| dyn_palettes().iter().any(|(id, _)| id == v)).unwrap_or(d.dyn_palette.clone()),
             tag_fixed: flag("tag_fixed", d.tag_fixed),
             tags: flag("tags", d.tags),
             tag_color: val("tag_color").and_then(|v| v.parse().ok()).unwrap_or(d.tag_color),
@@ -1968,6 +2013,10 @@ mod tests {
             auto_distance: true,
             far_ground: true,
             floor_clearance: false,
+            dyn_lights: 7,
+            dyn_motion: LightMotion::Pogo,
+            solar_sun: true,
+            dyn_palette: "match".into(),
             tag_fixed: true,
             tags: false,
             tag_color: crate::color::TagColor::Theme,
@@ -2090,8 +2139,9 @@ mod tests {
         );
         for c in choices() {
             assert!(keys.contains(&c.key), "{} is a settings key", c.key);
-            // (old INI files used "random" per setting; the ordering's random is its own, newer choice)
-            assert!(c.key == "ordering" || c.options.iter().all(|(v, _)| v != "random"), "{}: no per-setting random", c.key);
+            // (old INI files used "random" per setting; the ordering's and the
+            // light movement's random are their own, newer choices)
+            assert!(["ordering", "dyn_motion"].contains(&c.key) || c.options.iter().all(|(v, _)| v != "random"), "{}: no per-setting random", c.key);
             for (v, _) in &c.options {
                 let s = ScrSettings::from_lookup(lookup(&[(c.key, v)]));
                 let written = s.to_pairs().into_iter().find(|(k, _)| *k == c.key).unwrap().1;
