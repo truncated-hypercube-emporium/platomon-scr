@@ -185,6 +185,14 @@ struct Cli {
     /// --list gradients), white, or match (the solids' gradient).
     #[arg(long, value_name = "PALETTE")]
     light_colors: Option<String>,
+    /// How the dynamic lights themselves look: gradient (a soft glow),
+    /// circle (a disc) or invisible (only their light shows).
+    #[arg(long, value_name = "gradient|circle|invisible")]
+    light_style: Option<platomon::scene::lights::LightStyle>,
+    /// The dynamic lights' intensity, 1 (standard) to 15: x4 lights a surface
+    /// twice as far away as brightly.
+    #[arg(long, value_name = "1..15")]
+    light_intensity: Option<f32>,
     /// Let the solids rest just above the floor instead of floating so their
     /// largest halo clears it (a big halo can then dip into the floor).
     #[arg(long)]
@@ -431,6 +439,12 @@ fn apply_cli(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     }
     if let Some(p) = &cli.light_colors {
         cfg.dyn_palette = p.trim().to_string();
+    }
+    if let Some(s) = cli.light_style {
+        cfg.dyn_style = s;
+    }
+    if let Some(i) = cli.light_intensity {
+        cfg.dyn_intensity = i;
     }
     if cli.far_ground {
         cfg.far_ground = true;
@@ -720,6 +734,7 @@ fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
     let mut scene = Scene::arranged(&layouts(slots), &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots))
         .with_ground(&cfg.ground_params());
     scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
+    scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
     scene
 }
 

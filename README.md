@@ -57,6 +57,8 @@ platomon [OPTIONS]
 | `--dyn-lights` | 0..10 small coloured lights moving among the solids (see *Dynamic lights*) | `0` |
 | `--light-motion` | `random`, `orbit` or `pogo`: how the dynamic lights move | `random` |
 | `--light-colors` | the dynamic lights' colours: `rainbow` or another gradient preset, `white`, or `match` (the solids' gradient) | `rainbow` |
+| `--light-style` | `gradient`, `circle` or `invisible`: how the dynamic lights themselves look | `circle` |
+| `--light-intensity` | the dynamic lights' brightness, `1` to `15` times the standard | `1` |
 | `--no-floor-clearance` | flag: solids rest just above the floor instead of floating so their largest halo clears it | off |
 | `--far-ground` | flag: extended floor, drawn 8x further out toward the horizon; past the normal distance it is shaded in closed form (averaged pattern, exact light, no sampling), about +0–0.4 ms per frame | off |
 | `--tag-fixed-length` | flag (beside, below and trailing tags): tag leader lines keep one length, following each solid as it grows and shrinks, and only lengthen to keep a tag off another solid | off |
@@ -148,6 +150,21 @@ costs about one more shadow ray per sample.
 - `--light-colors` (the *Light colours* drop-down in *Appearance*): the lights' colours, spread
   evenly along a gradient (`rainbow`, the default, gives each its own hue; any preset from `--list
   gradients`), `white`, or `match` (the solids' gradient). Each is used at full brightness.
+- `--light-style` (the *Light style* drop-down): how the lights themselves look; what they light is
+  the same. `gradient` draws a soft radial glow over whatever is behind the light, at full
+  radiance within it, falling with the 4th power of the distance outside (a bright core in a soft
+  halo) and fading out at 10 light radii (further when brighter: x16 would reach twice as far);
+  `circle` (the default) a solid disc;
+  `invisible` nothing, only their light and shadows. The solar layout's sun is always a disc.
+- `--light-intensity` (the *Light intensity* slider, x1–x15): the lights' radiance as a multiple of
+  the standard one. Light falls off with the square of distance, so x4 lights a surface twice as
+  far away as brightly.
+- *Light reactivity* (a check box; screensaver only, it listens to the default output device like
+  the sound halo): loudness sets the lights' brightness, from 15% of the light intensity in silence
+  to all of it when loud, and pitch their colour: the sound's place on the spectrum (the
+  tilt-corrected bands' centre of mass, smoothed over a third of a second and held through
+  silence) picks a hue from red (bass) through yellow, green, cyan and blue to violet (treble),
+  each light a slightly different shade. Off, they keep the *Light colours* and intensity as set.
 
 Both renderers draw them, in characters and in discrete pixels.
 
@@ -718,7 +735,8 @@ Random start or not (Randomize still rolls it): halo colour, tag colour, *Tag po
 *Light colours* (the dynamic lights'), extended floor distance, the minimum floor distance, *Tags*, *Fixed tag length* and *Random font*. The *Performance & Features* group always applies too: the frame-rate cap (the
 display's refresh rate by default), the CPU budget used to size the text, the *Rendering resolution*
 with its *Manual* box, the number of luminosity levels, the palette size, the *Dynamic lights* slider (0–10) with
-its *Light movement* drop-down (Random, Orbit, Pogo), and dynamic camera distance, with
+its *Light movement* drop-down (Random, Orbit, Pogo), *Light style* drop-down (Gradient, Circle,
+Invisible), *Light intensity* slider (x1–x15) and *Light reactivity* box, and dynamic camera distance, with
 the OLED burn-in shift (on/off, frame interval, range) nested at its bottom. On/off settings are
 check boxes, settings with three or more numeric steps are sliders showing their value (the main
 dialog's are the CPU budget, luminosity levels, palette size, dynamic lights and burn-in range; the rest are in
@@ -1027,6 +1045,9 @@ floor_clearance=on     ; minimum floor distance: solids float so their largest h
 dyn_lights=0           ; dynamic lights, 0..10
 dyn_motion=random      ; random | orbit | pogo
 dyn_palette=rainbow    ; light colours: white | match | a gradient preset
+dyn_style=circle       ; light style: gradient | circle | invisible
+dyn_intensity=1        ; light intensity, 1..15 (times the standard radiance)
+dyn_react=off          ; light reactivity: loudness sets the lights' brightness, pitch their colour
 solar_sun=off          ; solar layout: a dynamic sun replaces the central solid (Layout dialog)
 tag_fixed=off          ; beside/below/trailing tags: on = placed for the current size (fixed leader length)
 tag_place=circle       ; circle | beside | corner | below | trailing

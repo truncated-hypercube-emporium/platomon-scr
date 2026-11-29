@@ -38,7 +38,7 @@ mod win {
 
     use platomon::aspect;
     use platomon::ascii::Ramp;
-    use platomon::audio::{Envelope, OutputMeter, SolidLevels, bass_weighted, frequency_gradient};
+    use platomon::audio::{Envelope, OutputMeter, Pitch, SolidLevels, bass_weighted, frequency_gradient};
     use platomon::config::{Config, SlotSpec};
     use platomon::drive::Drives;
     use platomon::clock::FrameClock;
@@ -1111,7 +1111,9 @@ mod win {
         // Sound: the halo, and/or the solids' colours by their frequency band.
         let halo_on = s.sound;
         let color_sound = cfg.color_by == ColorBy::Sound && cmap.as_ref().is_some_and(|m| m.solid.is_some());
-        let mut sound = (halo_on || color_sound).then(|| {
+        // Light reactivity: the dynamic lights' brightness and colour by the sound
+        let light_sound = cfg.dyn_react && scene.dyn_lights.moving() > 0;
+        let mut sound = (halo_on || color_sound || light_sound).then(|| {
             let kinds: Vec<_> = scene.solids.iter().map(|i| i.poly.kind()).collect();
             let places = if s.halo_bands { frequency_gradient(&kinds) } else { Vec::new() };
             SoundHalo::new(s.halo_swing as f32 / 100.0, places, color_sound.then(|| frequency_gradient(&kinds)))
@@ -1309,6 +1311,9 @@ mod win {
             if color_sound && let Some(sh) = &sound {
                 levels.clear();
                 levels.extend_from_slice(&sh.tones);
+            }
+            if light_sound && let Some(sh) = &sound {
+                scene.dyn_lights.react(Some((sh.loud, sh.place)));
             }
 
             if let Some(sh) = shift.as_mut()
@@ -1513,6 +1518,11 @@ mod win {
         /// frequency gradient), and this frame's levels 0..=1.
         tone: Option<SolidLevels>,
         tones: Vec<f32>,
+        /// Light reactivity: this frame's loudness (0..=1) and the sound's
+        /// place on the spectrum (0 bass ..= 1 treble).
+        loud: f32,
+        pitch: Pitch,
+        place: f32,
     }
 
     impl SoundHalo {
@@ -1532,6 +1542,9 @@ mod win {
                 updates: 0,
                 tone: tone_places.map(SolidLevels::new),
                 tones: Vec::new(),
+                loud: 0.0,
+                pitch: Pitch::default(),
+                place: 0.5,
             }
         }
 
@@ -1541,6 +1554,8 @@ mod win {
             let bands = self.meter.bands();
             let size = self.size.update(self.meter.take_peak(), dt);
             let bass = self.bass.update(bass_weighted(&bands), dt);
+            self.loud = size;
+            self.place = self.pitch.update(&bands, dt);
             let factor = halo_factor(size, self.swing);
             self.range = (self.range.0.min(factor), self.range.1.max(factor));
             self.factors.clear();

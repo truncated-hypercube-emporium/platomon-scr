@@ -158,6 +158,46 @@ pub fn band_mix(bands: &[f32; BANDS], pos: f32) -> f32 {
     (sum / wsum).min(1.0)
 }
 
+/// Where a sound sits on the spectrum, 0 (all bass) ..= 1 (all treble): the
+/// tilt-corrected band amplitudes' centre of mass (so typical music sits
+/// mid-way). `None` in silence.
+pub fn spectral_place(bands: &[f32; BANDS]) -> Option<f32> {
+    let (mut sum, mut wsum) = (0.0f32, 0.0f32);
+    for (b, &a) in bands.iter().enumerate() {
+        let w = tilt(b) * if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+        sum += w * b as f32;
+        wsum += w;
+    }
+    (wsum > 1e-4).then(|| (sum / wsum / (BANDS - 1) as f32).clamp(0.0, 1.0))
+}
+
+/// Light reactivity's pitch: [`spectral_place`] smoothed over time, held
+/// through silence.
+#[derive(Debug, Clone)]
+pub struct Pitch {
+    place: f32,
+}
+
+impl Default for Pitch {
+    fn default() -> Self {
+        Self { place: 0.5 }
+    }
+}
+
+impl Pitch {
+    /// Smoothing time constant, seconds.
+    pub const TAU: f32 = 0.35;
+
+    /// Feed the latest bands; returns the place 0..=1.
+    pub fn update(&mut self, bands: &[f32; BANDS], dt: f32) -> f32 {
+        if let Some(p) = spectral_place(bands) {
+            let dt = if dt.is_finite() { dt.clamp(0.0, 1.0) } else { 0.0 };
+            self.place += (p - self.place) * (1.0 - (-dt / Self::TAU).exp());
+        }
+        self.place
+    }
+}
+
 /// Each solid's auto-gain never reaches below this share of the loudest
 /// solid's: a sound with nothing in a solid's slice leaves it calm instead
 /// of amplifying the leftovers to full size.
@@ -879,6 +919,29 @@ mod tests {
         assert!(l.iter().all(|&v| v > 0.9), "pink {l:?}");
         // silence: all still
         assert!(run([0.0; BANDS]).iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn pitch_follows_the_spectrum() {
+        let mut a = Analyzer::new();
+        let rate = 48_000.0;
+        let bin = |k: f32| k * rate / FFT_N as f32;
+        let bass = spectral_place(&a.bands(&sine(bin(2.0), 0.5, rate), rate)).unwrap();
+        let mid = spectral_place(&a.bands(&sine(bin(25.0), 0.5, rate), rate)).unwrap();
+        let treble = spectral_place(&a.bands(&sine(bin(400.0), 0.5, rate), rate)).unwrap();
+        assert!(bass < 0.15 && treble > 0.85 && bass < mid && mid < treble, "{bass} {mid} {treble}");
+        assert_eq!(spectral_place(&[0.0; BANDS]), None, "silence");
+        // smoothed, and held through silence
+        let mut p = Pitch::default();
+        let hi = a.bands(&sine(bin(400.0), 0.5, rate), rate);
+        let first = p.update(&hi, 1.0 / 60.0);
+        assert!(first > 0.5 && first < 0.6, "glides: {first}");
+        for _ in 0..120 {
+            p.update(&hi, 1.0 / 60.0);
+        }
+        let settled = p.update(&[0.0; BANDS], 1.0 / 60.0);
+        assert!(settled > 0.85, "{settled}");
+        assert_eq!(p.update(&[f32::NAN; BANDS], f32::NAN), settled);
     }
 
     #[test]

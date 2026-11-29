@@ -58,14 +58,17 @@ struct Frame {
     // the sound halo over discrete pixels: brightness, half the line's
     // width (pixels), solids with a halo, on (overlay.rs: halo_lines)
     halo: vec4<f32>,
-    // dynamic lights (src/scene/lights.rs), unused x3
+    // dynamic lights (src/scene/lights.rs): count, the moving lights' style
+    // (LightStyle::code: 0 gradient, 1 circle, 2 invisible), how many move
+    // (the first ones; the sun, a circle, follows), unused
     dyn_lights: vec4<u32>,
 }
 
 struct Solid {
     // centre xyz, circumradius
     centre: vec4<f32>,
-    // 1 / circumradius, albedo, curvature / 10 (-1..1; 0 = flat), unused
+    // 1 / circumradius, albedo, curvature / 10 (-1..1; 0 = flat),
+    // concave: the tip sphere's radius (1 otherwise)
     params: vec4<f32>,
     // world → model rotation, by columns
     rot0: vec4<f32>,
@@ -113,6 +116,11 @@ const NO_HIT: u32 = 254u;
 const SPHERE_SWITCH: f32 = 0.25;
 const SCENE_MARGIN: f32 = 2.0;
 const RAY_OFFSET: f32 = 2e-3;
+// dynamic lights (src/scene/lights.rs: LightStyle::code, DYN_EMISSION, GLOW_REACH)
+const STYLE_GRADIENT: u32 = 0u;
+const STYLE_CIRCLE: u32 = 1u;
+const DYN_EMISSION: f32 = 160.0;
+const GLOW_REACH: f32 = 10.0;
 const AMBIENT_OCCLUSION: f32 = 0.5;
 const GRAZING_MIN: f32 = 0.02;
 const RIM: f32 = 0.15;
@@ -158,7 +166,14 @@ fn rnd() -> f32 {
 fn sdf_local(i: u32, dc: vec3<f32>) -> f32 {
     let s = solids[i];
     let q = dc * s.params.x;
-    let p = s.rot0.xyz * q.x + s.rot1.xyz * q.y + s.rot2.xyz * q.z;
+    var p = s.rot0.xyz * q.x + s.rot1.xyz * q.y + s.rot2.xyz * q.z;
+    // concave: evaluated shrunk by the tip sphere's radius, then scaled back
+    // (src/scene/sdf.rs: Polyhedron::eval, TIP_CUT)
+    let c = s.params.z;
+    let tip = s.params.w;
+    if c < 0.0 {
+        p = p * tip;
+    }
     var m = -INF;
     let first = s.planes.x;
     let n = s.planes.y;
@@ -175,7 +190,6 @@ fn sdf_local(i: u32, dc: vec3<f32>) -> f32 {
         }
     }
     // truncation: the vertex cuts, after the planes (and dishes)
-    let c = s.params.z;
     let cuts = s.planes.w;
     if cuts > 0u {
         var at = first + n;
@@ -197,6 +211,7 @@ fn sdf_local(i: u32, dc: vec3<f32>) -> f32 {
         m = m + c * (length(p) - 1.0 - m);
     } else if c < 0.0 {
         let pp = dot(p, p);
+        m = max(m, sqrt(pp) - tip);
         for (var k = 0u; k < n; k++) {
             var x = dot(p, planes[first + k].xyz);
             if sym {
@@ -206,6 +221,7 @@ fn sdf_local(i: u32, dc: vec3<f32>) -> f32 {
             let dx = x - dish.x;
             m = max(m, dish.y - sqrt(max(pp - x * x, 0.0) + dx * dx));
         }
+        m = m / tip;
     }
     return m * s.centre.w;
 }
@@ -805,10 +821,22 @@ fn dyn_direct(p: vec3<f32>, n: vec3<f32>, albedo: f32) -> vec4<f32> {
     return out;
 }
 
-// The nearest dynamic light along the ray: distance (INF: none), and which.
+// How dynamic light i looks (trace.rs: style_of).
+fn dyn_style(i: u32) -> u32 {
+    if i < frame.dyn_lights.z {
+        return frame.dyn_lights.y;
+    }
+    return STYLE_CIRCLE;
+}
+
+// The nearest dynamic light drawn as a disc along the ray: distance (INF:
+// none), and which.
 fn dyn_light_hit(ro: vec3<f32>, rd: vec3<f32>) -> vec2<f32> {
     var best = vec2<f32>(INF, 0.0);
     for (var i = 0u; i < frame.dyn_lights.x; i++) {
+        if dyn_style(i) != STYLE_CIRCLE {
+            continue;
+        }
         let lc = dyn_lights[i * 2u];
         let oc = ro - lc.xyz;
         let b = dot(oc, rd);
@@ -822,6 +850,32 @@ fn dyn_light_hit(ro: vec3<f32>, rd: vec3<f32>) -> vec2<f32> {
         }
     }
     return best;
+}
+
+// Gradient lights' glow along a camera ray, those in front of limit
+// (src/scene/lights.rs: glow; trace.rs: dyn_glow): per channel, in all.
+fn dyn_glow(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> vec4<f32> {
+    var out = vec4<f32>(0.0);
+    for (var i = 0u; i < frame.dyn_lights.x; i++) {
+        if dyn_style(i) != STYLE_GRADIENT {
+            continue;
+        }
+        let lc = dyn_lights[i * 2u];
+        let col = dyn_lights[i * 2u + 1u];
+        let tc = dot(lc.xyz - ro, rd);
+        if tc <= 0.0 || tc >= limit {
+            continue;
+        }
+        let b = length(lc.xyz - (ro + rd * tc));
+        let reach = lc.w * GLOW_REACH * sqrt(sqrt(max(col.w / DYN_EMISSION, 0.0)));
+        if b >= reach || lc.w <= 0.0 {
+            continue;
+        }
+        let q = lc.w * lc.w / max(b * b, lc.w * lc.w);
+        let g = col.w * q * q * (1.0 - b / reach);
+        out += vec4<f32>(col.xyz * g, g);
+    }
+    return out;
 }
 
 struct Sample {
@@ -898,6 +952,16 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> Sample {
             acc += (frame.shade.z - acc) * k;
             tint *= 1.0 - k;
         }
+    }
+    // gradient lights glow over whatever is behind them
+    if frame.dyn_lights.x > 0u && frame.dyn_lights.y == STYLE_GRADIENT {
+        var limit = INF;
+        if primary.ok {
+            limit = primary.t;
+        }
+        let g = dyn_glow(ro0, rd0, limit);
+        acc += g.w;
+        tint += g;
     }
     return Sample(acc, primary, tint);
 }

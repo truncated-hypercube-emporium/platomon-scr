@@ -15,6 +15,95 @@ pub const DYN_RADIUS: f32 = 0.14;
 /// facing it about a third as brightly as the scene's main light.
 pub const DYN_EMISSION: f32 = 160.0;
 
+/// Light intensity range: the lights' radiance as a multiple of
+/// [`DYN_EMISSION`]. Light falls off with the square of distance, so x4
+/// lights a surface twice as far away as brightly.
+pub const INTENSITY_RANGE: (f32, f32) = (1.0, 15.0);
+
+/// How a dynamic light itself looks to the camera (what it lights is the
+/// same either way).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LightStyle {
+    /// A soft radial glow, brightest at the light and fading out, reaching
+    /// further the brighter the light.
+    Gradient,
+    /// A solid disc: the light's sphere at its full radiance.
+    #[default]
+    Circle,
+    /// Not drawn: only its light shows.
+    Invisible,
+}
+
+impl LightStyle {
+    pub const ALL: [LightStyle; 3] = [LightStyle::Gradient, LightStyle::Circle, LightStyle::Invisible];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            LightStyle::Gradient => "gradient",
+            LightStyle::Circle => "circle",
+            LightStyle::Invisible => "invisible",
+        }
+    }
+
+    /// The renderers' number for it (the GPU's too).
+    pub fn code(self) -> u32 {
+        match self {
+            LightStyle::Gradient => 0,
+            LightStyle::Circle => 1,
+            LightStyle::Invisible => 2,
+        }
+    }
+}
+
+impl std::str::FromStr for LightStyle {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|m| m.id() == s).ok_or_else(|| format!("unknown light style '{s}' (gradient|circle|invisible)"))
+    }
+}
+
+/// Gradient style: how far out the glow reaches, in light radii, at
+/// [`DYN_EMISSION`] (the 4th root of the radiance's multiple further at
+/// more: x16 reaches twice as far).
+pub const GLOW_REACH: f32 = 10.0;
+
+/// Gradient style: the glow a camera ray passing `b` from the centre of a
+/// light of radius `r` and radiance `e` sees: the full radiance within the
+/// light, falling with the 4th power of the distance outside it (a bright
+/// core in a soft halo) and faded to nothing at its reach.
+pub fn glow(b: f32, r: f32, e: f32) -> f32 {
+    let reach = r * GLOW_REACH * (e / DYN_EMISSION).max(0.0).sqrt().sqrt();
+    // (a NaN distance glows nothing)
+    if b.is_nan() || b >= reach || r <= 0.0 {
+        return 0.0;
+    }
+    let q = r * r / (b * b).max(r * r);
+    e * q * q * (1.0 - b / reach)
+}
+
+/// Light reactivity: the share of its radiance a light keeps in silence
+/// (loud sound brings it to the full intensity).
+pub const REACT_FLOOR: f32 = 0.15;
+
+/// Light reactivity: the colour for a sound's place on the spectrum, 0
+/// (bass) red through yellow, green, cyan and blue to violet (1, treble),
+/// moved `shift` (turns of hue) for each light's own shade.
+pub fn pitch_color(place: f32, shift: f32) -> [f32; 3] {
+    let p = if place.is_finite() { place.clamp(0.0, 1.0) } else { 0.0 };
+    let h = (p * 0.8 + shift).rem_euclid(1.0) * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    match h as u32 {
+        0 => [1.0, x, 0.0],
+        1 => [x, 1.0, 0.0],
+        2 => [0.0, 1.0, x],
+        3 => [0.0, x, 1.0],
+        4 => [x, 0.0, 1.0],
+        _ => [1.0, 0.0, x],
+    }
+}
+
 /// How the dynamic lights move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -86,6 +175,15 @@ pub struct DynLights {
     /// How far out from the centre they range, and between which heights.
     reach: f32,
     z: (f32, f32),
+    /// Each moving light's own colour (from the palette).
+    base_colors: Vec<[f32; 3]>,
+    /// How the moving lights look ([`LightStyle`]; the sun is always a disc).
+    style: LightStyle,
+    /// Their radiance, a multiple of [`DYN_EMISSION`] ([`INTENSITY_RANGE`]).
+    intensity: f32,
+    /// Light reactivity, when on: the sound's loudness (0..=1) and its
+    /// place on the spectrum (0 bass ..= 1 treble).
+    react: Option<(f32, f32)>,
 }
 
 /// The solar layout's sun: its colour (warm), radiance and how much its
@@ -140,12 +238,74 @@ impl DynLights {
             })
             .collect();
         let colors: Vec<u32> = if colors.is_empty() { vec![0xffffff] } else { colors.to_vec() };
-        let lights = (0..n)
-            .map(|i| DynLight { center: centre, radius: DYN_RADIUS, emission: DYN_EMISSION, color: light_color(colors[i % colors.len()]) })
+        let base_colors: Vec<[f32; 3]> = (0..n).map(|i| light_color(colors[i % colors.len()])).collect();
+        let lights = base_colors
+            .iter()
+            .map(|&color| DynLight { center: centre, radius: DYN_RADIUS, emission: DYN_EMISSION, color })
             .collect();
-        let mut me = Self { lights, paths, motion, t: 0.0, centre, reach: reach.max(1.0), z: (z.0, z.1.max(z.0 + 0.5)) };
+        let mut me = Self {
+            lights,
+            paths,
+            motion,
+            t: 0.0,
+            centre,
+            reach: reach.max(1.0),
+            z: (z.0, z.1.max(z.0 + 0.5)),
+            base_colors,
+            style: LightStyle::Circle,
+            intensity: 1.0,
+            react: None,
+        };
         me.place();
         me
+    }
+
+    /// How the moving lights look, and their intensity ([`INTENSITY_RANGE`]).
+    pub fn set_look(&mut self, style: LightStyle, intensity: f32) {
+        self.style = style;
+        self.intensity =
+            if intensity.is_finite() { intensity.clamp(INTENSITY_RANGE.0, INTENSITY_RANGE.1) } else { INTENSITY_RANGE.0 };
+        self.refresh();
+    }
+
+    /// Light reactivity: `Some((loudness, place))` (each 0..=1, the place
+    /// on the spectrum 0 bass ..= 1 treble) sets the moving lights'
+    /// radiance by the loudness and their colour by the place; `None` gives
+    /// them back their own.
+    pub fn react(&mut self, sound: Option<(f32, f32)>) {
+        let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.react = sound.map(|(l, p)| (clean(l), clean(p)));
+        self.refresh();
+    }
+
+    pub fn style(&self) -> LightStyle {
+        self.style
+    }
+
+    pub fn intensity(&self) -> f32 {
+        self.intensity
+    }
+
+    /// How many of [`Self::lights`] move (the first ones; the sun follows).
+    pub fn moving(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// How light `i` looks: the moving lights' style, the sun a disc.
+    pub fn style_of(&self, i: usize) -> LightStyle {
+        if i < self.paths.len() { self.style } else { LightStyle::Circle }
+    }
+
+    /// The moving lights' radiance and colour from the intensity and the
+    /// sound.
+    fn refresh(&mut self) {
+        let n = self.paths.len().max(1) as f32;
+        let level = self.react.map_or(1.0, |(l, _)| REACT_FLOOR + (1.0 - REACT_FLOOR) * l);
+        for (i, (l, base)) in self.lights.iter_mut().zip(&self.base_colors).enumerate() {
+            l.emission = DYN_EMISSION * self.intensity * level;
+            // every light near the sound's colour, each a shade of its own
+            l.color = self.react.map_or(*base, |(_, p)| pitch_color(p, 0.08 * (i as f32 / n - 0.5)));
+        }
     }
 
     /// Every light the renderers draw: the moving ones, then the sun (if any).
@@ -282,5 +442,47 @@ mod tests {
         assert!(lows.count() > 0, "lands");
         assert!(DynLights::new(20, LightMotion::Orbit, &[], 1, c, 5.0, (0.4, 4.0)).len() == MAX_DYN_LIGHTS);
         assert_eq!(light_color(0), [1.0; 3], "black reads as white");
+    }
+
+    #[test]
+    fn style_intensity_and_reactivity() {
+        let c = Vec3A::new(0.0, 0.0, 1.0);
+        let mut l = DynLights::new(3, LightMotion::Orbit, &[0xff0000, 0x00ff00], 1, c, 5.0, (0.4, 4.0));
+        l.set_sun(Some(sun_light(c, 0.5, 1.0)));
+        let sun = l.sun().unwrap();
+        assert_eq!((l.style(), l.intensity()), (LightStyle::Circle, 1.0), "a disc at the standard radiance");
+        l.set_look(LightStyle::Gradient, 4.0);
+        assert!(l.lights[..3].iter().all(|x| x.emission == 4.0 * DYN_EMISSION));
+        assert_eq!((l.style_of(0), l.style_of(3)), (LightStyle::Gradient, LightStyle::Circle), "the sun stays a disc");
+        assert_eq!(l.sun(), Some(sun), "and as bright as it was");
+        l.set_look(LightStyle::Invisible, 99.0);
+        assert_eq!(l.intensity(), INTENSITY_RANGE.1, "clamped");
+        l.set_look(LightStyle::Circle, 2.0);
+        // reactivity: dim in silence, the full intensity when loud; bass red, treble violet
+        l.react(Some((0.0, 0.0)));
+        assert!((l.lights[0].emission - 2.0 * DYN_EMISSION * REACT_FLOOR).abs() < 1e-3);
+        assert!(l.lights[0].color[0] == 1.0 && l.lights[0].color[2] < 0.5, "bass: red {:?}", l.lights[0].color);
+        l.react(Some((1.0, 1.0)));
+        assert_eq!(l.lights[1].emission, 2.0 * DYN_EMISSION);
+        assert!(l.lights[1].color[2] == 1.0 && l.lights[1].color[1] < 0.3, "treble: violet {:?}", l.lights[1].color);
+        assert_ne!(l.lights[0].color, l.lights[2].color, "each a shade of its own");
+        l.react(None);
+        assert_eq!((l.lights[0].color, l.lights[1].color), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), "their own colours back");
+        assert_eq!(l.sun(), Some(sun));
+        assert_eq!("Gradient".parse::<LightStyle>(), Ok(LightStyle::Gradient));
+        assert!("glow".parse::<LightStyle>().is_err());
+    }
+
+    #[test]
+    fn the_glow_fades_out_and_reaches_further_when_brighter() {
+        let (r, e) = (DYN_RADIUS, DYN_EMISSION);
+        assert_eq!(glow(0.0, r, e), e, "full radiance within the light");
+        let near = glow(2.0 * r, r, e);
+        let far = glow(8.0 * r, r, e);
+        assert!(e > near && near > far && far > 0.0, "{near} {far}");
+        assert_eq!(glow(GLOW_REACH * r, r, e), 0.0, "nothing at its reach");
+        assert!(glow(GLOW_REACH * r * 1.9, r, 16.0 * e) > 0.0, "x16 reaches twice as far");
+        assert!(glow(3.0 * r, r, e) < 2.0 && glow(3.0 * r, r, 15.0 * e) > 2.0, "a soft halo, brighter when more intense");
+        assert_eq!(glow(f32::NAN, r, e), 0.0);
     }
 }

@@ -9,7 +9,7 @@ use crate::clock::FpsCurve;
 use crate::color::{self, ColorBy, ColorMap, Gradient, HaloColor};
 use crate::scene::{Arrangement, DISTANCE_SCALE_RANGE, Layout, OrbitCenter, OrbitParams, Ordering, SPACING_RANGE};
 use crate::drive::{Binding, Curve, DELTA_PERIOD_RANGE, INPUTS, Input, MAX_SOLIDS, Trunc};
-use crate::scene::lights::{LightMotion, MAX_DYN_LIGHTS};
+use crate::scene::lights::{INTENSITY_RANGE, LightMotion, LightStyle, MAX_DYN_LIGHTS};
 use crate::scene::sdf::{CURVATURE_RANGE, TRUNCATION_RANGE};
 use crate::metrics::{MetricKind, MetricSpec};
 use crate::overlay::{LEGEND_SIZE_MAX, LEGEND_SIZE_MIN, LegendParams, LegendPos, TagPlace};
@@ -252,6 +252,13 @@ pub struct Config {
     /// Solar layout: a glowing sun in the centre instead of the largest solid.
     pub solar_sun: bool,
     pub dyn_palette: String,
+    /// How the dynamic lights look (gradient, circle or invisible), their
+    /// intensity (1..=15 times the standard radiance), and light
+    /// reactivity: the sound's loudness sets their radiance and its pitch
+    /// their colour.
+    pub dyn_style: LightStyle,
+    pub dyn_intensity: f32,
+    pub dyn_react: bool,
     /// Minimum floor distance: solids float so even their largest halo
     /// clears the floor (off: they rest just above it).
     pub floor_clearance: bool,
@@ -405,6 +412,9 @@ impl Default for Config {
             dyn_motion: LightMotion::Random,
             solar_sun: false,
             dyn_palette: "rainbow".into(),
+            dyn_style: LightStyle::Circle,
+            dyn_intensity: 1.0,
+            dyn_react: false,
             floor_clearance: true,
             tag_fixed_len: false,
             tag_place: TagPlace::Circle,
@@ -573,6 +583,7 @@ impl Config {
         self.curvature = finite_or(self.curvature, 0.0).clamp(CURVATURE_RANGE.0, CURVATURE_RANGE.1);
         self.truncation = finite_or(self.truncation, 0.0).clamp(TRUNCATION_RANGE.0, TRUNCATION_RANGE.1);
         self.dyn_lights = self.dyn_lights.min(MAX_DYN_LIGHTS as u32);
+        self.dyn_intensity = finite_or(self.dyn_intensity, 1.0).clamp(INTENSITY_RANGE.0, INTENSITY_RANGE.1);
         let o = self.orbit_params().sanitized();
         (self.orbit_velocity, self.orbit_inclination, self.orbit_eccentricity, self.orbit_variation) =
             (o.velocity, o.inclination, o.eccentricity, o.variation);

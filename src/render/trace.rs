@@ -7,6 +7,7 @@ use std::f32::consts::TAU;
 use super::lut::ShadowGrid;
 use super::march::{ALL_SOLIDS, GROUND, Hit, floor_radius, march_in, march_solids_in, normal};
 use crate::scene::Scene;
+use crate::scene::lights::{LightStyle, glow};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TraceSettings {
@@ -188,11 +189,15 @@ fn direct_light(scene: &Scene, p: Vec3A, n: Vec3A, rng: &mut fastrand::Rng, s: &
 /// channel (each light's share times its colour) and in all (`[3]`).
 pub type Tint = [f32; 4];
 
-/// Distance along the ray to the nearest dynamic light, and which.
+/// Distance along the ray to the nearest dynamic light drawn as a disc
+/// ([`LightStyle::Circle`]), and which.
 #[inline]
 fn dyn_light_hit(scene: &Scene, ro: Vec3A, rd: Vec3A) -> Option<(f32, usize)> {
     let mut best: Option<(f32, usize)> = None;
     for (i, l) in scene.dyn_lights.lights.iter().enumerate() {
+        if scene.dyn_lights.style_of(i) != LightStyle::Circle {
+            continue;
+        }
         let oc = ro - l.center;
         let b = oc.dot(rd);
         let disc = b * b - (oc.length_squared() - l.radius * l.radius);
@@ -205,6 +210,29 @@ fn dyn_light_hit(scene: &Scene, ro: Vec3A, rd: Vec3A) -> Option<(f32, usize)> {
         }
     }
     best
+}
+
+/// The glow of the dynamic lights drawn as gradients ([`LightStyle::Gradient`])
+/// along a camera ray, those in front of `limit` (where it meets something):
+/// per colour channel and in all, like [`dyn_direct`].
+#[inline]
+fn dyn_glow(scene: &Scene, ro: Vec3A, rd: Vec3A, limit: f32) -> Tint {
+    let mut out = [0.0f32; 4];
+    for (i, l) in scene.dyn_lights.lights.iter().enumerate() {
+        if scene.dyn_lights.style_of(i) != LightStyle::Gradient {
+            continue;
+        }
+        let tc = (l.center - ro).dot(rd);
+        if tc <= 0.0 || tc >= limit {
+            continue;
+        }
+        let g = glow((l.center - (ro + rd * tc)).length(), l.radius, l.emission);
+        for k in 0..3 {
+            out[k] += g * l.color[k];
+        }
+        out[3] += g;
+    }
+    out
 }
 
 /// The dynamic lights at `p` (normal `n`), times `albedo`: each sampled
@@ -331,6 +359,14 @@ pub fn radiance_primary(
             let k = k * k * (3.0 - 2.0 * k);
             acc += (scene.background - acc) * k;
             tint = tint.map(|v| v * (1.0 - k));
+        }
+    }
+    // gradient lights glow over whatever is behind them
+    if dyn_on && scene.dyn_lights.style() == LightStyle::Gradient {
+        let g = dyn_glow(scene, ro0, rd0, primary.map_or(f32::INFINITY, |h| h.t));
+        acc += g[3];
+        for k in 0..4 {
+            tint[k] += g[k];
         }
     }
     (acc, primary, tint)

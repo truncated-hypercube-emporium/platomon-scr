@@ -538,7 +538,7 @@ impl GpuRenderer {
             let r = s.inv_rot;
             solids.push(SolidData {
                 centre: v4(s.center, s.scale),
-                params: [s.inv_scale, s.albedo, curve, 0.0],
+                params: [s.inv_scale, s.albedo, curve, s.poly.tip_radius()],
                 rot0: v4(r.x_axis, 0.0),
                 rot1: v4(r.y_axis, 0.0),
                 rot2: v4(r.z_axis, 0.0),
@@ -584,7 +584,13 @@ impl GpuRenderer {
             ov_off: out.map_or([0; 4], |o| o.ov_off),
             pat,
             halo: out.map_or([0.0; 4], |o| o.halo),
-            dyn_lights: [scene.dyn_lights.len() as u32, 0, 0, 0],
+            // count, the moving lights' style and how many there are (the sun follows)
+            dyn_lights: [
+                scene.dyn_lights.len() as u32,
+                scene.dyn_lights.style().code(),
+                scene.dyn_lights.moving() as u32,
+                0,
+            ],
         };
         // dynamic lights: centre, radius; colour, emission
         let lights: Vec<[f32; 4]> = scene
@@ -1056,6 +1062,7 @@ const _: () = assert!(NO_HIT == 254 && crate::render::march::GROUND == 255);
 mod tests {
     use super::*;
     use crate::render::Renderer;
+    use crate::scene::lights::LightStyle;
     use crate::scene::{AnimParams, GroundParams};
 
     /// The GPU's picture is the CPU's, up to sampling noise (skipped where
@@ -1105,24 +1112,34 @@ mod tests {
         scene.dyn_lights.advance(3.0);
         let (w, h) = (96, 36);
         let rs = RenderSettings { spp: 64, ..RenderSettings::default() };
-        g.render(&scene, w, h, &rs, 1.0, 16).unwrap();
-        let gv = g.view().unwrap();
-        let mut cpu = Renderer::new();
-        cpu.render(&scene, w, h, &rs);
-        let cv = cpu.view().unwrap();
-        assert_eq!((gv.tint.len(), cv.tint.len()), (w * h, w * h));
-        let mut cl = Vec::new();
-        crate::ascii::tone_buffer(cv.radiance, 1.0, &mut cl);
-        let gl = gv.lum.unwrap();
-        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
-        assert!((mean(gl) - mean(&cl)).abs() < 0.01, "mean {} vs {}", mean(gl), mean(&cl));
-        // the same cells tinted, by about as much
-        let weight = |t: &[u32]| t.iter().map(|&x| (x >> 24) as f32 / 255.0).sum::<f32>() / t.len() as f32;
-        let (wg, wc) = (weight(gv.tint), weight(cv.tint));
-        assert!(wc > 0.02 && (wg - wc).abs() < 0.2 * wc, "tint weight GPU {wg} vs CPU {wc}");
-        let lit = |t: &[u32]| t.iter().filter(|&&x| x >> 24 > 20).count();
-        let (a, b) = (lit(gv.tint) as f32, lit(cv.tint) as f32);
-        assert!((a - b).abs() < 0.1 * b.max(1.0), "tinted cells GPU {a} vs CPU {b}");
+        let mut glow_weight = 0.0;
+        for (style, intensity) in [(LightStyle::Circle, 1.0), (LightStyle::Gradient, 3.0), (LightStyle::Invisible, 3.0)] {
+            scene.dyn_lights.set_look(style, intensity);
+            g.render(&scene, w, h, &rs, 1.0, 16).unwrap();
+            let gv = g.view().unwrap();
+            let mut cpu = Renderer::new();
+            cpu.render(&scene, w, h, &rs);
+            let cv = cpu.view().unwrap();
+            assert_eq!((gv.tint.len(), cv.tint.len()), (w * h, w * h));
+            let mut cl = Vec::new();
+            crate::ascii::tone_buffer(cv.radiance, 1.0, &mut cl);
+            let gl = gv.lum.unwrap();
+            let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+            assert!((mean(gl) - mean(&cl)).abs() < 0.01, "{style:?}: mean {} vs {}", mean(gl), mean(&cl));
+            // the same cells tinted, by about as much
+            let weight = |t: &[u32]| t.iter().map(|&x| (x >> 24) as f32 / 255.0).sum::<f32>() / t.len() as f32;
+            let (wg, wc) = (weight(gv.tint), weight(cv.tint));
+            assert!(wc > 0.02 && (wg - wc).abs() < 0.2 * wc, "{style:?}: tint weight GPU {wg} vs CPU {wc}");
+            let lit = |t: &[u32]| t.iter().filter(|&&x| x >> 24 > 20).count();
+            let (a, b) = (lit(gv.tint) as f32, lit(cv.tint) as f32);
+            assert!((a - b).abs() < 0.1 * b.max(1.0), "{style:?}: tinted cells GPU {a} vs CPU {b}");
+            match style {
+                LightStyle::Gradient => glow_weight = wc,
+                // the same light, no glow: less of the picture tinted
+                LightStyle::Invisible => assert!(wc < glow_weight, "invisible {wc} vs gradient {glow_weight}"),
+                LightStyle::Circle => {}
+            }
+        }
     }
 
     #[test]

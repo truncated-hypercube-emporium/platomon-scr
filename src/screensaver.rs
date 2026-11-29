@@ -11,7 +11,7 @@ use crate::metrics::{Channel, MetricKind, MetricSpec};
 use crate::render::{RenderSettings, Renderer, TraceSettings};
 use crate::scene::camera::{CameraMode, CameraParams, OrbitDir};
 use crate::scene::ground::{Pattern, Spin};
-use crate::scene::lights::{LightMotion, MAX_DYN_LIGHTS};
+use crate::scene::lights::{INTENSITY_RANGE, LightMotion, LightStyle, MAX_DYN_LIGHTS};
 use crate::scene::sdf::SolidKind;
 use crate::scene::{AnimParams, Layout, OrbitCenter, Ordering, Scene, SlotLayout};
 use crate::color::{self, ColorBy};
@@ -184,6 +184,7 @@ pub fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
     let mut scene =
         Scene::arranged(&layouts, &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots)).with_ground(&cfg.ground_params());
     scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
+    scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
     scene
 }
 
@@ -343,6 +344,9 @@ pub fn plan_config(d: &Display, seed: u64, s: &ScrSettings) -> Config {
     config.solar_sun = s.solar_sun;
     config.dyn_motion = s.dyn_motion;
     config.dyn_palette = s.dyn_palette.clone();
+    config.dyn_style = s.dyn_style;
+    config.dyn_intensity = s.dyn_intensity as f32;
+    config.dyn_react = s.dyn_react;
     config.tag_fixed_len = s.tag_fixed;
     config.tag_place = s.tag_place;
     config.halo_color = s.halo_color;
@@ -604,6 +608,10 @@ pub struct ScrSettings {
     /// Solar layout: a dynamic sun light replaces the central solid.
     pub solar_sun: bool,
     pub dyn_palette: String,
+    /// Light style, light intensity (1..=15) and light reactivity.
+    pub dyn_style: LightStyle,
+    pub dyn_intensity: u8,
+    pub dyn_react: bool,
     /// Fixed tag length: leader lines keep one length.
     pub tag_fixed: bool,
     /// Solid tags: each solid's metric floats at a fixed place on screen,
@@ -675,6 +683,9 @@ impl Default for ScrSettings {
             dyn_motion: LightMotion::Random,
             solar_sun: false,
             dyn_palette: "rainbow".into(),
+            dyn_style: LightStyle::Circle,
+            dyn_intensity: 1,
+            dyn_react: false,
             tag_fixed: false,
             tags: true,
             tag_color: crate::color::TagColor::Complement,
@@ -1020,6 +1031,9 @@ pub fn help(key: &str) -> &'static str {
         "halo_bands" => "On: each solid's halo follows its own frequency band, simple solids the bass and complex ones the treble. Off: every halo follows the overall level.",
         "dyn_lights" => "Small coloured lights (0 to 10) that move among the solids, lighting and tinting whatever the camera sees, with soft shadows; looking straight at one shows its glow. Each light costs about one more shadow ray per sample, so many of them slow rendering (the governor makes up for it).",
         "dyn_motion" => "How the dynamic lights move. Random: each wanders smoothly over and among the solids. Orbit: each circles the scene at its own radius, height, speed and direction. Pogo: each hops from spot to spot in high arcs, touching down near the floor.",
+        "dyn_style" => "How the dynamic lights themselves look (what they light is the same). Gradient: a soft radial glow, brightest at the light and fading out, reaching further the higher the light intensity. Circle: a solid disc. Invisible: not drawn at all, only their light and shadows show. The solar layout's sun is always a disc.",
+        "dyn_intensity" => "How bright the dynamic lights are, x1 (standard) to x15: light falls off with distance, so x4 lights a surface twice as far away as brightly, and a gradient light's glow reaches further. With light reactivity on, this is their brightness at full loudness.",
+        "dyn_react" => "Light reactivity: the dynamic lights follow what the computer is playing. Loudness sets their brightness (dim in silence, the full light intensity when loud) and pitch their colour: bass red, through yellow, green and blue, to treble violet, each light a shade of its own. Off: the light colours and intensity as set.",
         "dyn_palette" => "The dynamic lights' colours, spread evenly along the palette: a colour preset (Rainbow gives every light its own hue), White, or Match (the solids' colour). Each is used at full brightness.",
         "floor_clearance" => "Keep the solids off the floor so nothing clips into it: they float high enough that even the largest sound halo clears the floor (the camera aims higher with them). Off, they rest just above the floor at any size: lower and grounded, but a big halo can dip into the floor.",
         "far_ground" => "Draw the floor 8 times further out, toward the horizon. Past the normal distance it is shaded cheaply (averaged pattern, exact lighting, no sampling), so it costs little.",
@@ -1375,6 +1389,13 @@ pub fn choices() -> Vec<Choice> {
         ),
         always("dyn_lights", "Dynamic lights", (0..=MAX_DYN_LIGHTS).map(|n| opt(&n.to_string(), &n.to_string())).collect()),
         always("dyn_motion", "Light movement", vec![opt("random", "Random"), opt("orbit", "Orbit"), opt("pogo", "Pogo")]),
+        always("dyn_style", "Light style", vec![opt("gradient", "Gradient"), opt("circle", "Circle"), opt("invisible", "Invisible")]),
+        always(
+            "dyn_intensity",
+            "Light intensity",
+            (INTENSITY_RANGE.0 as u32..=INTENSITY_RANGE.1 as u32).map(|n| opt(&n.to_string(), &format!("x{n}"))).collect(),
+        ),
+        always("dyn_react", "Light reactivity", on_off()),
         styled("sound", "Sound halo", on_off()),
         tuning_styled(
             "halo_swing",
@@ -1500,6 +1521,9 @@ impl ScrSettings {
             ("solar_sun", on_off(self.solar_sun)),
             ("dyn_motion", self.dyn_motion.id().into()),
             ("dyn_palette", self.dyn_palette.clone()),
+            ("dyn_style", self.dyn_style.id().into()),
+            ("dyn_intensity", self.dyn_intensity.to_string()),
+            ("dyn_react", on_off(self.dyn_react)),
             ("tag_fixed", on_off(self.tag_fixed)),
             ("tags", on_off(self.tags)),
             ("tag_color", self.tag_color.id()),
@@ -1619,6 +1643,11 @@ impl ScrSettings {
             dyn_motion: val("dyn_motion").and_then(|v| v.parse().ok()).unwrap_or(d.dyn_motion),
             solar_sun: flag("solar_sun", d.solar_sun),
             dyn_palette: val("dyn_palette").filter(|v| dyn_palettes().iter().any(|(id, _)| id == v)).unwrap_or(d.dyn_palette.clone()),
+            dyn_style: val("dyn_style").and_then(|v| v.parse().ok()).unwrap_or(d.dyn_style),
+            dyn_intensity: num("dyn_intensity")
+                .filter(|n| (INTENSITY_RANGE.0 as u32..=INTENSITY_RANGE.1 as u32).contains(n))
+                .map_or(d.dyn_intensity, |n| n as u8),
+            dyn_react: flag("dyn_react", d.dyn_react),
             tag_fixed: flag("tag_fixed", d.tag_fixed),
             tags: flag("tags", d.tags),
             tag_color: val("tag_color").and_then(|v| v.parse().ok()).unwrap_or(d.tag_color),
@@ -2026,6 +2055,9 @@ mod tests {
             dyn_motion: LightMotion::Pogo,
             solar_sun: true,
             dyn_palette: "match".into(),
+            dyn_style: LightStyle::Gradient,
+            dyn_intensity: 9,
+            dyn_react: true,
             tag_fixed: true,
             tags: false,
             tag_color: crate::color::TagColor::Theme,

@@ -334,6 +334,14 @@ fn dish_depth(t: f32, o: f32, rho: f32) -> f32 {
     t * (DISH_DEPTH * o).min(DISH_MAX_RHO * rho)
 }
 
+/// Every dish passes through its face's corners, so deep dishes leave the
+/// vertices as points and filaments of no width that a marcher only catches
+/// now and then (sparkles out at the circumsphere). A sphere this much
+/// smaller than the circumsphere at curvature -10 (in proportion above it)
+/// cuts them off, and the solid is scaled back up by as much, so tips that
+/// reach the sphere reach the circumsphere again.
+const TIP_CUT: f32 = 0.15;
+
 /// Truncation factor range: 0 = the solid itself, 1 = every vertex cut down
 /// to its edges' midpoints (rectified: a cube becomes a cuboctahedron).
 pub const TRUNCATION_RANGE: (f32, f32) = (0.0, 1.0);
@@ -504,6 +512,17 @@ impl Polyhedron {
         }
     }
 
+    /// Concave: the radius of the sphere that cuts off the vertex points
+    /// ([`TIP_CUT`]), which [`Polyhedron::eval`] scales back out to 1; 1
+    /// otherwise.
+    pub fn tip_radius(&self) -> f32 {
+        if self.curve < 0.0 {
+            1.0 + TIP_CUT * self.curve
+        } else {
+            1.0
+        }
+    }
+
     /// Curvature, [`CURVATURE_RANGE`].
     pub fn curvature(&self) -> f32 {
         self.curve * CURVATURE_RANGE.1
@@ -627,18 +646,21 @@ impl Polyhedron {
     /// Curved solids stay valid bounds (never more than the true distance):
     /// convex ones blend the flat bound with the circumsphere's exact
     /// distance (a convex blend of 1-Lipschitz functions), concave ones
-    /// intersect the flat solid with the outsides of the dish spheres.
-    /// Either way the solid stays inside its circumsphere.
+    /// intersect the flat solid with the outsides of the dish spheres, cut
+    /// the vertex points off with the tip sphere and scale back up by as
+    /// much ([`TIP_CUT`]). Either way the solid stays inside its circumsphere.
     #[inline(always)]
     pub fn eval(&self, p: Vec3A) -> f32 {
-        let flat = self.eval_flat(p);
         if self.curve == 0.0 {
-            flat
+            self.eval_flat(p)
         } else if self.curve > 0.0 {
+            let flat = self.eval_flat(p);
             flat + self.curve * (p.length() - 1.0 - flat)
         } else {
-            let mut m = flat;
+            let tip = self.tip_radius();
+            let p = p * tip;
             let pp = p.length_squared();
+            let mut m = self.eval_flat(p).max(pp.sqrt() - tip);
             for k in 0..self.n {
                 let x = p.dot(self.axes[k]);
                 let x = if self.symmetric { x.abs() } else { x };
@@ -646,7 +668,7 @@ impl Polyhedron {
                 let dx = x - cd;
                 m = m.max(r - ((pp - x * x).max(0.0) + dx * dx).sqrt());
             }
-            m
+            m / tip
         }
     }
 
@@ -820,7 +842,9 @@ mod tests {
             for _ in 0..200 {
                 let p = rand_p(&mut rng, 1.6);
                 assert!((sphere.eval(p) - (p.length() - 1.0)).abs() < 1e-5, "{k:?} +10 is the circumsphere");
-                assert!(dished.eval(p) >= flat.eval(p) - 1e-6, "{k:?} concave stays inside the flat solid");
+                // (scaled up by 1 / its tip radius)
+                let tip = dished.tip_radius();
+                assert!(dished.eval(p) >= flat.eval(p * tip) / tip - 1e-6, "{k:?} concave stays inside the flat solid");
                 for c in [-10.0, -4.0, 3.0, 10.0] {
                     let s = flat.with_curvature(c);
                     if p.length() > 1.0 + 1e-4 {
@@ -835,8 +859,19 @@ mod tests {
                 let s = flat.with_curvature(c);
                 assert!(s.eval(Vec3A::ZERO) < 0.0, "{k:?} c={c}: the centre is solid");
                 // (the outermost corners: a rhombus's or kite's nearer ones are carved too)
+                assert_eq!(s.tip_radius() < 1.0, c < 0.0, "{k:?} c={c}: only dishes cut the tips");
                 for v in flat.vertices().into_iter().filter(|v| v.length() > 0.999) {
-                    assert!(s.eval(v).abs() < 1e-3, "{k:?} c={c}: vertices stay on the surface ({})", s.eval(v));
+                    if c > 0.0 {
+                        assert!(s.eval(v).abs() < 1e-3, "{k:?} c={c}: vertices stay on the surface ({})", s.eval(v));
+                    } else {
+                        // deep dishes carve the vertex's own axis away below it
+                        // and would leave the vertex itself a lone point on the
+                        // surface: cut off, so the tip either stops clearly
+                        // short of it or has a body just behind it
+                        let (d, behind) = (s.eval(v), s.eval(v * 0.97));
+                        assert!(d > -1e-3, "{k:?} c={c}: past the circumsphere ({d})");
+                        assert!(d > 5e-3 || behind < -3e-3, "{k:?} c={c}: a lone vertex point ({d}, behind it {behind})");
+                    }
                 }
             }
             // each face's centre: pushed out by a bulge, carved in by a dish
@@ -845,8 +880,12 @@ mod tests {
                 let rho = (0..flat.n).find(|&a| (flat.axes[a].dot(n).abs() - 1.0).abs() < 1e-4 && (flat.offs[a] - o).abs() < 1e-4).map_or(1.0, |a| flat.rho[a]);
                 assert!(flat.with_curvature(5.0).eval(fc) < -1e-3, "{k:?} bulge covers the face centre");
                 let d = dished.eval(fc);
-                // (at least its own dish's depth: a bigger neighbour's dish can cut deeper)
-                assert!(d >= dish_depth(1.0, o, rho) - 2e-3 && d > 0.05, "{k:?} dish depth at the face centre: {d}");
+                // (at least its own dish's depth: a bigger neighbour's dish can cut
+                // deeper; less the rescale, which lifts the dish's floor toward it)
+                let tip = dished.tip_radius();
+                let want = (dish_depth(1.0, o, rho) - o * (1.0 - tip)) / tip;
+                // (a small face near the circumsphere keeps only a shallow dish)
+                assert!(d >= want - 2e-3 && d > 5e-3, "{k:?} dish depth at the face centre: {d}");
             }
         }
     }
