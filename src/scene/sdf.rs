@@ -126,6 +126,26 @@ impl SolidKind {
     pub fn vertex_uniform(self) -> bool {
         !matches!(self, SolidKind::RhombicDodecahedron | SolidKind::RhombicTriacontahedron)
     }
+
+    /// The solids the shape drop-downs offer: all but the truncated ones,
+    /// which are their parent at a truncation factor ([`Self::truncation_of`]).
+    pub fn listed() -> impl Iterator<Item = SolidKind> {
+        Self::ALL.into_iter().filter(|k| k.truncation_of().is_none())
+    }
+
+    /// A truncated solid as its parent and the truncation factor that makes
+    /// it ([`Polyhedron::set_truncation`]): the truncated cube is a cube at
+    /// 2·(1 / (2 + √2)).
+    pub fn truncation_of(self) -> Option<(SolidKind, f32)> {
+        match self {
+            SolidKind::TruncatedTetrahedron => Some((SolidKind::Tetrahedron, 2.0 * CUT_TRI)),
+            SolidKind::TruncatedCube => Some((SolidKind::Cube, 2.0 * CUT_SQUARE)),
+            SolidKind::TruncatedOctahedron => Some((SolidKind::Octahedron, 2.0 * CUT_TRI)),
+            SolidKind::TruncatedIcosahedron => Some((SolidKind::Icosahedron, 2.0 * CUT_TRI)),
+            SolidKind::TruncatedDodecahedron => Some((SolidKind::Dodecahedron, 2.0 * CUT_PENTA)),
+            _ => None,
+        }
+    }
 }
 
 fn v(x: f32, y: f32, z: f32) -> Vec3A {
@@ -314,6 +334,78 @@ fn dish_depth(t: f32, o: f32, rho: f32) -> f32 {
     t * (DISH_DEPTH * o).min(DISH_MAX_RHO * rho)
 }
 
+/// Truncation factor range: 0 = the solid itself, 1 = every vertex cut down
+/// to its edges' midpoints (rectified: a cube becomes a cuboctahedron).
+pub const TRUNCATION_RANGE: (f32, f32) = (0.0, 1.0);
+/// Below this a solid is drawn untruncated.
+const TRUNCATION_NONE: f32 = 0.005;
+/// Most vertex-cut axes (the truncated icosahedron's 60 vertices, in pairs).
+pub const MAX_CUTS: usize = 32;
+
+/// A solid's vertices as truncation cuts them (circumradius 1): one cut
+/// axis per vertex (per opposite pair when centrally symmetric), how far
+/// along it the vertex is and its nearest edge midpoint (where truncation 1
+/// cuts), and the edges, whose surviving middles give the circumradius.
+struct Cuts {
+    axes: Vec<Vec3A>,
+    /// Vertex distance, nearest-midpoint distance, along each axis.
+    reach: Vec<(f32, f32)>,
+    /// Each edge's ends and their cut axes.
+    edges: Vec<(Vec3A, Vec3A, usize, usize)>,
+}
+
+fn cuts_of(kind: SolidKind) -> Cuts {
+    let (normals, offsets, symmetric) = planes(kind);
+    let pl = full_planes(&normals, &offsets, symmetric);
+    let raw = enumerate_vertices(&pl);
+    let circum = raw.iter().map(|p| p.length()).fold(0.0f32, f32::max).max(1e-6);
+    let verts: Vec<Vec3A> = raw.iter().map(|v| *v / circum).collect();
+    let pl: Vec<(Vec3A, f32)> = pl.iter().map(|(n, o)| (*n, o / circum)).collect();
+    let on: Vec<Vec<usize>> =
+        verts.iter().map(|v| (0..pl.len()).filter(|&f| (v.dot(pl[f].0) - pl[f].1).abs() < 1e-3).collect()).collect();
+    let mut pairs = Vec::new();
+    for a in 0..verts.len() {
+        for b in a + 1..verts.len() {
+            if on[a].iter().filter(|f| on[b].contains(f)).count() >= 2 {
+                pairs.push((a, b));
+            }
+        }
+    }
+    // one axis per vertex, or per ± pair
+    let mut axes: Vec<Vec3A> = Vec::new();
+    let mut axis_of = vec![0usize; verts.len()];
+    for (i, v) in verts.iter().enumerate() {
+        let d = v.normalize();
+        match axes.iter().position(|a| symmetric && (*a + d).length() < 1e-4) {
+            Some(k) => axis_of[i] = k,
+            None => {
+                axis_of[i] = axes.len();
+                axes.push(d);
+            }
+        }
+    }
+    let mut reach = vec![(0.0f32, f32::MIN); axes.len()];
+    for &(a, b) in &pairs {
+        for (v, w) in [(a, b), (b, a)] {
+            let (k, vv) = (axis_of[v], verts[v]);
+            let r = vv.length();
+            // the edge's midpoint, along the vertex's axis
+            let m = (r * r + vv.dot(verts[w])) / (2.0 * r);
+            reach[k] = (r, reach[k].1.max(m));
+        }
+    }
+    let edges = pairs.iter().map(|&(a, b)| (verts[a], verts[b], axis_of[a], axis_of[b])).collect();
+    assert!(axes.len() <= MAX_CUTS, "{kind:?}: too many vertices to truncate");
+    Cuts { axes, reach, edges }
+}
+
+/// Every solid's [`Cuts`], made once.
+fn cuts(kind: SolidKind) -> &'static Cuts {
+    static ALL: std::sync::OnceLock<Vec<Cuts>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| SolidKind::ALL.into_iter().map(cuts_of).collect());
+    &all[SolidKind::ALL.iter().position(|k| *k == kind).unwrap_or(0)]
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Polyhedron {
     kind: SolidKind,
@@ -324,11 +416,20 @@ pub struct Polyhedron {
     inradius: f32,
     /// Each axis's face circumradius: from the face's centre to its corners.
     rho: [f32; MAX_AXES],
+    /// The face offsets and corner radii untruncated.
+    base_offs: [f32; MAX_AXES],
+    base_rho: [f32; MAX_AXES],
     /// Curvature / 10, -1..=1 (0 = flat).
     curve: f32,
     /// Concave: each face's dish, a sphere (its centre's distance along
     /// the axis, its radius) that passes through the face's corners.
     dish: [(f32, f32); MAX_AXES],
+    /// Truncation factor, [`TRUNCATION_RANGE`] (0 = none).
+    trunc: f32,
+    /// Truncated: the vertex cuts (`n_cut` of them; none untruncated).
+    cut_axes: [Vec3A; MAX_CUTS],
+    cut_offs: [f32; MAX_CUTS],
+    n_cut: usize,
 }
 
 impl Polyhedron {
@@ -355,7 +456,23 @@ impl Polyhedron {
                 .map(|v| (v - a * o).length())
                 .fold(0.0f32, f32::max);
         }
-        Self { kind, axes, offs, n, symmetric, inradius, rho, curve: 0.0, dish: [(0.0, 0.0); MAX_AXES] }
+        Self {
+            kind,
+            axes,
+            offs,
+            n,
+            symmetric,
+            inradius,
+            rho,
+            base_offs: offs,
+            base_rho: rho,
+            curve: 0.0,
+            dish: [(0.0, 0.0); MAX_AXES],
+            trunc: 0.0,
+            cut_axes: [Vec3A::ZERO; MAX_CUTS],
+            cut_offs: [0.0; MAX_CUTS],
+            n_cut: 0,
+        }
     }
 
     /// The solid with curvature `c` ([`CURVATURE_RANGE`]): positive bulges
@@ -373,6 +490,10 @@ impl Polyhedron {
             return;
         }
         self.curve = c / CURVATURE_RANGE.1;
+        self.refresh_dishes();
+    }
+
+    fn refresh_dishes(&mut self) {
         if self.curve < 0.0 {
             for k in 0..self.n {
                 let (o, rho) = (self.offs[k], self.rho[k]);
@@ -386,6 +507,64 @@ impl Polyhedron {
     /// Curvature, [`CURVATURE_RANGE`].
     pub fn curvature(&self) -> f32 {
         self.curve * CURVATURE_RANGE.1
+    }
+
+    /// The solid with truncation factor `t` ([`Self::set_truncation`]).
+    pub fn with_truncation(mut self, t: f32) -> Self {
+        self.set_truncation(t);
+        self
+    }
+
+    /// Cut every vertex off, `t` ([`TRUNCATION_RANGE`]) of the way down to
+    /// its edges' midpoints: 0 = the solid, 1 = rectified (a cube's
+    /// cuboctahedron). The result is scaled back to circumradius 1, so a
+    /// cube at 2 / (2 + √2) is exactly the truncated cube.
+    pub fn set_truncation(&mut self, t: f32) {
+        let t = if t.is_finite() { t.clamp(TRUNCATION_RANGE.0, TRUNCATION_RANGE.1) } else { 0.0 };
+        let t = if t < TRUNCATION_NONE { 0.0 } else { t };
+        if t == self.trunc {
+            return;
+        }
+        self.trunc = t;
+        let c = cuts(self.kind);
+        let d = |k: usize| {
+            let (r, m) = c.reach[k];
+            r - t * (r - m)
+        };
+        // the new circumradius: the farthest end of any edge's surviving middle
+        let mut circum = if t == 0.0 { 1.0 } else { 0.0f32 };
+        if t > 0.0 {
+            for &(a, b, ka, kb) in &c.edges {
+                for (v, w, k) in [(a, b, ka), (b, a, kb)] {
+                    let r = v.length();
+                    let s = ((r - d(k)) / (r - w.dot(v) / r).max(1e-6)).clamp(0.0, 0.5);
+                    circum = circum.max((v + (w - v) * s).length());
+                }
+            }
+        }
+        let circum = circum.max(1e-3);
+        for k in 0..self.n {
+            self.offs[k] = self.base_offs[k] / circum;
+            self.rho[k] = self.base_rho[k] / circum;
+        }
+        self.n_cut = if t > 0.0 { c.axes.len() } else { 0 };
+        for k in 0..self.n_cut {
+            self.cut_axes[k] = c.axes[k];
+            self.cut_offs[k] = d(k) / circum;
+        }
+        self.inradius = self.offs[..self.n].iter().chain(&self.cut_offs[..self.n_cut]).copied().fold(f32::INFINITY, f32::min);
+        self.refresh_dishes();
+    }
+
+    /// Truncation factor, [`TRUNCATION_RANGE`].
+    pub fn truncation(&self) -> f32 {
+        self.trunc
+    }
+
+    /// The vertex cuts (normals, offsets; symmetric like the faces), for the
+    /// GPU: none untruncated.
+    pub fn cut_planes(&self) -> (&[Vec3A], &[f32]) {
+        (&self.cut_axes[..self.n_cut], &self.cut_offs[..self.n_cut])
     }
 
     /// Curvature / 10 and each axis's dish (centre distance, radius), for the GPU.
@@ -408,9 +587,12 @@ impl Polyhedron {
         self.inradius
     }
 
-    /// All face planes (normal, offset), both members of symmetric pairs.
+    /// All face planes (normal, offset), both members of symmetric pairs,
+    /// the vertex cuts' too when truncated.
     pub fn face_planes(&self) -> Vec<(Vec3A, f32)> {
-        full_planes(&self.axes[..self.n], &self.offs[..self.n], self.symmetric)
+        let mut out = full_planes(&self.axes[..self.n], &self.offs[..self.n], self.symmetric);
+        out.extend(full_planes(&self.cut_axes[..self.n_cut], &self.cut_offs[..self.n_cut], self.symmetric));
+        out
     }
 
     /// Vertices at circumradius 1.
@@ -470,6 +652,20 @@ impl Polyhedron {
 
     #[inline(always)]
     fn eval_flat(&self, p: Vec3A) -> f32 {
+        let m = self.eval_faces(p);
+        if self.n_cut == 0 {
+            return m;
+        }
+        let (axes, offs) = (&self.cut_axes[..self.n_cut], &self.cut_offs[..self.n_cut]);
+        if self.symmetric {
+            axes.iter().zip(offs).fold(m, |m, (a, o)| m.max(p.dot(*a).abs() - o))
+        } else {
+            axes.iter().zip(offs).fold(m, |m, (a, o)| m.max(p.dot(*a) - o))
+        }
+    }
+
+    #[inline(always)]
+    fn eval_faces(&self, p: Vec3A) -> f32 {
         match self.kind {
             SolidKind::Cube => p.abs().max_element() - self.offs[0],
             SolidKind::Octahedron => p.abs().element_sum() * INV_SQRT3 - self.offs[0],
@@ -652,6 +848,48 @@ mod tests {
                 // (at least its own dish's depth: a bigger neighbour's dish can cut deeper)
                 assert!(d >= dish_depth(1.0, o, rho) - 2e-3 && d > 0.05, "{k:?} dish depth at the face centre: {d}");
             }
+        }
+    }
+
+    #[test]
+    fn truncation_makes_the_truncated_and_rectified_solids() {
+        let mut rng = fastrand::Rng::with_seed(4);
+        let same = |a: &Polyhedron, b: &Polyhedron, rng: &mut fastrand::Rng, what: &str| {
+            for _ in 0..400 {
+                let p = Vec3A::new(rng.f32() * 2.0 - 1.0, rng.f32() * 2.0 - 1.0, rng.f32() * 2.0 - 1.0) * 1.3;
+                assert!((a.eval(p) - b.eval(p)).abs() < 2e-4, "{what}: {} vs {}", a.eval(p), b.eval(p));
+            }
+        };
+        let hidden: Vec<SolidKind> = SolidKind::ALL.into_iter().filter(|k| !SolidKind::listed().any(|l| l == *k)).collect();
+        assert_eq!(hidden.len(), 5, "the five truncated solids are left out of the drop-downs");
+        for k in hidden {
+            let (parent, t) = k.truncation_of().unwrap();
+            same(&Polyhedron::new(parent).with_truncation(t), &Polyhedron::new(k), &mut rng, k.id());
+        }
+        for (parent, rectified) in [
+            (SolidKind::Cube, SolidKind::Cuboctahedron),
+            (SolidKind::Octahedron, SolidKind::Cuboctahedron),
+            (SolidKind::Dodecahedron, SolidKind::Icosidodecahedron),
+            (SolidKind::Icosahedron, SolidKind::Icosidodecahedron),
+            (SolidKind::Tetrahedron, SolidKind::Octahedron),
+        ] {
+            same(&Polyhedron::new(parent).with_truncation(1.0), &Polyhedron::new(rectified), &mut rng, parent.id());
+        }
+        for k in SolidKind::ALL {
+            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                let p = Polyhedron::new(k).with_truncation(t).with_curvature(-4.0);
+                let max = p.vertices().iter().map(|q| q.length()).fold(0.0, f32::max);
+                assert!((max - 1.0).abs() < 2e-3, "{k:?} t={t}: circumradius {max}");
+                assert!(p.eval(Vec3A::ZERO) < 0.0, "{k:?} t={t}: the centre is solid");
+                assert!((p.eval(Vec3A::ZERO) + p.inradius()).abs() < 1e-4 || p.curvature() != 0.0);
+                for _ in 0..50 {
+                    let a = Vec3A::new(rng.f32() * 2.0 - 1.0, rng.f32() * 2.0 - 1.0, rng.f32() * 2.0 - 1.0) * 1.5;
+                    let b = a + Vec3A::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5) * 0.3;
+                    assert!((p.eval(a) - p.eval(b)).abs() <= (a - b).length() + 1e-4, "{k:?} t={t}: 1-Lipschitz");
+                }
+            }
+            assert_eq!(Polyhedron::new(k).with_truncation(0.002).truncation(), 0.0, "tiny truncation: none");
+            assert_eq!(Polyhedron::new(k).with_truncation(0.5).with_truncation(0.0).face_planes().len(), k.counts().0);
         }
     }
 

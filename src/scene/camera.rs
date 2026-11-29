@@ -208,6 +208,20 @@ pub struct CameraRig {
 }
 
 impl CameraRig {
+    /// Carry on from `old` (the rig before a settings change): where it is
+    /// in its orbit and arc, and the focus mode's smoothed eye and aim, so
+    /// the camera doesn't jump back to its start.
+    pub fn carry_phase(&mut self, old: &CameraRig) {
+        self.angle = old.angle;
+        self.arc_t = old.arc_t;
+        if self.mode == old.mode {
+            self.eye = old.eye;
+            self.look = old.look;
+            self.zoom = old.zoom;
+            self.fitted = old.fitted;
+        }
+    }
+
     /// `centroid`: mean solid position; `extent`: layout radius around it.
     pub fn new(p: &CameraParams, centroid: Vec3A, extent: f32) -> Self {
         let dir = match p.dir {

@@ -12,7 +12,7 @@ use glam::{Mat3A, Vec2, Vec3A};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
-use crate::metrics::Channel;
+use crate::metrics::{Channel, Ema};
 pub use camera::{Camera, CameraParams, CameraRig};
 pub use ground::{Ground, GroundParams, GroundShade, Pattern, PatternShape};
 pub use orbit::{OrbitCenter, OrbitParams, Orbits};
@@ -80,6 +80,43 @@ pub struct Light {
     pub radius: f32,
     pub emission: f32,
 }
+
+impl Light {
+    /// `self` blended toward `other` by `w` (0 = self, 1 = other).
+    fn lerp(self, other: Light, w: f32) -> Light {
+        Light {
+            center: self.center.lerp(other.center, w),
+            radius: self.radius + (other.radius - self.radius) * w,
+            emission: self.emission + (other.emission - self.emission) * w,
+        }
+    }
+}
+
+/// `to` blended toward `from` by `w` (0 = `to`, 1 = `from`).
+fn blend_camera(to: Camera, from: Camera, w: f32) -> Camera {
+    let forward = to.forward.lerp(from.forward, w).try_normalize().unwrap_or(to.forward);
+    let right = forward.cross(Vec3A::Z).try_normalize().unwrap_or(to.right);
+    Camera {
+        pos: to.pos.lerp(from.pos, w),
+        forward,
+        right,
+        up: right.cross(forward),
+        hfov: to.hfov + (from.hfov - to.hfov) * w,
+        vfov: to.vfov + (from.vfov - to.vfov) * w,
+    }
+}
+
+/// Smooth changes. After a settings change solids glide to their new
+/// places, and the camera and light to theirs, with this time constant
+/// (seconds)...
+const GLIDE_TAU: f32 = 0.5;
+/// ...and sizes ease (rather than follow their inputs at once) this long.
+const EASE_SECS: f32 = 2.0;
+/// Curvature and truncation follow their settings with this time constant.
+const SHAPE_TAU: f32 = 0.35;
+/// A solid changing shape shrinks away and grows back as the new one, each
+/// way over this many seconds (a new solid grows in the same way).
+const SWAP_SECS: f32 = 0.35;
 
 /// Where the light sits relative to the centroid, per unit of layout scale,
 /// and its radius (tuned on the default 5-solid ring).
@@ -522,6 +559,22 @@ pub struct Scene {
     pub size_factor: Vec<f32>,
     /// The dynamic lights (none unless [`Scene::set_dynamic_lights`]).
     pub dyn_lights: lights::DynLights,
+    /// Per solid: its size (scale before `presence`), its offset from its
+    /// place (gliding to nothing), how present it is (0 = shrunk away, while
+    /// changing shape or appearing) and the shape it is changing to, and
+    /// the curvature and truncation it is heading for.
+    size: Vec<f32>,
+    glide: Vec<Vec3A>,
+    presence: Vec<f32>,
+    pending: Vec<Option<SolidKind>>,
+    curve_aim: Vec<f32>,
+    trunc_aim: Vec<f32>,
+    /// After a settings change: seconds sizes still ease for, and the
+    /// camera and light it started from with how much of them still shows
+    /// (fading to nothing), and the light it is heading for.
+    easing: f32,
+    from: Option<(Camera, Light, f32)>,
+    light_aim: Light,
 }
 
 impl Scene {
@@ -692,14 +745,25 @@ impl Scene {
             distance_scale: k_dist,
             size_factor,
             dyn_lights: lights::DynLights::default(),
+            size: vec![anim.min_scale; slots.len()],
+            glide: vec![Vec3A::ZERO; slots.len()],
+            presence: vec![1.0; slots.len()],
+            pending: vec![None; slots.len()],
+            curve_aim: vec![0.0; slots.len()],
+            trunc_aim: vec![0.0; slots.len()],
+            easing: 0.0,
+            from: None,
+            light_aim: light,
         };
         for i in 0..s.solids.len() {
-            s.set_scale(i, anim.min_scale * s.size_factor[i]);
+            s.size[i] = anim.min_scale * s.size_factor[i];
+            s.set_scale(i, s.size[i]);
         }
         // a sun light in the centre: the scene's own light dims to let it lead
         if let Some(sys) = s.solar.as_ref().filter(|sys| sys.sun_light()) {
             s.dyn_lights.set_sun(Some(lights::sun_light(sys.centre, sys.sun_radius, 0.0)));
             s.light.emission *= SUN_MAIN_LIGHT;
+            s.light_aim = s.light;
         }
         s.refresh_transforms();
         s
@@ -717,31 +781,141 @@ impl Scene {
         Self::new(&slots, anim, &CameraParams::default())
     }
 
-    fn set_scale(&mut self, i: usize, scale: f32) {
-        let r = (scale * BASE_RADIUS).max(1e-3);
-        let float_z = self.float_z();
-        let inst = &mut self.solids[i];
-        inst.scale = r;
-        inst.inv_scale = 1.0 / r;
-        inst.center = if self.grounded && self.halo_clearance {
+    /// Solid `i`'s centre at circumradius `r`, before any glide.
+    fn base_center(&self, i: usize, r: f32) -> Vec3A {
+        if self.grounded && self.halo_clearance {
             // Float at a fixed height whatever the size, high enough that the
             // largest halo never dips into the ground.
-            self.ring_pos[i] + Vec3A::new(0.0, 0.0, float_z)
+            self.ring_pos[i] + Vec3A::new(0.0, 0.0, self.float_z())
         } else if self.grounded {
             // rest just above the ground at whatever size
             self.ring_pos[i] + Vec3A::new(0.0, 0.0, r + HOVER)
         } else {
             self.ring_pos[i]
-        };
-    }
-
-    /// Give solid `i` another shape (a solid driven by complexity); its
-    /// place, size and spin carry on.
-    pub fn set_kind(&mut self, i: usize, kind: SolidKind) {
-        if let Some(s) = self.solids.get_mut(i).filter(|s| s.poly.kind() != kind) {
-            s.poly = Polyhedron::new(kind).with_curvature(s.poly.curvature());
         }
     }
+
+    fn set_scale(&mut self, i: usize, scale: f32) {
+        let r = (scale * BASE_RADIUS * self.presence.get(i).copied().unwrap_or(1.0)).max(1e-3);
+        let center = self.base_center(i, r) + self.glide.get(i).copied().unwrap_or(Vec3A::ZERO);
+        let inst = &mut self.solids[i];
+        inst.scale = r;
+        inst.inv_scale = 1.0 / r;
+        inst.center = center;
+    }
+
+    /// Give solid `i` another shape at once; its place, size, spin,
+    /// curvature and truncation carry on.
+    pub fn set_kind(&mut self, i: usize, kind: SolidKind) {
+        if let Some(s) = self.solids.get_mut(i).filter(|s| s.poly.kind() != kind) {
+            s.poly = Polyhedron::new(kind).with_curvature(s.poly.curvature()).with_truncation(s.poly.truncation());
+        }
+        if let Some(p) = self.pending.get_mut(i) {
+            *p = None;
+        }
+    }
+
+    /// Head solid `i` for another shape (a solid driven by complexity, or a
+    /// settings change): it shrinks away and grows back as the new one.
+    pub fn aim_kind(&mut self, i: usize, kind: SolidKind) {
+        if let (Some(s), Some(p)) = (self.solids.get(i), self.pending.get_mut(i)) {
+            *p = (s.poly.kind() != kind).then_some(kind);
+        }
+    }
+
+    /// Head solid `i` for curvature `c`: it bends there smoothly.
+    pub fn aim_curvature(&mut self, i: usize, c: f32) {
+        if let Some(a) = self.curve_aim.get_mut(i) {
+            *a = c;
+        }
+    }
+
+    /// Head solid `i` for truncation factor `t`: its corners are cut smoothly.
+    pub fn aim_truncation(&mut self, i: usize, t: f32) {
+        if let Some(a) = self.trunc_aim.get_mut(i) {
+            *a = t;
+        }
+    }
+
+    /// Set solid `i`'s truncation factor at once, 0 (none) to 1 (every
+    /// vertex cut to its edges' midpoints).
+    pub fn set_truncation(&mut self, i: usize, t: f32) {
+        if let Some(s) = self.solids.get_mut(i) {
+            s.poly.set_truncation(t);
+            self.trunc_aim[i] = s.poly.truncation();
+        }
+    }
+
+    /// Carry on from `old`, the scene before a settings change, instead of
+    /// starting over: each solid keeps its turn, shape, curvature,
+    /// truncation and size and glides from where it was to its new place
+    /// (taking on any new shape, curvature or truncation smoothly); solids
+    /// added grow in; the camera, floor and lights carry on where they were
+    /// and glide to their new settings.
+    pub fn inherit(&mut self, old: &Scene) {
+        let n = self.solids.len().min(old.solids.len());
+        for i in 0..n {
+            self.angles[i] = old.angles[i];
+            self.solids[i].poly = old.solids[i].poly;
+            self.pending[i] = old.pending[i];
+            self.presence[i] = old.presence[i];
+            self.curve_aim[i] = old.curve_aim[i];
+            self.trunc_aim[i] = old.trunc_aim[i];
+            self.size[i] = old.size[i];
+            self.glide[i] = old.solids[i].center - self.base_center(i, old.solids[i].scale);
+        }
+        for i in n..self.solids.len() {
+            self.presence[i] = 0.0;
+        }
+        self.focus = old.focus.filter(|&f| f < self.solids.len());
+        self.rig.carry_phase(&old.rig);
+        self.ground.carry_phase(&old.ground);
+        self.dyn_lights.carry_phase(&old.dyn_lights);
+        self.light_aim = self.light;
+        self.from = Some((old.camera, old.light, 1.0));
+        self.camera = old.camera;
+        self.light = old.light;
+        self.easing = EASE_SECS;
+        for i in 0..self.solids.len() {
+            self.set_scale(i, self.size[i]);
+        }
+        self.refresh_transforms();
+    }
+
+    /// Move the smooth changes on by `dt`: glides, shape changes, and
+    /// curvature and truncation toward their settings (the camera and light
+    /// in [`Scene::update`], once the rig has moved).
+    fn advance_changes(&mut self, dt: f32) {
+        let fade = 1.0 - Ema::alpha(dt, GLIDE_TAU);
+        for g in &mut self.glide {
+            *g = if g.length_squared() < 1e-8 { Vec3A::ZERO } else { *g * fade };
+        }
+        self.easing = (self.easing - dt).max(0.0);
+        let a = Ema::alpha(dt, SHAPE_TAU);
+        for i in 0..self.solids.len() {
+            if let Some(k) = self.pending[i] {
+                self.presence[i] -= dt / SWAP_SECS;
+                if self.presence[i] <= 0.0 {
+                    self.presence[i] = 0.0;
+                    self.set_kind(i, k);
+                }
+            } else if self.presence[i] < 1.0 {
+                self.presence[i] = (self.presence[i] + dt / SWAP_SECS).min(1.0);
+            }
+            let p = &mut self.solids[i].poly;
+            let (c, ca) = (p.curvature(), self.curve_aim[i]);
+            if c != ca {
+                let next = c + (ca - c) * a;
+                p.set_curvature(if (ca - next).abs() < 0.02 { ca } else { next });
+            }
+            let (t, ta) = (p.truncation(), self.trunc_aim[i]);
+            if t != ta {
+                let next = t + (ta - t) * a;
+                p.set_truncation(if (ta - next).abs() < 0.002 { ta } else { next });
+            }
+        }
+    }
+
 
     /// `n` dynamic lights moving by `motion`, coloured from `colors` in
     /// turn, ranging over the layout (out to its extent, from just above
@@ -757,6 +931,7 @@ impl Scene {
     pub fn set_curvature(&mut self, i: usize, c: f32) {
         if let Some(s) = self.solids.get_mut(i) {
             s.poly.set_curvature(c);
+            self.curve_aim[i] = s.poly.curvature();
         }
     }
 
@@ -869,12 +1044,16 @@ impl Scene {
                 self.dyn_lights.set_sun(Some(sun_light(s.centre, s.sun_radius, a)));
             }
         }
+        self.advance_changes(dt);
+        let ease = if self.easing > 0.0 { Ema::alpha(dt, GLIDE_TAU) } else { 1.0 };
         for i in 0..self.solids.len() {
             let c = channels.get(i).copied().unwrap_or_default();
             let (level, sy, sx) = if c.available { (c.level, c.spin_y, c.spin_x) } else { (0.0, 0.0, 0.0) };
             let scale = (anim.min_scale + (anim.max_scale - anim.min_scale) * level.clamp(0.0, 1.0))
                 * self.size_factor.get(i).copied().unwrap_or(1.0);
-            self.set_scale(i, scale);
+            // (easing after a settings change, else following its input)
+            self.size[i] += (scale - self.size[i]) * ease;
+            self.set_scale(i, self.size[i]);
             let yaw_rate = anim.idle_spin + span * sy.clamp(0.0, 1.0);
             let pitch_rate = 0.5 * anim.idle_spin + span * sx.clamp(0.0, 1.0);
             if let Some(r) = self.spin_rates.get_mut(i) {
@@ -893,6 +1072,16 @@ impl Scene {
             self.rig.fit(&spheres, dt);
         }
         self.camera = self.rig.camera();
+        if let Some((cam, light, w)) = &mut self.from {
+            *w *= 1.0 - Ema::alpha(dt, GLIDE_TAU);
+            if *w < 1e-3 {
+                self.from = None;
+                self.light = self.light_aim;
+            } else {
+                self.camera = blend_camera(self.camera, *cam, *w);
+                self.light = self.light_aim.lerp(*light, *w);
+            }
+        }
         self.ground.advance(dt);
         self.dyn_lights.advance(dt);
     }
@@ -904,6 +1093,60 @@ mod tests {
 
     fn full(n: usize) -> Vec<Channel> {
         vec![Channel { available: true, level: 1.0, spin_y: 1.0, spin_x: 1.0, activity: 1.0 }; n]
+    }
+
+    #[test]
+    fn settings_changes_glide_instead_of_starting_over() {
+        let anim = AnimParams::default();
+        let slots: Vec<SlotLayout> = DEFAULT_SOLIDS.iter().map(|&solid| SlotLayout { solid, ring: None }).collect();
+        let mut old = Scene::new(&slots, &anim, &CameraParams::default());
+        for _ in 0..20 {
+            old.update(&full(5), &anim, 0.05);
+        }
+        // another layout, with one more solid
+        let mut more = slots.clone();
+        more.push(SlotLayout { solid: SolidKind::Cube, ring: None });
+        let mut new = Scene::with_layout(&more, &anim, &CameraParams::default(), Layout::Line);
+        new.inherit(&old);
+        for i in 0..5 {
+            assert!((new.solids[i].center - old.solids[i].center).length() < 1e-4, "solid {i} starts where it was");
+            assert_eq!(new.angles[i], old.angles[i], "and turned as it was");
+        }
+        assert!(new.solids[5].scale < 0.01, "a new solid grows in");
+        assert!((new.camera.pos - old.camera.pos).length() < 1e-4, "the camera starts where it was");
+        let ch = full(6);
+        new.update(&ch, &anim, 0.05);
+        let moved = (new.solids[0].center - old.solids[0].center).length();
+        assert!(moved > 1e-4 && new.glide[0].length() > 0.0, "gliding, not jumping: {moved}");
+        for _ in 0..100 {
+            new.update(&ch, &anim, 0.05);
+        }
+        for i in 0..6 {
+            assert!(new.glide[i].length() < 1e-3, "solid {i} arrived");
+            assert!((new.solids[i].scale - anim.max_scale * BASE_RADIUS).abs() < 1e-3, "solid {i} full size");
+        }
+        assert!(new.from.is_none(), "the camera arrived");
+        // shape, curvature and truncation glide to their settings
+        new.aim_kind(0, SolidKind::Dodecahedron);
+        new.aim_curvature(0, 6.0);
+        new.aim_truncation(0, 0.5);
+        new.update(&ch, &anim, 0.05);
+        let p = new.solids[0].poly;
+        assert!(p.curvature() > 0.0 && p.curvature() < 6.0 && p.truncation() > 0.0 && p.truncation() < 0.5, "on the way");
+        assert_eq!(p.kind(), SolidKind::Icosahedron, "the old shape shrinks away first");
+        assert!(new.solids[0].scale < anim.max_scale * BASE_RADIUS);
+        for _ in 0..60 {
+            new.update(&ch, &anim, 0.05);
+        }
+        let p = new.solids[0].poly;
+        assert_eq!(p.kind(), SolidKind::Dodecahedron);
+        assert!((p.curvature() - 6.0).abs() < 1e-4 && (p.truncation() - 0.5).abs() < 1e-6, "{} {}", p.curvature(), p.truncation());
+        assert!((new.solids[0].scale - anim.max_scale * BASE_RADIUS).abs() < 1e-3, "and grows back as the new one");
+        // set_* is at once (snapshots, the speed test)
+        new.set_truncation(1, 0.8);
+        assert_eq!(new.solids[1].poly.truncation(), 0.8);
+        new.update(&ch, &anim, 0.05);
+        assert_eq!(new.solids[1].poly.truncation(), 0.8, "and stays");
     }
 
     #[test]

@@ -71,7 +71,8 @@ struct Solid {
     rot0: vec4<f32>,
     rot1: vec4<f32>,
     rot2: vec4<f32>,
-    // first plane, plane count, centrally symmetric, unused
+    // first plane, plane count, centrally symmetric, vertex cut count
+    // (truncation: the cuts follow the planes, and the dishes if curved)
     planes: vec4<u32>,
 }
 
@@ -131,6 +132,7 @@ const P_OCEAN: u32 = 10u;
 const P_JULIA: u32 = 11u;
 const P_CLOUDS: u32 = 12u;
 const P_CARPET: u32 = 13u;
+const P_VORONOI: u32 = 14u;
 const RAIN_CELL: f32 = 12.0;
 const RAIN_TRAIN: f32 = 3.0;
 const JULIA_SCALE: f32 = 4.0;
@@ -172,9 +174,25 @@ fn sdf_local(i: u32, dc: vec3<f32>) -> f32 {
             m = max(m, dot(p, pl.xyz) - pl.w);
         }
     }
+    // truncation: the vertex cuts, after the planes (and dishes)
+    let c = s.params.z;
+    let cuts = s.planes.w;
+    if cuts > 0u {
+        var at = first + n;
+        if c < 0.0 {
+            at = at + n;
+        }
+        for (var k = 0u; k < cuts; k++) {
+            let pl = planes[at + k];
+            var x = dot(p, pl.xyz);
+            if sym {
+                x = abs(x);
+            }
+            m = max(m, x - pl.w);
+        }
+    }
     // curvature (src/scene/sdf.rs: Polyhedron::eval): bulge toward the
     // circumsphere, or carve each face's dish
-    let c = s.params.z;
     if c > 0.0 {
         m = m + c * (length(p) - 1.0 - m);
     } else if c < 0.0 {
@@ -511,6 +529,68 @@ fn clouds(uv0: vec2<f32>) -> f32 {
     return clamp((sum / norm - 0.5) * 3.2, -1.0, 1.0);
 }
 
+// equilateral triangles in frame.pat.x tones (src/scene/ground.rs: triangles)
+fn triangles(uv: vec2<f32>) -> f32 {
+    let n = i32(clamp(frame.pat.x, 2.0, 8.0));
+    let t = uv.y * 1.1547005;
+    let s = uv.x - 0.5 * t;
+    let fi = floor(s);
+    let fj = floor(t);
+    let k = select(0, 1, (s - fi) + (t - fj) > 1.0);
+    var a = 1;
+    var b = 3;
+    var m = 2;
+    if n == 2 {
+        a = 0;
+        b = 0;
+        m = 1;
+    }
+    let c = (((a * i32(fi) + b * i32(fj) + m * k) % n) + n) % n;
+    return 2.0 * f32(c) / f32(n - 1) - 1.0;
+}
+
+// Voronoi cells (src/scene/ground.rs: voronoi): frame.pat = flow time,
+// edge width, colour cycle
+fn cell_seed(ix: i32, iy: i32, t: f32) -> vec2<f32> {
+    let a = hash2(ix, iy);
+    let b = hash2(ix + 911, iy - 517);
+    let turn = 0.05 * (0.5 + b) * select(-1.0, 1.0, a > 0.5);
+    let ang = TAU * (a + turn * t);
+    return vec2<f32>(f32(ix) + 0.5 + 0.32 * cos(ang), f32(iy) + 0.5 + 0.32 * sin(ang));
+}
+
+fn voronoi(uv: vec2<f32>) -> f32 {
+    let t = frame.pat.x;
+    let cx = i32(floor(uv.x));
+    let cy = i32(floor(uv.y));
+    var d1 = INF;
+    var d2 = INF;
+    var bx = 0;
+    var by = 0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let ix = cx + dx;
+            let iy = cy + dy;
+            let q = uv - cell_seed(ix, iy, t);
+            let d = dot(q, q);
+            if d < d1 {
+                d2 = d1;
+                d1 = d;
+                bx = ix;
+                by = iy;
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+    }
+    if 0.5 * (sqrt(d2) - sqrt(d1)) < frame.pat.y {
+        return -1.0;
+    }
+    let rate = 0.04 * frame.pat.z * (0.5 + hash2(bx - 373, by + 211));
+    let phase = hash2(bx + 541, by - 89) + rate * t;
+    return 0.95 * sin(TAU * phase);
+}
+
 fn tone(pattern: u32, uv: vec2<f32>) -> f32 {
     let u = uv.x;
     let v = uv.y;
@@ -528,9 +608,7 @@ fn tone(pattern: u32, uv: vec2<f32>) -> f32 {
             return parity(floor(u + shift) + row);
         }
         case P_TRIANGLES: {
-            let fu = u - floor(u);
-            let fv = v - floor(v);
-            return parity(floor(u) + floor(v) + select(0.0, 1.0, fu > fv));
+            return triangles(uv);
         }
         case P_HEX: {
             let size = 0.5;
@@ -581,6 +659,9 @@ fn tone(pattern: u32, uv: vec2<f32>) -> f32 {
         }
         case P_CARPET: {
             return carpet(uv);
+        }
+        case P_VORONOI: {
+            return voronoi(uv);
         }
         default: {
             return 0.0;

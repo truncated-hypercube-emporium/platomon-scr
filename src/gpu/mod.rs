@@ -29,7 +29,7 @@ use crate::scene::{Pattern, Scene};
 static SPIRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame.spv"));
 
 /// Floor patterns the shader knows, by its pattern number: all of them.
-const PATTERNS: [Pattern; 14] = [
+const PATTERNS: [Pattern; 15] = [
     Pattern::Solid,
     Pattern::Checker,
     Pattern::Diamond,
@@ -44,6 +44,7 @@ const PATTERNS: [Pattern; 14] = [
     Pattern::Julia,
     Pattern::Clouds,
     Pattern::Carpet,
+    Pattern::Voronoi,
 ];
 
 /// The most solids the shader takes (one bit each in its masks).
@@ -405,7 +406,7 @@ impl GpuRenderer {
             };
             me.ensure(B_FRAME, size_of::<FrameData>() as u64)?;
             me.ensure(B_SOLIDS, (MAX_SOLIDS * size_of::<SolidData>()) as u64)?;
-            me.ensure(B_PLANES, (MAX_SOLIDS * crate::scene::MAX_AXES * 2 * 16) as u64)?;
+            me.ensure(B_PLANES, (MAX_SOLIDS * (crate::scene::MAX_AXES * 2 + crate::scene::sdf::MAX_CUTS) * 16) as u64)?;
             me.ensure(B_CELLS, 16)?;
             me.ensure(B_PALETTE, 16)?;
             me.ensure(B_PIXELS, 16)?;
@@ -531,6 +532,9 @@ impl GpuRenderer {
             if curve < 0.0 {
                 planes.extend(dish.iter().map(|&(cd, r)| [cd, r, 0.0, 0.0]));
             }
+            // truncation: the vertex cuts last
+            let (cut_axes, cut_offs) = s.poly.cut_planes();
+            planes.extend(cut_axes.iter().zip(cut_offs).map(|(a, o)| v4(*a, *o)));
             let r = s.inv_rot;
             solids.push(SolidData {
                 centre: v4(s.center, s.scale),
@@ -538,7 +542,7 @@ impl GpuRenderer {
                 rot0: v4(r.x_axis, 0.0),
                 rot1: v4(r.y_axis, 0.0),
                 rot2: v4(r.z_axis, 0.0),
-                planes: [first, axes.len() as u32, symmetric as u32, 0],
+                planes: [first, axes.len() as u32, symmetric as u32, cut_axes.len() as u32],
             });
         }
         if planes.is_empty() {
@@ -1129,6 +1133,32 @@ mod tests {
         };
         let mut scene = Scene::demo(&AnimParams::default());
         for (i, c) in [-10.0, -5.0, 0.0, 5.0, 10.0].into_iter().enumerate() {
+            scene.set_curvature(i, c);
+        }
+        let (w, h) = (96, 36);
+        let rs = RenderSettings { spp: 48, ..RenderSettings::default() };
+        g.render(&scene, w, h, &rs, 1.0, 16).unwrap();
+        let gv = g.view().unwrap();
+        let mut cpu = Renderer::new();
+        cpu.render(&scene, w, h, &rs);
+        let ids_same = gv.ids.iter().zip(cpu.view().unwrap().ids).filter(|(a, b)| a == b).count();
+        assert!(ids_same as f32 > 0.99 * (w * h) as f32, "ids {ids_same} of {}", w * h);
+        let mut cl = Vec::new();
+        crate::ascii::tone_buffer(cpu.view().unwrap().radiance, 1.0, &mut cl);
+        let close = gv.lum.unwrap().iter().zip(&cl).filter(|(a, b)| (*a - *b).abs() < 1.5 / 16.0).count();
+        assert!(close as f32 > 0.97 * (w * h) as f32, "{close} of {} cells close", w * h);
+    }
+
+    #[test]
+    fn truncated_solids_match_cpu() {
+        let mut g = match GpuRenderer::new() {
+            Ok(g) => g,
+            Err(e) => return eprintln!("no GPU here ({e}): skipped"),
+        };
+        let mut scene = Scene::demo(&AnimParams::default());
+        // flat, convex and concave, at several truncations
+        for (i, (t, c)) in [(0.3, 0.0), (1.0, 0.0), (0.6, -6.0), (0.5, 5.0), (0.8, -10.0)].into_iter().enumerate() {
+            scene.set_truncation(i, t);
             scene.set_curvature(i, c);
         }
         let (w, h) = (96, 36);

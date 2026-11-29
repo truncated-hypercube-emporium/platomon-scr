@@ -8,9 +8,9 @@ use crate::aspect::AspectMode;
 use crate::clock::FpsCurve;
 use crate::color::{self, ColorBy, ColorMap, Gradient, HaloColor};
 use crate::scene::{Arrangement, DISTANCE_SCALE_RANGE, Layout, OrbitCenter, OrbitParams, Ordering, SPACING_RANGE};
-use crate::drive::{Binding, Curve, DELTA_PERIOD_RANGE, INPUTS, Input, MAX_SOLIDS};
+use crate::drive::{Binding, Curve, DELTA_PERIOD_RANGE, INPUTS, Input, MAX_SOLIDS, Trunc};
 use crate::scene::lights::{LightMotion, MAX_DYN_LIGHTS};
-use crate::scene::sdf::CURVATURE_RANGE;
+use crate::scene::sdf::{CURVATURE_RANGE, TRUNCATION_RANGE};
 use crate::metrics::{MetricKind, MetricSpec};
 use crate::overlay::{LEGEND_SIZE_MAX, LEGEND_SIZE_MIN, LegendParams, LegendPos, TagPlace};
 use crate::scene::camera::{CameraMode, OrbitDir};
@@ -120,6 +120,9 @@ pub struct Config {
     /// Curvature of every solid that sets none of its own, -10 (dished
     /// faces, hyperboloid-like) to +10 (spherical); 0 = flat faces.
     pub curvature: f32,
+    /// Truncation factor of every solid that sets none of its own, 0 (none)
+    /// to 1 (every vertex cut to its edges' midpoints).
+    pub truncation: f32,
 
     // --- frame rate ---
     pub fps_min: f32,
@@ -306,6 +309,12 @@ pub struct Config {
     pub bg_roughness: f32,
     /// Radial: sectors round the focal point.
     pub bg_sectors: u32,
+    /// Triangles background: how many palette tones the triangles take (2..8).
+    pub bg_tri_colors: u32,
+    /// Voronoi background: the cells' dark edges (tiles, 0..0.3) and how fast
+    /// each cell's colour drifts (0..4; 0 = fixed).
+    pub bg_cell_edge: f32,
+    pub bg_cell_cycle: f32,
     /// Polka dots: size across and spacing (tiles), how much both vary
     /// (0..=1), and one half of the floor inverted.
     pub bg_dot_size: f32,
@@ -346,6 +355,7 @@ impl Default for Config {
             delta_period: crate::drive::DELTA_PERIOD_DEFAULT,
             split_cpu: false,
             curvature: 0.0,
+            truncation: 0.0,
             fps_min: 5.0,
             fps_max: 150.0,
             fps_curve: FpsCurve::Sqrt,
@@ -428,6 +438,9 @@ impl Default for Config {
             bg_octaves: PatternShape::default().octaves,
             bg_roughness: PatternShape::default().roughness,
             bg_sectors: PatternShape::default().sectors,
+            bg_tri_colors: PatternShape::default().tri_colors,
+            bg_cell_edge: PatternShape::default().cell_edge,
+            bg_cell_cycle: PatternShape::default().cell_cycle,
             bg_dot_size: PatternShape::default().dot_size,
             bg_dot_spacing: PatternShape::default().dot_spacing,
             bg_dot_variability: PatternShape::default().dot_variability,
@@ -455,17 +468,30 @@ pub struct SlotSpec {
     pub solid: SolidKind,
     /// Requested ring; `None` = automatic.
     pub ring: Option<u32>,
-    /// What drives its size, spin, colour, complexity and curvature.
+    /// What drives its size, spin, colour, complexity, curvature and truncation.
     pub inputs: [Input; INPUTS],
     /// Curvature, -10 (dished) to +10 (spherical): fixed, or reached at its
     /// curvature input's full load (one way or both).
     pub curvature: Curve,
+    /// Truncation factor, 0 to 1: fixed, or reached at its truncation
+    /// input's full load (or when idle, inverted).
+    pub truncation: Trunc,
 }
 
 impl SlotSpec {
-    /// The (shape, inputs, curvature) a [`crate::drive::Drives`] takes.
-    pub fn drives(slots: &[SlotSpec]) -> Vec<(SolidKind, [Input; INPUTS], Curve)> {
-        slots.iter().map(|s| (s.solid, s.inputs.clone(), s.curvature)).collect()
+    /// The (shape, inputs, curvature, truncation) a [`crate::drive::Drives`] takes.
+    pub fn drives(slots: &[SlotSpec]) -> Vec<(SolidKind, [Input; INPUTS], Curve, Trunc)> {
+        slots.iter().map(|s| (s.solid, s.inputs.clone(), s.curvature, s.truncation)).collect()
+    }
+
+    /// Its truncation with its truncation input (if any) at `level` (0..=1).
+    pub fn truncation_at(&self, level: f32) -> f32 {
+        if self.inputs[5].metric.is_some() { self.truncation.at(level) } else { self.truncation.value }
+    }
+
+    /// The most it is truncated (the costliest: more planes to test).
+    pub fn worst_truncation(&self) -> f32 {
+        self.truncation_at(0.0).max(self.truncation_at(1.0))
     }
 
     /// Its curvature with its curvature input (if any) at `level` (0..=1).
@@ -545,6 +571,7 @@ impl Config {
         self.distance_scale = finite_or(self.distance_scale, 0.0).clamp(DISTANCE_SCALE_RANGE.0, DISTANCE_SCALE_RANGE.1);
         self.delta_period = finite_or(self.delta_period, d.delta_period).clamp(DELTA_PERIOD_RANGE.0, DELTA_PERIOD_RANGE.1);
         self.curvature = finite_or(self.curvature, 0.0).clamp(CURVATURE_RANGE.0, CURVATURE_RANGE.1);
+        self.truncation = finite_or(self.truncation, 0.0).clamp(TRUNCATION_RANGE.0, TRUNCATION_RANGE.1);
         self.dyn_lights = self.dyn_lights.min(MAX_DYN_LIGHTS as u32);
         let o = self.orbit_params().sanitized();
         (self.orbit_velocity, self.orbit_inclination, self.orbit_eccentricity, self.orbit_variation) =
@@ -584,6 +611,8 @@ impl Config {
         (self.bg_ripple, self.bg_drop_life, self.bg_wind, self.bg_chop) = (s.ripple, s.drop_life, s.wind, s.chop);
         (self.bg_julia_iter, self.bg_julia_shape, self.bg_carpet_levels) = (s.julia_iter, s.julia_shape, s.carpet_levels);
         (self.bg_octaves, self.bg_roughness, self.bg_sectors) = (s.octaves, s.roughness, s.sectors);
+        self.bg_tri_colors = s.tri_colors;
+        (self.bg_cell_edge, self.bg_cell_cycle) = (s.cell_edge, s.cell_cycle);
         (self.bg_dot_size, self.bg_dot_spacing, self.bg_dot_variability) = (s.dot_size, s.dot_spacing, s.dot_variability);
         for v in [&mut self.orbit_radius, &mut self.orbit_height] {
             *v = v.filter(|x| x.is_finite()).map(|x| x.clamp(0.5, 500.0));
@@ -659,6 +688,9 @@ impl Config {
             octaves: self.bg_octaves,
             roughness: self.bg_roughness,
             sectors: self.bg_sectors,
+            tri_colors: self.bg_tri_colors,
+            cell_edge: self.bg_cell_edge,
+            cell_cycle: self.bg_cell_cycle,
             dot_size: self.bg_dot_size,
             dot_spacing: self.bg_dot_spacing,
             dot_variability: self.bg_dot_variability,
@@ -783,6 +815,7 @@ impl Config {
                 ring: lookup(&rings, &m).copied(),
                 inputs: Binding::of(m.clone()).inputs,
                 curvature: Curve::fixed(self.curvature),
+                truncation: Trunc::fixed(self.truncation),
                 metric: m,
             })
             .collect())
@@ -826,7 +859,9 @@ impl Config {
             };
             // (a flat solid with no curvature input takes the global curvature)
             let curvature = if b.curvature == 0.0 && b.inputs[4].metric.is_none() { Curve::fixed(self.curvature) } else { b.curve() };
-            slots.push(SlotSpec { metric, solid, ring: None, inputs: b.inputs, curvature });
+            // (likewise an untruncated one with no truncation input)
+            let truncation = if b.truncation == 0.0 && b.inputs[5].metric.is_none() { Trunc::fixed(self.truncation) } else { b.trunc() };
+            slots.push(SlotSpec { metric, solid, ring: None, inputs: b.inputs, curvature, truncation });
         }
         Ok(slots)
     }

@@ -68,6 +68,14 @@ const ACHIEVED_TAU: f32 = 0.5;
 const MAX_ANIM_DT: f32 = 0.25;
 
 impl FrameClock {
+    /// Carry on from `old` (the clock before a settings change): its frame
+    /// rate (within this clock's range), its average and its last frame.
+    pub fn carry(&mut self, old: &FrameClock) {
+        self.target = old.target.clamp(self.min, self.max);
+        self.avg_dt = old.avg_dt;
+        self.last_frame = old.last_frame;
+    }
+
     pub fn new(min: f32, max: f32, curve: FpsCurve, slew: f32) -> Self {
         let min = min.max(1.0);
         let max = max.max(min);

@@ -413,6 +413,31 @@ impl MetricsState {
         self.slots.is_empty()
     }
 
+    /// Carry on from `old` (the metrics before a settings change): every
+    /// metric read before keeps its smoothed values, its rolling peak and
+    /// what it has seen, so the solids it drives don't fall back to idle.
+    /// (The smoothing time constant and the peak's floor and decay are this
+    /// state's own.)
+    pub fn inherit(&mut self, old: MetricsState) {
+        self.last_seq = old.last_seq;
+        let mut old = old.slots;
+        for s in &mut self.slots {
+            let Some(k) = old.iter().position(|o| o.spec == s.spec) else { continue };
+            let o = old.swap_remove(k);
+            let carry = |e: &mut Ema, from: Ema| e.value = from.value;
+            carry(&mut s.smooth.level, o.smooth.level);
+            carry(&mut s.smooth.spin_y, o.smooth.spin_y);
+            carry(&mut s.smooth.spin_x, o.smooth.spin_x);
+            carry(&mut s.smooth.activity, o.smooth.activity);
+            s.peak.peak = o.peak.peak.max(s.peak.floor);
+            s.target = o.target;
+            s.last_mem = o.last_mem;
+            s.chosen = o.chosen;
+            s.seen = o.seen;
+            s.reading = o.reading;
+        }
+    }
+
     /// Feed a raw snapshot. Repeated snapshots (same `seq`) are ignored.
     pub fn ingest(&mut self, raw: &RawMetrics) {
         if raw.seq == self.last_seq {

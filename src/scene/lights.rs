@@ -161,6 +161,15 @@ impl DynLights {
     }
 
     /// The sun, if there is one.
+    /// Carry on from `old` (the lights before a settings change): the same
+    /// count moving the same way picks up where they were on their paths.
+    pub fn carry_phase(&mut self, old: &DynLights) {
+        if self.paths.len() == old.paths.len() && self.motion == old.motion {
+            self.t = old.t;
+            self.advance(0.0);
+        }
+    }
+
     pub fn sun(&self) -> Option<DynLight> {
         (self.lights.len() > self.paths.len()).then(|| self.lights[self.lights.len() - 1])
     }

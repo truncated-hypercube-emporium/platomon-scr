@@ -29,6 +29,7 @@ platomon [OPTIONS]
 | `--bind` | `SHAPE\|SIZE\|SPIN\|COLOUR\|COMPLEXITY[\|CURVATURE]`, repeatable, max 12: one solid with its own inputs, replacing `--show` (see *Per-solid inputs*) | off |
 | `--delta-period` | seconds a `delta:` input measures the change over, 1–600 | `10` |
 | `--curvature` | -10..10: the curvature of every solid that sets none of its own (-10 dished faces, hyperboloid-like; 0 flat; 10 spherical) | `0` |
+| `--truncation` | 0..1: the truncation of every solid that sets none of its own (0 none; 1 every corner cut down to its edges' midpoints) | `0` |
 | `--split-cpu` | one solid per logical core for each solid the whole CPU drives (32 solids at most) | off |
 | `--layout` | `rings` (on the ground), `sphere` (concentric spherical shells), `line` (one evenly spaced row), `stack` (one above another in the centre), `orbit` (one solid in the centre, the others orbiting it) or `solar` (a solar system: a sun, planets and moons; see *Solar layout*) | `rings` |
 | `--ordering` | which solid takes which place: `listed` (metric order), `simple` (simplest first), `complex` (most complex first) or `random` | `listed` |
@@ -71,7 +72,7 @@ platomon [OPTIONS]
 | `--seed` | `U64`, makes `random` repeatable | random |
 | **Background** | | |
 | `--bg-lum` | `0..10`: 5 = original, **0 = no background surface** | 5 |
-| `--bg-pattern` | `solid\|checker\|diamond\|brick\|triangles\|hex\|radial\|quasicrystal\|rain\|ocean\|julia\|carpet\|clouds\|polka` | `solid` |
+| `--bg-pattern` | `solid\|checker\|diamond\|brick\|triangles\|hex\|radial\|quasicrystal\|rain\|ocean\|julia\|carpet\|clouds\|polka\|voronoi` | `solid` |
 | `--bg-contrast` | `0..1`, tile tone spread around `--bg-lum` | 0.5 |
 | `--bg-scale` | tile size, world units (a full-size solid is 2 across) | 1.0 |
 | `--bg-scroll` | `DX:DY` world units/s across the floor (the x, y plane; z is up, +y away from the camera's starting view), e.g. `0.5:0` or `-0.2:0.3` | `0:0` |
@@ -86,6 +87,9 @@ platomon [OPTIONS]
 | `--bg-wind`, `--bg-chop` | ocean: wind direction (degrees); crest sharpness (0 = plain sine waves) | 30, 0.6 |
 | `--bg-julia-shape`, `--bg-julia-iter` | julia: radius of the circle the constant drifts round; iterations (edge detail) | 0.7885, 28 |
 | `--bg-carpet-levels` | carpet: sizes of square cut out | 5 |
+| `--bg-tri-colors` | triangles: how many tones (colours of the palette) the triangles take, 2–8; triangles sharing an edge never match | 2 |
+| `--bg-cell-edge` | voronoi: width of the dark edges between cells, tiles 0–0.3 (0 = none) | 0.06 |
+| `--bg-cell-cycle` | voronoi: how fast each cell's colour drifts through the palette, 0–4 (0 = fixed colours) | 1 |
 | `--bg-octaves`, `--bg-roughness` | clouds: noise octaves; each finer octave's strength | 5, 0.5 |
 | `--bg-sectors` | radial: sectors round the focal point | 12 |
 | `--bg-dot-size`, `--bg-dot-spacing` | polka: each dot's size across and the distance between neighbouring dots, tiles | 0.5, 1 |
@@ -347,7 +351,8 @@ each other. With `--bg-pattern solid` (the default) motion has nothing visible t
 | `checker` | square checkerboard |
 | `diamond` | checkerboard rotated 45° |
 | `brick` | checkerboard, alternate rows offset half a tile |
-| `triangles` | squares split on the diagonal, alternating |
+| `triangles` | equilateral triangles, alternating; with *Triangle colours* (`--bg-tri-colors`) above 2, in that many tones of the palette, no two triangles sharing an edge alike |
+| `voronoi` | Voronoi cells, about one per tile, round seeds that slowly wander (at the flow speed, `--bg-wave-speed`), each cell's colour drifting through the palette at its own pace (*Cell colour speed*, `--bg-cell-cycle`), with dark edges between them (*Cell edges*, `--bg-cell-edge`) |
 | `hex` | hexagonal tiles, three tones |
 | `radial` | rings × 12 sectors around the focal point |
 | `quasicrystal` | `--bg-waves` plane waves at evenly spaced angles, summed and folded into bands: a never-repeating, many-fold symmetric tiling that flows (`--bg-wave-speed`) |
@@ -430,9 +435,22 @@ written `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE]`:
   and the edges pinch into concave arcs (hyperboloid-like); at -10 a dish is 60% of the way to the
   centre (or 80% of the face's corner radius, whichever is less). `VALUE` alone is fixed;
   `VALUE@INPUT` (`-8@cpu-temp`, `10@delta:gpu`) is flat while the input is idle and reaches
-  `VALUE` at full load, following it every frame; `VALUE@INPUT@both` (the Metrics dialog's **±** box) `--curvature` sets it for every solid that sets
-  none of its own. Both stay true distance bounds, so curved solids march, shadow and render on
-  the GPU like flat ones; a dished solid costs about twice a flat one to trace.
+  `VALUE` at full load, following it every frame; `VALUE@INPUT@both` (the Metrics dialog's **±**
+  box) sweeps both ways, `-VALUE` when idle, flat at half load and `VALUE` at full load.
+  `--curvature` sets it for every solid that sets none of its own. Both stay true distance
+  bounds, so curved solids march, shadow and render on the GPU like flat ones; a dished solid
+  costs about twice a flat one to trace.
+- **Truncation** (the optional seventh field; give the sixth as `0` to leave curvature flat) cuts
+  every corner off, from 0 (none) to 1, where each corner is cut down to its edges' midpoints: a
+  cube becomes a cuboctahedron, a tetrahedron an octahedron, a dodecahedron or icosahedron an
+  icosidodecahedron. The cut solid is scaled back out to the same circumsphere. The truncated
+  solids are points on the way: a cube at 0.59 is exactly the truncated cube, and a tetrahedron,
+  octahedron or icosahedron at 0.67 (a dodecahedron at 0.55) is its truncated self. `VALUE` alone
+  is fixed; `VALUE@INPUT` (`0.8@ram`, `1@delta:net`) is untruncated while the input is idle and
+  reaches `VALUE` at full load; `VALUE@INPUT@inv` (the Metrics dialog's second **±** box) inverts
+  it, `VALUE` when idle and none at full load, so the solid sharpens as it gets busy.
+  `--truncation` sets it for every solid that sets none of its own. Truncation combines with
+  curvature, and like it changes smoothly rather than jumping.
 - **`delta:`** uses how much the metric changed over the delta period (`--delta-period`, 10 s by
   default) instead of its value: the difference from the value that long ago, scaled to the largest
   change lately (which fades by 2% a second, never below 5% of the range). A steady load reads as 0,
@@ -444,6 +462,7 @@ the orbit centre and the activity weight follow a solid's size input (else its f
 ```powershell
 platomon --bind "auto|cpu" --bind "cube|ram|delta:ram|ram" --bind "auto|delta:net|net|delta:net|cpu" --delta-period 30
 platomon --bind "auto|cpu|cpu|cpu|off|10@cpu" --bind "cube|gpu|gpu|gpu|off|-8@gpu-temp" --curvature 4
+platomon --bind "cube|cpu|cpu|cpu|off|0|1@cpu" --bind "icosahedron|ram|ram|ram|off|-4|0.67@gpu-temp@inv" --truncation 0.3
 ```
 
 ### Solids
@@ -453,6 +472,10 @@ platomon --bind "auto|cpu|cpu|cpu|off|10@cpu" --bind "cube|gpu|gpu|gpu|off|-8@gp
 | Platonic | `tetrahedron`, `cube`, `octahedron`, `dodecahedron`, `icosahedron` |
 | Archimedean | `truncated-tetrahedron`, `cuboctahedron`, `truncated-cube`, `truncated-octahedron`, `rhombicuboctahedron`, `icosidodecahedron`, `truncated-icosahedron`, `truncated-dodecahedron` |
 | Catalan | `rhombic-dodecahedron`, `rhombic-triacontahedron` |
+
+All 15 work everywhere a solid is named, and complexity still steps through all of them. The
+settings dialog's shape drop-down leaves out the five `truncated-` ones: each is its parent at a
+truncation (see *Truncation* above), and `--list solids` shows which.
 
 ### Rings
 
@@ -724,10 +747,16 @@ same way (`tune_spacing_exp`, `tune_distance_scale`, `tune_orbit_velocity`, `tun
 
 **Metrics.** *Metrics…* (between *Layout…* and *Preview*; it shows how many solids there are)
 replaces the former *Extra metrics* drop-down. Its dialog has a row for each of up to 12 solids:
-a check box to use the row, the *Shape* (Auto or one of the 15 solids), and drop-downs for what
-drives its *Size*, *Spin*, *Colour* and *Complexity*, and a *Curvature* slider (-10 to +10, its value beside it)
-with the drop-down that scales it (*Curvature by*: Off holds the slider's curvature, a metric takes the solid
-from flat at idle to the slider's curvature at full load; its **±** box, after the Δ box, makes it sweep The drop-downs offer Off, CPU, RAM, Disk, Network, GPU, Adapter
+a check box to use the row, the *Shape* (Auto or one of 10 solids: the five truncated solids
+are left out, since they are their parent at a truncation, and a row set to one shows its parent
+with that truncation), and drop-downs for what drives its *Size*, *Spin*, *Colour* and
+*Complexity*. Then a *Curvature* slider (-10 to +10, its value beside it) with the drop-down that
+scales it (*Curvature by*: Off holds the slider's curvature, a metric takes the solid from flat at
+idle to the slider's curvature at full load; its **±** box, after the Δ box, makes it sweep both
+ways). Last a *Truncation* slider (0 to 1 in steps of 0.01) with *Truncation by*: Off holds the
+slider's truncation, a metric takes the solid from untruncated at idle to the slider's truncation
+at full load, and its **±** box inverts that (the slider's truncation idle, none at full load).
+The drop-downs offer Off, CPU, RAM, Disk, Network, GPU, Adapter
 (the busiest network adapter), Disk dev (the busiest disk), CPU temp, GPU temp, CPU freq, GPU freq,
 CPU volts or GPU volts, plus any named adapter, disk or core the settings already use. *Split CPU
 into cores* (beside *Defaults*) turns each solid the whole CPU drives into one per logical core;
@@ -783,12 +812,17 @@ sliders show on auto: it scrolls or sways only as those sliders are set, and tur
 **Preview.** *Preview* (beside *Tuning…*) shows the dialog's settings, saved or not, in a window
 half the screen's size, rendered at half resolution with the full-screen run's text size. A click
 inside the window closes it. With *Fullscreen* ticked it covers the whole screen at full
-resolution instead; it ignores the mouse and closes on any key. While it runs, edits show live (the
-dialog writes them to `preview.ini` beside the settings file, and the preview reads that a few times
-a second, keeping its random look). Edits to the CPU budget, overdrive, rendering resolution and frame-rate cap set the
-text size, which is fixed once the preview's window exists; after one of those, or after ticking or
-unticking *Fullscreen*, the button reads *Restart* and starts a new preview. Closing the dialog
-closes the preview. Run it directly with `platomon.scr /w` or `/w full`.
+resolution instead; it ignores the mouse and closes on any key. While it runs, every edit shows
+live, including those made in the secondary dialogs (*Metrics…*, *Layout…*, *Tuning…* and the
+rest) while they are still open; *Cancel* there puts the preview back. The dialog writes them to
+`preview.ini` beside the settings file, and the preview reads that five times a second, keeping
+its random look. The preview never starts over: the solids carry on turning from where they were
+and glide to new places, sizes, shapes, curvatures and truncations; solids added grow in; a solid
+changing shape shrinks away and grows back as the new one; the camera, its light, the floor's
+motion, the dynamic lights and the metrics' smoothed readings all carry on. Edits to the CPU
+budget, overdrive, rendering resolution and frame-rate cap re-size the text in the same window.
+Only ticking or unticking *Fullscreen* makes the button read *Restart*, which starts a new preview.
+Closing the dialog closes the preview. Run it directly with `platomon.scr /w` or `/w full`.
 
 **Configuration log.** Each OK or *Apply* (which saves without closing) adds an entry to the log on
 the right, titled with a random English word and the time, holding the settings and the arguments
@@ -955,7 +989,7 @@ custom_gradient=#0b1d3a:#2f6db5:#7ad3e8:#f4f1c9 ; the Custom colour dialog's gra
 color_by=lum           ; lum | load | spin | sound
 bg_color=auto          ; auto | off | match | custom | a gradient preset (background, by brightness)
 colors=16              ; 16 | 32 | 64 | 128 (palette size; always applies)
-bg_pattern=checker     ; solid | checker | diamond | brick | triangles | hex | radial | quasicrystal | rain | ocean | julia | carpet | clouds | polka
+bg_pattern=checker     ; solid | checker | diamond | brick | triangles | hex | radial | quasicrystal | rain | ocean | julia | carpet | clouds | polka | voronoi
 bg_lum=2               ; 0..10 (Background options)
 bg_waves=7             ; quasicrystal waves (Background options)
 bg_wave_speed=0.6      ; pattern flow, 0 = still (Background options)
@@ -966,8 +1000,9 @@ tune_bg_dot_variability=0.5 ; polka: how much dot sizes and places vary, 0..1 (a
 wireframe=off          ; on | off
 stats=off              ; on | off
 fps_invert=off         ; on | off
-solid1=auto|cpu|cpu|cpu|off ; Metrics dialog: SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE], up to solid12
+solid1=auto|cpu|cpu|cpu|off ; Metrics dialog: SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]], up to solid12
 solid3=auto|gpu|gpu|gpu|off|-6@cpu-temp@both ; curvature -10..10: VALUE, VALUE@INPUT, VALUE@INPUT@both (±)
+solid4=cube|net|net|net|off|0|0.8@ram@inv ; truncation 0..1: VALUE, VALUE@INPUT, VALUE@INPUT@inv (±)
 solid2=cube|ram|delta:ram|ram|off ; delta:METRIC = its change over delta_period
 delta_period=10        ; seconds, 1..600
 split_cpu=off          ; on: one solid per logical core for each solid the whole CPU drives

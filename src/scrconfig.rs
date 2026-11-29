@@ -397,8 +397,9 @@ const ID_CC_NOTE: i32 = 3054;
 const ID_CC_STRIP: i32 = 3100;
 const ID_MET_ON: i32 = 2800;
 const ID_MET_SHAPE: i32 = 2820;
-const ID_MET_IN: i32 = 2840;
-const ID_MET_DELTA: i32 = 2900;
+/// Row `k`'s input `d` and its Δ box (`k * INS + d`: room for 12 × 8).
+const ID_MET_IN: i32 = 3600;
+const ID_MET_DELTA: i32 = 3700;
 const ID_MET_PERIOD: i32 = 2960;
 const ID_MET_DEFAULTS: i32 = 2961;
 const ID_MET_SPLIT: i32 = 2962;
@@ -407,6 +408,11 @@ const ID_MET_CURVE: i32 = 3300;
 const ID_MET_CURVE_VAL: i32 = 3320;
 /// Row `k`'s ± box: its curvature input sweeps both ways.
 const ID_MET_CURVE_BOTH: i32 = 3340;
+/// Row `k`'s truncation slider (0..=100 for 0..=1) and its value.
+const ID_MET_TRUNC: i32 = 3360;
+const ID_MET_TRUNC_VAL: i32 = 3380;
+/// Row `k`'s ± box: its truncation input is inverted.
+const ID_MET_TRUNC_INV: i32 = 3400;
 /// Inputs per row of the Metrics dialog (ids `ID_MET_IN + k * INS + d`).
 const INS: i32 = INPUTS as i32;
 const CBN_SELCHANGE: usize = 1;
@@ -427,6 +433,7 @@ const WM_COMMAND: u32 = 0x0111;
 const WM_HSCROLL: u32 = 0x0114;
 const WM_USER: u32 = 0x0400;
 const TBM_GETPOS: u32 = WM_USER;
+const TBM_SETPAGESIZE: u32 = WM_USER + 21;
 const TBM_SETPOS: u32 = WM_USER + 5;
 const TBM_SETRANGE: u32 = WM_USER + 6;
 const CB_ADDSTRING: u32 = 0x0143;
@@ -1057,6 +1064,11 @@ struct Ui {
     preview: Option<Preview>,
     /// The Metrics dialog's metric drop-downs: each option's metric key.
     metric_opts: Vec<String>,
+    /// The Metrics dialog's edits while it is open (shown live in a
+    /// preview; kept only with OK).
+    metrics_edit: Option<MetricsEdit>,
+    /// The main dialog (secondary dialogs send their edits to its preview).
+    main: HWND,
     /// Background options: the floor pattern chosen when it opened (`None`
     /// with Random start on).
     bg_pattern: Option<Pattern>,
@@ -1065,24 +1077,21 @@ struct Ui {
 /// A running preview.
 struct Preview {
     child: std::process::Child,
-    /// The settings and full-screen choice it started with.
-    started: ScrSettings,
+    /// The full-screen choice it started with.
     fullscreen: bool,
     /// What the preview file holds now.
     sent: String,
 }
 
-/// What the Preview button should read for the dialog's `edited`
-/// settings: `Restart` once a running preview cannot show them (or the
-/// full-screen choice changed).
-fn preview_button_text(p: Option<(&ScrSettings, bool)>, edited: Option<&ScrSettings>, fullscreen: bool) -> &'static str {
-    match (p, edited) {
-        (Some((started, full)), Some(e)) if full != fullscreen || screensaver::preview_needs_restart(started, e) => "&Restart",
-        (Some((_, full)), None) if full != fullscreen => "&Restart",
+/// What the Preview button should read: `Restart` once the full-screen
+/// choice differs from the running preview's (`running`); every other
+/// setting shows live.
+fn preview_button_text(running: Option<bool>, fullscreen: bool) -> &'static str {
+    match running {
+        Some(full) if full != fullscreen => "&Restart",
         _ => "&Preview",
     }
 }
-
 /// The program that shows previews: this one when it is the screensaver,
 /// else `platomon.scr` beside it.
 fn preview_program() -> Result<PathBuf, String> {
@@ -1137,7 +1146,7 @@ unsafe fn start_preview(h: HWND) {
     });
     match started {
         Ok(child) => {
-            UI.with(|u| u.borrow_mut().preview = Some(Preview { child, started: s, fullscreen, sent: text }));
+            UI.with(|u| u.borrow_mut().preview = Some(Preview { child, fullscreen, sent: text }));
             status(
                 h,
                 if fullscreen {
@@ -1164,14 +1173,14 @@ unsafe fn sync_preview(h: HWND) {
     let (edited, fullscreen) = unsafe { (read(h).ok(), IsDlgButtonChecked(h, ID_FULLSCREEN) == 1) };
     let label = UI.with(|u| {
         let mut u = u.borrow_mut();
-        let Some(p) = u.preview.as_mut() else { return preview_button_text(None, None, fullscreen) };
+        let Some(p) = u.preview.as_mut() else { return preview_button_text(None, fullscreen) };
         if let Some(e) = &edited {
             let text = screensaver::preview_text(e);
             if text != p.sent && write_text(&preview_path(), &text).is_ok() {
                 p.sent = text;
             }
         }
-        preview_button_text(Some((&p.started, p.fullscreen)), edited.as_ref(), fullscreen)
+        preview_button_text(Some(p.fullscreen), fullscreen)
     });
     // SAFETY: control id from our template.
     unsafe { SetDlgItemTextW(h, ID_PREVIEW, wide(label).as_ptr()) };
@@ -1360,6 +1369,10 @@ unsafe fn open_panel(h: HWND, p: Panel) {
         tuning_label(h);
         status(h, &format!("{} changed (saved with OK).", panel_title(p)));
     }
+    // (the preview showed the edits live: it keeps them, or goes back)
+    UI.with(|u| u.borrow_mut().panel = None);
+    // SAFETY: `h` is our dialog.
+    unsafe { sync_preview(h) };
 }
 
 /// Grey out the look settings while the look is random.
@@ -1436,9 +1449,20 @@ unsafe fn read(h: HWND) -> Result<ScrSettings, String> {
     map.push(("shift".into(), if shift { "on" } else { "off" }.into()));
     map.push(("shift_min_frames".into(), min.to_string()));
     map.push(("shift_max_frames".into(), max.to_string()));
-    map.extend(UI.with(|u| u.borrow().panel_values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>()));
+    // (a secondary dialog's working copy while it is open: the preview shows its edits live)
+    let (values, tuning, metrics) = UI.with(|u| {
+        let u = u.borrow();
+        let open = u.panel.is_some();
+        (if open { &u.panel_edit } else { &u.panel_values }.clone(), if open { &u.tuning_edit } else { &u.tuning }.clone(), u.metrics_edit.clone())
+    });
+    map.extend(values.iter().map(|(k, v)| (k.to_string(), v.clone())));
     let mut s = settings_from(&map);
-    s.tuning = UI.with(|u| u.borrow().tuning.clone());
+    s.tuning = tuning;
+    if let Some(m) = metrics {
+        s.solids = m.solids;
+        s.delta_period = m.period;
+        s.split_cpu = m.split_cpu;
+    }
     Ok(s)
 }
 
@@ -1601,6 +1625,7 @@ pub unsafe extern "system" fn ScreenSaverConfigureDialog(h: HWND, msg: u32, w: u
     unsafe {
         match msg {
             WM_INITDIALOG => {
+                UI.with(|u| u.borrow_mut().main = h);
                 for (i, c) in general_choices().iter().enumerate() {
                     let id = ID_COMBO + i as i32;
                     match kind(c) {
@@ -2059,6 +2084,7 @@ unsafe extern "system" fn tuning_dialog(h: HWND, msg: u32, w: usize, l: isize) -
                 if let Some(c) = (id >= ID_PANEL_CHOICE).then(|| choices.get((id - ID_PANEL_CHOICE) as usize)).flatten() {
                     let pos = SendDlgItemMessageW(h, id, TBM_GETPOS, 0, 0).max(0) as usize;
                     show_slider(h, ID_PANEL_VALUE + (id - ID_PANEL_CHOICE), c, pos);
+                    panel_live(h, p);
                     return 0;
                 }
                 let k = (id - ID_TUNE) as usize;
@@ -2073,53 +2099,80 @@ unsafe extern "system" fn tuning_dialog(h: HWND, msg: u32, w: usize, l: isize) -
                     });
                     SetDlgItemTextW(h, ID_TUNE_VALUE + k as i32, wide(&tune_text(t, Some(v))).as_ptr());
                 }
+                panel_live(h, p);
                 0
             }
             WM_COMMAND => {
                 let id = (w & 0xFFFF) as i32;
                 let p = UI.with(|u| u.borrow().panel).unwrap_or(Panel::Tuning);
                 let list = shown_tunables(p);
-                match id {
-                    IDOK => {
-                        panel_take(h, p);
-                        EndDialog(h, 1);
-                        1
-                    }
-                    IDCANCEL => {
-                        EndDialog(h, 0);
-                        1
-                    }
-                    ID_RAMP_BUTTON => {
-                        let tpl = ramp_template();
-                        // SAFETY: a valid DWORD-aligned template; the procedure matches DLGPROC.
-                        DialogBoxIndirectParamW(GetModuleHandleW(std::ptr::null()), tpl.as_ptr() as *const u16, h, Some(ramp_dialog), 0);
-                        ramp_summary(h);
-                        1
-                    }
-                    ID_TUNE_RESET_ALL => {
-                        reset_panel_edit(p);
-                        if p == Panel::Rendering {
-                            // the custom ramp goes off; its text is kept for next time
-                            set_ramp_edit(false, &ramp_edit().1);
-                            ramp_summary(h);
-                        }
-                        panel_fill(h, p);
-                        for (k, t) in list.iter().enumerate() {
-                            tune_row(h, k, t);
-                        }
-                        1
-                    }
-                    _ if (ID_TUNE_RESET..ID_TUNE_RESET + list.len() as i32).contains(&id) => {
-                        let k = (id - ID_TUNE_RESET) as usize;
-                        UI.with(|u| u.borrow_mut().tuning_edit.retain(|(key, _)| *key != list[k].key));
-                        tune_row(h, k, list[k]);
-                        1
-                    }
-                    _ => 0,
+                if !matches!(id, IDOK | IDCANCEL) {
+                    // (after the command below has run)
+                    let r = tuning_command(h, id, p, &list);
+                    panel_live(h, p);
+                    return r;
                 }
+                tuning_command(h, id, p, &list)
             }
             _ => 0,
         }
+    }
+}
+
+/// The secondary dialog `h` (showing `p`)'s command `id`.
+unsafe fn tuning_command(h: HWND, id: i32, p: Panel, list: &[&'static Tunable]) -> isize {
+    // SAFETY (whole fn): `h` is our dialog; control ids come from our template.
+    unsafe {
+        match id {
+            IDOK => {
+                panel_take(h, p);
+                EndDialog(h, 1);
+                1
+            }
+            IDCANCEL => {
+                EndDialog(h, 0);
+                1
+            }
+            ID_RAMP_BUTTON => {
+                let tpl = ramp_template();
+                // SAFETY: a valid DWORD-aligned template; the procedure matches DLGPROC.
+                DialogBoxIndirectParamW(GetModuleHandleW(std::ptr::null()), tpl.as_ptr() as *const u16, h, Some(ramp_dialog), 0);
+                ramp_summary(h);
+                1
+            }
+            ID_TUNE_RESET_ALL => {
+                reset_panel_edit(p);
+                if p == Panel::Rendering {
+                    // the custom ramp goes off; its text is kept for next time
+                    set_ramp_edit(false, &ramp_edit().1);
+                    ramp_summary(h);
+                }
+                panel_fill(h, p);
+                for (k, t) in list.iter().enumerate() {
+                    tune_row(h, k, t);
+                }
+                1
+            }
+            _ if (ID_TUNE_RESET..ID_TUNE_RESET + list.len() as i32).contains(&id) => {
+                let k = (id - ID_TUNE_RESET) as usize;
+                UI.with(|u| u.borrow_mut().tuning_edit.retain(|(key, _)| *key != list[k].key));
+                tune_row(h, k, list[k]);
+                1
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Send the open secondary dialog `h` (showing `p`)'s edits to a running
+/// preview as they are made.
+unsafe fn panel_live(h: HWND, p: Panel) {
+    // SAFETY: `h` is the open secondary dialog.
+    unsafe { panel_take(h, p) };
+    let main = UI.with(|u| u.borrow().main);
+    if main != 0 {
+        // SAFETY: the main dialog, open under this one.
+        unsafe { sync_preview(main) };
     }
 }
 
@@ -2555,7 +2608,7 @@ const METRIC_CHOICES: [(&str, &str); 14] = [
 
 /// Metrics dialog layout, dialog units: the rows' top and pitch, each
 /// input column's left edge and pitch, the dialog's size.
-const MET_TOP: i16 = 44;
+const MET_TOP: i16 = 48;
 const MET_ROW: i16 = 15;
 const MET_IN_X: i16 = 136;
 const MET_IN_W: i16 = 78;
@@ -2564,7 +2617,11 @@ const MET_CURVE_X: i16 = MET_IN_X + 4 * MET_IN_W;
 const MET_CURVE_IN_X: i16 = MET_CURVE_X + 84;
 /// The ± box, after the curvature input's Δ box.
 const MET_BOTH_X: i16 = MET_CURVE_IN_X + 76;
-const MET_W: i16 = MET_BOTH_X + 18 + 6;
+/// The truncation column: slider, its value, its input and Δ box, its ± box.
+const MET_TRUNC_X: i16 = MET_BOTH_X + 20;
+const MET_TRUNC_IN_X: i16 = MET_TRUNC_X + 88;
+const MET_INV_X: i16 = MET_TRUNC_IN_X + 76;
+const MET_W: i16 = MET_INV_X + 18 + 6;
 
 /// What the Metrics dialog edits: the solids, the delta period and Split CPU.
 #[derive(Debug, Clone, PartialEq)]
@@ -2595,12 +2652,13 @@ fn metrics_template() -> (Vec<u32>, usize) {
     let mut t = Template::new("Metrics", MET_W, cy);
     t.item(
         0,
-        (8, 6, MET_W - 16, 20),
+        (8, 6, MET_W - 16, 26),
         ID_STATIC,
         STATIC,
         "Up to 12 solids, each with the metrics that drive its size, spin, colour (with Colour by set to Load) and complexity (its shape), \
-         and its curvature: -10 dishes the faces in (hyperboloid-like), +10 rounds it into a sphere. With a curvature input the solid is flat when \
-         the input is idle and reaches the slider's curvature at full load. Tick \u{394} to use a metric's change over the delta period instead of its value.",
+         its curvature (-10 dishes the faces in, +10 rounds it into a sphere) and its truncation (0 = none, 1 = every corner cut to the edges' \
+         midpoints). With an input, curvature and truncation are none when it is idle and reach the slider's value at full load (\u{b1}: both \
+         ways for curvature, inverted for truncation). Tick \u{394} to use a metric's change over the delta period instead of its value.",
     );
     let hy = MET_TOP - 12;
     t.item(0, (8, hy, 26, 10), ID_STATIC, STATIC, "Solid");
@@ -2613,22 +2671,37 @@ fn metrics_template() -> (Vec<u32>, usize) {
     t.item(0, (MET_CURVE_IN_X, hy, 58, 10), ID_STATIC, STATIC, "Curvature by");
     t.item(0, (MET_CURVE_IN_X + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
     t.item(0, (MET_BOTH_X, hy, 14, 10), ID_STATIC, STATIC, "\u{b1}");
+    t.item(0, (MET_TRUNC_X, hy, 86, 10), ID_STATIC, STATIC, "Truncation (0 to 1)");
+    t.item(0, (MET_TRUNC_IN_X, hy, 58, 10), ID_STATIC, STATIC, "Truncation by");
+    t.item(0, (MET_TRUNC_IN_X + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
+    t.item(0, (MET_INV_X, hy, 14, 10), ID_STATIC, STATIC, "\u{b1}");
     for k in 0..rows {
         let y = MET_TOP + k * MET_ROW;
         let k32 = k as i32;
         t.item(BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, (8, y + 1, 26, 10), (ID_MET_ON + k32) as u16, BUTTON, &(k + 1).to_string());
         t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (36, y, 96, 200), (ID_MET_SHAPE + k32) as u16, COMBOBOX, "");
         for d in 0..INS {
-            let x = if d < 4 { MET_IN_X + d as i16 * MET_IN_W } else { MET_CURVE_IN_X };
+            let x = match d {
+                0..4 => MET_IN_X + d as i16 * MET_IN_W,
+                4 => MET_CURVE_IN_X,
+                _ => MET_TRUNC_IN_X,
+            };
             let i = k32 * INS + d;
             if d == 4 {
                 t.slider(TBS_NOTICKS, (MET_CURVE_X, y, 64, 12), ID_MET_CURVE + k32);
                 t.item(0, (MET_CURVE_X + 66, y + 2, 16, 10), (ID_MET_CURVE_VAL + k32) as u16, STATIC, "0");
             }
+            if d == 5 {
+                t.slider(TBS_NOTICKS, (MET_TRUNC_X, y, 64, 12), ID_MET_TRUNC + k32);
+                t.item(0, (MET_TRUNC_X + 66, y + 2, 20, 10), (ID_MET_TRUNC_VAL + k32) as u16, STATIC, "0");
+            }
             t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (x, y, 58, 160), (ID_MET_IN + i) as u16, COMBOBOX, "");
             t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (x + 60, y + 1, 14, 10), (ID_MET_DELTA + i) as u16, BUTTON, "");
             if d == 4 {
                 t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (MET_BOTH_X, y + 1, 14, 10), (ID_MET_CURVE_BOTH + k32) as u16, BUTTON, "");
+            }
+            if d == 5 {
+                t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (MET_INV_X, y + 1, 14, 10), (ID_MET_TRUNC_INV + k32) as u16, BUTTON, "");
             }
         }
     }
@@ -2700,10 +2773,13 @@ unsafe fn metrics_fill(h: HWND, e: &MetricsEdit) {
             let k32 = k as i32;
             let b = solids.get(k).unwrap_or(&spare);
             CheckDlgButton(h, ID_MET_ON + k32, (k < solids.len()) as u32);
-            let shape = b.solid.and_then(|s| SolidKind::ALL.iter().position(|x| *x == s)).map_or(0, |i| i + 1);
+            let (solid, truncation) = listed_shape(b);
+            let shape = solid.and_then(|s| SolidKind::listed().position(|x| x == s)).map_or(0, |i| i + 1);
             SendDlgItemMessageW(h, ID_MET_SHAPE + k32, CB_SETCURSEL, shape, 0);
             set_curve(h, k32, b.curvature);
             CheckDlgButton(h, ID_MET_CURVE_BOTH + k32, b.curve_both as u32);
+            set_trunc(h, k32, truncation);
+            CheckDlgButton(h, ID_MET_TRUNC_INV + k32, b.trunc_invert as u32);
             for (d, input) in b.inputs.iter().enumerate() {
                 let i = k32 * INS + d as i32;
                 let key = input.metric.as_ref().map_or_else(|| "off".to_string(), |m| m.key());
@@ -2741,6 +2817,41 @@ fn curve_label(v: isize) -> String {
     if v > 0 { format!("+{v}") } else { v.to_string() }
 }
 
+/// The truncation sliders' steps (0..=100 for 0..=1).
+const TRUNC_STEPS: isize = 100;
+
+/// A solid's shape and truncation as the drop-down shows them: a truncated
+/// solid (not listed) is its parent at the truncation that makes it, unless
+/// the solid sets a truncation of its own.
+fn listed_shape(b: &Binding) -> (Option<SolidKind>, f32) {
+    match b.solid.and_then(SolidKind::truncation_of) {
+        Some((parent, t)) if b.truncation == 0.0 && b.inputs[5].metric.is_none() => (Some(parent), t),
+        Some((parent, _)) => (Some(parent), b.truncation),
+        None => (b.solid, b.truncation),
+    }
+}
+
+/// Show `t` on row `k`'s truncation slider and its value.
+unsafe fn set_trunc(h: HWND, k: i32, t: f32) {
+    let pos = ((t * TRUNC_STEPS as f32).round() as isize).clamp(0, TRUNC_STEPS);
+    // SAFETY: control ids from the metrics template.
+    unsafe {
+        SendDlgItemMessageW(h, ID_MET_TRUNC + k, TBM_SETPOS, 1, pos);
+        SetDlgItemTextW(h, ID_MET_TRUNC_VAL + k, wide(&trunc_label(pos)).as_ptr());
+    }
+}
+
+/// Row `k`'s truncation slider's value.
+unsafe fn get_trunc(h: HWND, k: i32) -> f32 {
+    // SAFETY: a control id from the metrics template.
+    (unsafe { SendDlgItemMessageW(h, ID_MET_TRUNC + k, TBM_GETPOS, 0, 0) }.clamp(0, TRUNC_STEPS)) as f32 / TRUNC_STEPS as f32
+}
+
+/// A truncation slider's value as shown beside it: `0`, `0.35`, `1`.
+fn trunc_label(pos: isize) -> String {
+    crate::drive::truncation_text(pos as f32 / TRUNC_STEPS as f32)
+}
+
 /// Grey out unticked rows, and Δ (and ±) boxes whose input is off.
 unsafe fn metrics_enable(h: HWND) {
     // SAFETY: control ids from the metrics template.
@@ -2750,6 +2861,8 @@ unsafe fn metrics_enable(h: HWND) {
             EnableWindow(GetDlgItem(h, ID_MET_SHAPE + k), on as i32);
             EnableWindow(GetDlgItem(h, ID_MET_CURVE + k), on as i32);
             EnableWindow(GetDlgItem(h, ID_MET_CURVE_VAL + k), on as i32);
+            EnableWindow(GetDlgItem(h, ID_MET_TRUNC + k), on as i32);
+            EnableWindow(GetDlgItem(h, ID_MET_TRUNC_VAL + k), on as i32);
             for d in 0..INS {
                 let i = k * INS + d;
                 EnableWindow(GetDlgItem(h, ID_MET_IN + i), on as i32);
@@ -2758,6 +2871,10 @@ unsafe fn metrics_enable(h: HWND) {
                 if d == 4 {
                     // ± only means something with a curvature input
                     EnableWindow(GetDlgItem(h, ID_MET_CURVE_BOTH + k), (on && set) as i32);
+                }
+                if d == 5 {
+                    // ± (inverted) only means something with a truncation input
+                    EnableWindow(GetDlgItem(h, ID_MET_TRUNC_INV + k), (on && set) as i32);
                 }
             }
         }
@@ -2776,7 +2893,7 @@ unsafe fn metrics_take(h: HWND) -> Result<MetricsEdit, String> {
                 continue;
             }
             let shape = SendDlgItemMessageW(h, ID_MET_SHAPE + k, CB_GETCURSEL, 0, 0);
-            let solid = (shape > 0).then(|| SolidKind::ALL.get(shape as usize - 1).copied()).flatten();
+            let solid = (shape > 0).then(|| SolidKind::listed().nth(shape as usize - 1)).flatten();
             let mut inputs: [Input; INPUTS] = Default::default();
             for (d, input) in inputs.iter_mut().enumerate() {
                 let i = k * INS + d as i32;
@@ -2790,7 +2907,8 @@ unsafe fn metrics_take(h: HWND) -> Result<MetricsEdit, String> {
                 return Err(format!("Solid {} has every input off: give it at least one metric, or untick it.", k + 1));
             }
             let curve_both = inputs[4].metric.is_some() && IsDlgButtonChecked(h, ID_MET_CURVE_BOTH + k) == 1;
-            solids.push(Binding { solid, inputs, curvature: get_curve(h, k), curve_both });
+            let trunc_invert = inputs[5].metric.is_some() && IsDlgButtonChecked(h, ID_MET_TRUNC_INV + k) == 1;
+            solids.push(Binding { solid, inputs, curvature: get_curve(h, k), curve_both, truncation: get_trunc(h, k), trunc_invert });
         }
         if solids.is_empty() {
             return Err("Tick at least one solid.".into());
@@ -2817,11 +2935,13 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                 for k in 0..screensaver::MAX_SOLIDS as i32 {
                     let shape = ID_MET_SHAPE + k;
                     SendDlgItemMessageW(h, shape, CB_ADDSTRING, 0, wide("Auto").as_ptr() as isize);
-                    for s in SolidKind::ALL {
+                    for s in SolidKind::listed() {
                         SendDlgItemMessageW(h, shape, CB_ADDSTRING, 0, wide(&shape_name(s)).as_ptr() as isize);
                     }
                     SendDlgItemMessageW(h, shape, CB_SETDROPPEDWIDTH, 200, 0);
                     SendDlgItemMessageW(h, ID_MET_CURVE + k, TBM_SETRANGE, 1, (2 * CURVE_MAX) << 16);
+                    SendDlgItemMessageW(h, ID_MET_TRUNC + k, TBM_SETRANGE, 1, TRUNC_STEPS << 16);
+                    SendDlgItemMessageW(h, ID_MET_TRUNC + k, TBM_SETPAGESIZE, 0, 5);
                     for d in 0..INS {
                         let id = ID_MET_IN + k * INS + d;
                         for o in &opts {
@@ -2838,7 +2958,10 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                     tips.push((ID_MET_SHAPE + k, help("metric_shape").into()));
                     tips.push((ID_MET_CURVE + k, help("metric_curvature").into()));
                     tips.push((ID_MET_CURVE_BOTH + k, help("metric_curvature_both").into()));
-                    for (d, key) in ["metric_size", "metric_spin", "metric_colour", "metric_complexity", "metric_curvature_input"].iter().enumerate() {
+                    tips.push((ID_MET_TRUNC + k, help("metric_truncation").into()));
+                    tips.push((ID_MET_TRUNC_INV + k, help("metric_truncation_invert").into()));
+                    let inputs = ["metric_size", "metric_spin", "metric_colour", "metric_complexity", "metric_curvature_input", "metric_truncation_input"];
+                    for (d, key) in inputs.iter().enumerate() {
                         let i = k * INS + d as i32;
                         tips.push((ID_MET_IN + i, help(key).into()));
                         tips.push((ID_MET_DELTA + i, help("metric_delta").into()));
@@ -2853,11 +2976,15 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                 1
             }
             WM_HSCROLL => {
-                // a curvature slider moved: show its value
-                let k = GetDlgCtrlID(l as HWND) - ID_MET_CURVE;
-                if (0..screensaver::MAX_SOLIDS as i32).contains(&k) {
-                    set_curve(h, k, get_curve(h, k));
+                // a curvature or truncation slider moved: show its value
+                let id = GetDlgCtrlID(l as HWND);
+                let rows = 0..screensaver::MAX_SOLIDS as i32;
+                if rows.contains(&(id - ID_MET_CURVE)) {
+                    set_curve(h, id - ID_MET_CURVE, get_curve(h, id - ID_MET_CURVE));
+                } else if rows.contains(&(id - ID_MET_TRUNC)) {
+                    set_trunc(h, id - ID_MET_TRUNC, get_trunc(h, id - ID_MET_TRUNC));
                 }
+                metrics_live(h);
                 0
             }
             WM_COMMAND => {
@@ -2892,21 +3019,45 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                     }
                     ID_MET_DEFAULTS => {
                         metrics_fill(h, &MetricsEdit::of(&ScrSettings::default()));
+                        metrics_live(h);
                         1
                     }
                     _ if (ID_MET_ON..ID_MET_ON + screensaver::MAX_SOLIDS as i32).contains(&id) && code == BN_CLICKED => {
                         metrics_enable(h);
+                        metrics_live(h);
                         1
                     }
                     _ if (ID_MET_IN..ID_MET_IN + INS * screensaver::MAX_SOLIDS as i32).contains(&id) && code == CBN_SELCHANGE => {
                         metrics_enable(h);
+                        metrics_live(h);
                         1
+                    }
+                    // any other edit (a shape, a Δ or ± box, Split CPU, the period)
+                    _ if matches!(code, BN_CLICKED | CBN_SELCHANGE | EN_CHANGE) => {
+                        metrics_live(h);
+                        0
                     }
                     _ => 0,
                 }
             }
             _ => 0,
         }
+    }
+}
+
+/// Send the open Metrics dialog `h`'s edits to a running preview as they
+/// are made (while they can be used: every ticked solid has an input).
+unsafe fn metrics_live(h: HWND) {
+    // SAFETY: `h` is the Metrics dialog.
+    let Ok(e) = (unsafe { metrics_take(h) }) else { return };
+    let main = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.metrics_edit = Some(e);
+        u.main
+    });
+    if main != 0 {
+        // SAFETY: the main dialog, open under this one.
+        unsafe { sync_preview(main) };
     }
 }
 
@@ -2919,6 +3070,10 @@ unsafe fn open_metrics(h: HWND) {
         tuning_label(h);
         status(h, "Metrics changed (saved with OK).");
     }
+    // (the preview showed the edits live: it keeps them, or goes back)
+    UI.with(|u| u.borrow_mut().metrics_edit = None);
+    // SAFETY: `h` is our dialog.
+    unsafe { sync_preview(h) };
 }
 
 /// Show the configuration dialog (owned by `owner`, 0 = none). Returns true
@@ -3015,12 +3170,25 @@ mod tests {
         let (met, n) = metrics_template();
         let (_, items, cy) = header(&met);
         assert_eq!(items, n);
-        // (plus the curvature column: 3 headers; per row a slider, its value,
-        // and a fifth input and Δ box)
-        assert_eq!(n, 1 + 14 + screensaver::MAX_SOLIDS * 15 + 3 + 4, "(and a ± header and box per row)");
+        // (plus the curvature and truncation columns: 4 headers each; per
+        // row a slider, its value, an input and Δ box and a ± box each)
+        assert_eq!(n, 1 + 18 + screensaver::MAX_SOLIDS * 20 + 3 + 4);
         assert_eq!((curve_label(4), curve_label(0), curve_label(-10)), ("+4".to_string(), "0".to_string(), "-10".to_string()));
-        assert!(ID_MET_IN + INS * screensaver::MAX_SOLIDS as i32 <= ID_MET_DELTA, "input ids don't run into the Δ boxes");
-        assert!(ID_MET_DELTA + INS * screensaver::MAX_SOLIDS as i32 <= ID_MET_PERIOD);
+        assert_eq!((trunc_label(0), trunc_label(35), trunc_label(100)), ("0".to_string(), "0.35".to_string(), "1".to_string()));
+        let rows = screensaver::MAX_SOLIDS as i32;
+        assert!(ID_MET_IN + INS * rows <= ID_MET_DELTA, "input ids don't run into the Δ boxes");
+        assert!(ID_MET_DELTA + INS * rows <= 3800, "nor the Δ boxes into anything else");
+        assert!(ID_MET_CURVE_BOTH + rows <= ID_MET_TRUNC && ID_MET_TRUNC_INV + rows <= ID_MET_IN);
+        const { assert!(MET_W < 820, "the Metrics dialog fits a 1600-pixel-wide screen") };
+        // the truncated solids are left out of the shape drop-down, shown as
+        // their parent at the truncation that makes them
+        assert_eq!(SolidKind::listed().count(), 10);
+        let b = Binding::parse("truncated-cube|cpu").unwrap();
+        let (s, t) = listed_shape(&b);
+        assert_eq!(s, Some(SolidKind::Cube));
+        assert!((t - 0.586).abs() < 1e-3, "{t}");
+        assert_eq!(listed_shape(&Binding::parse("truncated-cube|cpu|cpu|cpu|off|0|0.2").unwrap()), (Some(SolidKind::Cube), 0.2), "its own truncation");
+        assert_eq!(listed_shape(&Binding::parse("cube|cpu|cpu|cpu|off|0|0.2").unwrap()), (Some(SolidKind::Cube), 0.2));
         assert_eq!(metric_text("cpu:3"), "CPU 3");
         assert_eq!(metric_text("gpu-volt"), "GPU volts");
         for (k, _) in &METRIC_CHOICES[1..] {
@@ -3165,16 +3333,12 @@ mod tests {
     }
 
     #[test]
-    fn preview_button_reads_restart_only_when_an_edit_needs_it() {
-        let s = ScrSettings::default();
-        assert_eq!(preview_button_text(None, Some(&s), false), "&Preview", "nothing running");
-        assert_eq!(preview_button_text(None, Some(&s), true), "&Preview");
-        let live = ScrSettings { sound: false, camera: crate::scene::camera::CameraMode::Tilt, ..s.clone() };
-        assert_eq!(preview_button_text(Some((&s, false)), Some(&live), false), "&Preview", "shown live");
-        let text_size = ScrSettings { density: 1, ..s.clone() };
-        assert_eq!(preview_button_text(Some((&s, false)), Some(&text_size), false), "&Restart");
-        assert_eq!(preview_button_text(Some((&s, false)), Some(&s), true), "&Restart", "full-screen choice changed");
-        assert_eq!(preview_button_text(Some((&s, true)), None, true), "&Preview", "unreadable edits keep the label");
+    fn preview_button_reads_restart_only_when_the_full_screen_choice_changed() {
+        assert_eq!(preview_button_text(None, false), "&Preview", "nothing running");
+        assert_eq!(preview_button_text(None, true), "&Preview");
+        assert_eq!(preview_button_text(Some(false), false), "&Preview", "every setting shows live, the text size too");
+        assert_eq!(preview_button_text(Some(false), true), "&Restart", "full-screen choice changed");
+        assert_eq!(preview_button_text(Some(true), true), "&Preview");
         assert!(preview_path().ends_with(r"platomon\preview.ini"));
     }
 

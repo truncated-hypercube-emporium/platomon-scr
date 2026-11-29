@@ -34,7 +34,7 @@ pub enum Pattern {
     Diamond,
     /// Checkerboard with every other row shifted half a tile.
     Brick,
-    /// Each square split along its diagonal, alternating.
+    /// Equilateral triangles, alternating (or in up to 8 tones).
     Triangles,
     /// Hexagonal tiles in three tones.
     Hex,
@@ -59,10 +59,13 @@ pub enum Pattern {
     /// Polka dots on a triangular lattice, their sizes and places varied at will;
     /// optionally inverted on one side of a line through the centre.
     Polka,
+    /// Voronoi cells round seeds that wander, each cell's colour drifting
+    /// through the palette on its own, dark edges between them.
+    Voronoi,
 }
 
 impl Pattern {
-    pub const ALL: [Pattern; 14] = [
+    pub const ALL: [Pattern; 15] = [
         Pattern::Solid,
         Pattern::Checker,
         Pattern::Diamond,
@@ -77,11 +80,12 @@ impl Pattern {
         Pattern::Carpet,
         Pattern::Clouds,
         Pattern::Polka,
+        Pattern::Voronoi,
     ];
 
     /// Moves by itself (its speed is the flow, `wave_speed`).
     pub fn animated(self) -> bool {
-        matches!(self, Pattern::Quasicrystal | Pattern::Rain | Pattern::Ocean | Pattern::Julia | Pattern::Clouds)
+        matches!(self, Pattern::Quasicrystal | Pattern::Rain | Pattern::Ocean | Pattern::Julia | Pattern::Clouds | Pattern::Voronoi)
     }
 
     pub fn id(self) -> &'static str {
@@ -100,6 +104,7 @@ impl Pattern {
             Pattern::Carpet => "carpet",
             Pattern::Clouds => "clouds",
             Pattern::Polka => "polka",
+            Pattern::Voronoi => "voronoi",
         }
     }
 
@@ -109,7 +114,7 @@ impl Pattern {
             Pattern::Checker => "square checkerboard",
             Pattern::Diamond => "checkerboard rotated 45 degrees",
             Pattern::Brick => "checkerboard, alternate rows offset half a tile",
-            Pattern::Triangles => "squares split on the diagonal, alternating",
+            Pattern::Triangles => "equilateral triangles, alternating (or in up to 8 palette tones)",
             Pattern::Hex => "hexagonal tiles, three tones",
             Pattern::Radial => "polar checkerboard: rings x 12 sectors around the focal point",
             Pattern::Quasicrystal => "quasicrystal: interfering plane waves, animated (--bg-waves, --bg-wave-speed)",
@@ -119,6 +124,7 @@ impl Pattern {
             Pattern::Carpet => "Sierpinski carpet fractal: squares cut out at five scales",
             Pattern::Clouds => "fractal noise: five octaves of value noise, drifting (--bg-wave-speed)",
             Pattern::Polka => "polka dots, sizes and places varied at will, one half optionally inverted (--bg-dot-*, --bg-invert-half)",
+            Pattern::Voronoi => "Voronoi cells round wandering seeds, each cell's colour drifting through the palette (--bg-cell-edge, --bg-cell-cycle, --bg-wave-speed)",
         }
     }
 }
@@ -225,6 +231,13 @@ pub struct PatternShape {
     pub roughness: f32,
     /// Radial: sectors round the focal point.
     pub sectors: u32,
+    /// Voronoi: the dark edges' width between cells (tiles; 0 = none), and
+    /// how fast each cell's colour drifts (0 = fixed colours).
+    pub cell_edge: f32,
+    pub cell_cycle: f32,
+    /// Triangles: how many tones (palette colours) the triangles take, 2 up
+    /// to [`TRI_COLORS_MAX`]; neighbours always differ.
+    pub tri_colors: u32,
     /// Polka dots: each dot's size across and the distance between
     /// neighbouring dots, tiles; how much both vary from dot to dot (0..=1);
     /// and whether one half of the floor (one side of a line through the
@@ -248,6 +261,9 @@ impl Default for PatternShape {
             octaves: 5,
             roughness: 0.5,
             sectors: 12,
+            tri_colors: 2,
+            cell_edge: 0.06,
+            cell_cycle: 1.0,
             dot_size: 0.5,
             dot_spacing: 1.0,
             dot_variability: 0.0,
@@ -272,6 +288,9 @@ impl PatternShape {
             octaves: self.octaves.clamp(1, 10),
             roughness: f(self.roughness, d.roughness, 0.1, 0.9),
             sectors: self.sectors.clamp(2, 64),
+            tri_colors: self.tri_colors.clamp(2, TRI_COLORS_MAX),
+            cell_edge: f(self.cell_edge, d.cell_edge, 0.0, 0.3),
+            cell_cycle: f(self.cell_cycle, d.cell_cycle, 0.0, 4.0),
             dot_size: f(self.dot_size, d.dot_size, 0.05, 4.0),
             dot_spacing: f(self.dot_spacing, d.dot_spacing, 0.25, 8.0),
             dot_variability: f(self.dot_variability, d.dot_variability, 0.0, 1.0),
@@ -568,6 +587,8 @@ impl Ground {
             Pattern::Clouds => (Vec::new(), [self.frame_drift.x, self.frame_drift.y, s.octaves as f32, s.roughness]),
             Pattern::Carpet => (Vec::new(), [s.carpet_levels as f32, 0.0, 0.0, 0.0]),
             Pattern::Radial => (Vec::new(), [s.sectors as f32, 0.0, 0.0, 0.0]),
+            Pattern::Triangles => (Vec::new(), [s.tri_colors as f32, 0.0, 0.0, 0.0]),
+            Pattern::Voronoi => (Vec::new(), [self.flow_time, s.cell_edge, s.cell_cycle, 0.0]),
             _ => (Vec::new(), [0.0; 4]),
         }
     }
@@ -594,6 +615,19 @@ impl Ground {
     }
 
     /// Advance motion by wall-clock `dt`.
+    /// Carry on from `old` (the floor before a settings change): how far it
+    /// has scrolled, turned and animated.
+    pub fn carry_phase(&mut self, old: &Ground) {
+        self.time = old.time;
+        self.travelled = old.travelled;
+        self.angle = old.angle;
+        self.flow_time = old.flow_time;
+        if self.pattern == old.pattern && self.drops.len() == old.drops.len() {
+            self.drops.clone_from(&old.drops);
+        }
+        self.advance(0.0);
+    }
+
     pub fn advance(&mut self, dt: f32) {
         self.time += dt;
         self.travelled += self.scroll * dt;
@@ -669,6 +703,8 @@ impl Ground {
             Pattern::Clouds => clouds(uv + self.frame_drift, self.shape.octaves, self.shape.roughness),
             Pattern::Carpet => carpet(uv, self.shape.carpet_levels),
             Pattern::Radial => radial(uv, self.shape.sectors),
+            Pattern::Triangles => triangles(uv, self.shape.tri_colors),
+            Pattern::Voronoi => voronoi(uv, self.flow_time, self.shape.cell_edge, self.shape.cell_cycle),
             Pattern::Polka => polka_placed(uv, self.shape.dot_size, self.shape.dot_spacing, self.shape.dot_variability),
             p => tone(p, uv),
         }
@@ -822,6 +858,54 @@ fn value_noise(p: Vec2) -> f32 {
     a + (b - a) * sy
 }
 
+/// Voronoi: how far each seed wanders from its cell's centre (tiles), how
+/// fast it circles at the natural pace (turns a second, ±half from seed to
+/// seed), and how fast a cell's colour drifts (cycles a second at cycle 1).
+const CELL_WANDER: f32 = 0.32;
+const CELL_TURN: f32 = 0.05;
+const CELL_HUE: f32 = 0.04;
+
+/// Voronoi cells in −1..=1 at `uv` (tile units) at flow time `t`: one seed
+/// per unit square, circling its own point in it; each point takes its
+/// nearest seed's cell, whose tone drifts through −1..=1 at its own pace
+/// and phase (`cycle` times [`CELL_HUE`]; 0 = fixed). Within `edge` tiles of
+/// the border between two cells it is −1, the dark edge.
+#[inline]
+pub fn voronoi(uv: Vec2, t: f32, edge: f32, cycle: f32) -> f32 {
+    let (cx, cy) = (uv.x.floor() as i32, uv.y.floor() as i32);
+    let (mut d1, mut d2, mut best) = (f32::MAX, f32::MAX, (0, 0));
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (ix, iy) = (cx + dx, cy + dy);
+            let p = cell_seed(ix, iy, t);
+            let d = (uv - p).length_squared();
+            if d < d1 {
+                (d2, d1, best) = (d1, d, (ix, iy));
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+    }
+    // (distance from the bisector between the two nearest seeds, near enough)
+    if 0.5 * (d2.sqrt() - d1.sqrt()) < edge {
+        return -1.0;
+    }
+    let (ix, iy) = best;
+    let rate = CELL_HUE * cycle * (0.5 + hash2(ix - 373, iy + 211));
+    let phase = hash2(ix + 541, iy - 89) + rate * t;
+    // (kept just short of -1, so a cell never reads as an edge)
+    0.95 * (TAU * phase).sin()
+}
+
+/// Cell (ix, iy)'s seed at flow time `t`.
+#[inline]
+fn cell_seed(ix: i32, iy: i32, t: f32) -> Vec2 {
+    let (a, b) = (hash2(ix, iy), hash2(ix + 911, iy - 517));
+    let turn = CELL_TURN * (0.5 + b) * if a > 0.5 { 1.0 } else { -1.0 };
+    let ang = TAU * (a + turn * t);
+    Vec2::new(ix as f32 + 0.5 + CELL_WANDER * ang.cos(), iy as f32 + 0.5 + CELL_WANDER * ang.sin())
+}
+
 /// Fractal (Brownian) noise in −1..=1: `octaves` octaves, each twice as
 /// fine and `roughness` as strong as the last, the coarsest 3 tiles across.
 #[inline]
@@ -877,6 +961,29 @@ pub fn quasicrystal(uv: Vec2, dirs: &[Vec2], phase: f32) -> f32 {
     2.0 * v - 1.0
 }
 
+/// Most tones the triangles take.
+pub const TRI_COLORS_MAX: u32 = 8;
+
+/// Equilateral triangles (side 1 tile, one side along u) in `n` tones
+/// (2..=[`TRI_COLORS_MAX`]) spread over −1..=1, so no two triangles sharing
+/// an edge match: two tones alternate up and down; more cycle across the
+/// lattice. In skewed coordinates s = u − v/√3, t = 2v/√3 each unit cell
+/// (i, j) is a down triangle (k = 0) and an up one (k = 1, s + t past 1 in
+/// the cell); tone index (a·i + b·j + m·k) mod n with m ∉ {0, a, b} keeps
+/// every up triangle apart from its three down neighbours (i, j), (i + 1, j)
+/// and (i, j + 1).
+#[inline]
+pub fn triangles(uv: Vec2, n: u32) -> f32 {
+    let n = n.clamp(2, TRI_COLORS_MAX) as i64;
+    let t = uv.y * (2.0 / 3f32.sqrt());
+    let s = uv.x - 0.5 * t;
+    let (i, j) = (s.floor(), t.floor());
+    let k = ((s - i) + (t - j) > 1.0) as i64;
+    let (a, b, m) = if n == 2 { (0, 0, 1) } else { (1, 3, 2) };
+    let c = (a * i as i64 + b * j as i64 + m * k).rem_euclid(n);
+    2.0 * c as f32 / (n - 1) as f32 - 1.0
+}
+
 #[inline(always)]
 fn parity(n: f32) -> f32 {
     if (n as i64).rem_euclid(2) == 0 { 1.0 } else { -1.0 }
@@ -897,10 +1004,7 @@ pub fn tone(pattern: Pattern, uv: Vec2) -> f32 {
             let shift = if (row as i64).rem_euclid(2) == 1 { 0.5 } else { 0.0 };
             parity((u + shift).floor() + row)
         }
-        Pattern::Triangles => {
-            let (fu, fv) = (u - u.floor(), v - v.floor());
-            parity(u.floor() + v.floor() + if fu > fv { 1.0 } else { 0.0 })
-        }
+        Pattern::Triangles => triangles(uv, PatternShape::default().tri_colors),
         Pattern::Hex => {
             // Pointy-top hexes of circumradius 0.5 tile; cube-round to a cell,
             // then 3-colour by (q − r) mod 3.
@@ -934,7 +1038,7 @@ pub fn tone(pattern: Pattern, uv: Vec2) -> f32 {
             polka_placed(uv, d.dot_size, d.dot_spacing, d.dot_variability)
         }
         // the moving patterns as they start, with the default settings
-        Pattern::Rain | Pattern::Ocean | Pattern::Julia | Pattern::Clouds => {
+        Pattern::Rain | Pattern::Ocean | Pattern::Julia | Pattern::Clouds | Pattern::Voronoi => {
             Ground::new(&GroundParams { pattern, ..GroundParams::default() }, Vec2::ZERO).tone_at(uv)
         }
     }
@@ -946,6 +1050,54 @@ mod tests {
 
     fn ground(p: GroundParams) -> Ground {
         Ground::new(&p, Vec2::ZERO)
+    }
+
+    #[test]
+    fn triangles_alternate_across_every_edge_in_any_number_of_tones() {
+        let h = 3f32.sqrt() / 2.0;
+        // (a triangle's centre to its neighbour's across an edge: twice the inradius)
+        let d = 2.0 * h / 3.0;
+        for n in 2..=TRI_COLORS_MAX {
+            let mut seen = std::collections::BTreeSet::new();
+            for i in -6..6 {
+                for j in -6..6 {
+                    // cell (i, j)'s apex-down triangle (k = 1) and its three neighbours
+                    let (si, tj) = (i as f32 + 2.0 / 3.0, j as f32 + 2.0 / 3.0);
+                    let c = Vec2::new(si + 0.5 * tj, tj * h);
+                    let tone = triangles(c, n);
+                    seen.insert((tone * 1000.0).round() as i32);
+                    assert!((-1.0..=1.0).contains(&tone));
+                    for dir in [Vec2::new(0.0, 1.0), Vec2::new(h, -0.5), Vec2::new(-h, -0.5)] {
+                        let other = triangles(c + dir * d, n);
+                        seen.insert((other * 1000.0).round() as i32);
+                        assert_ne!(tone, other, "n={n} cell ({i}, {j}): neighbours across {dir:?} match");
+                    }
+                }
+            }
+            assert_eq!(seen.len(), n as usize, "n={n}: every tone is used");
+        }
+        assert_eq!(tone(Pattern::Triangles, Vec2::new(0.5, 0.1)), -tone(Pattern::Triangles, Vec2::new(1.0, 0.8)), "two tones: up and down");
+    }
+    #[test]
+    fn voronoi_cells_have_edges_wander_and_change_colour() {
+        let pts: Vec<Vec2> = (0..2500).map(|i| Vec2::new((i % 50) as f32 * 0.1, (i / 50) as f32 * 0.1)).collect();
+        let at = |t: f32, edge: f32, cycle: f32| pts.iter().map(|&p| voronoi(p, t, edge, cycle)).collect::<Vec<f32>>();
+        let a = at(0.0, 0.06, 1.0);
+        let edges = a.iter().filter(|&&v| v == -1.0).count();
+        assert!(edges > 50 && edges < 1000, "dark edges between cells: {edges} of {}", pts.len());
+        assert_eq!(at(0.0, 0.0, 1.0).iter().filter(|&&v| v == -1.0).count(), 0, "no edges at 0");
+        let mut tones: Vec<i32> = a.iter().filter(|&&v| v > -1.0).map(|v| (v * 100.0) as i32).collect();
+        tones.sort();
+        tones.dedup();
+        assert!(tones.len() > 8, "many cells, many colours: {}", tones.len());
+        // with fixed colours, cells still wander (the edges move)
+        let fixed = at(30.0, 0.06, 0.0);
+        assert!(fixed.iter().zip(&a).filter(|(x, y)| x != y).count() > 100, "the seeds wander");
+        // and with the colours cycling, a cell's colour changes in place
+        let p = Vec2::new(10.5, 10.5);
+        let c0 = voronoi(p, 0.0, 0.0, 4.0);
+        assert!((voronoi(p, 0.5, 0.0, 4.0) - c0).abs() > 1e-3, "colour drifts");
+        assert_eq!(voronoi(p, 0.0, 0.0, 0.0), c0, "the same at the start either way");
     }
 
     #[test]
@@ -1071,7 +1223,7 @@ mod tests {
     #[test]
     fn new_patterns_are_bounded_move_with_the_flow_and_hold_at_zero() {
         let pts: Vec<Vec2> = (0..900).map(|i| Vec2::new((i % 30) as f32 * 0.43 - 6.0, (i / 30) as f32 * 0.39 - 5.5)).collect();
-        for p in [Pattern::Rain, Pattern::Ocean, Pattern::Julia, Pattern::Clouds, Pattern::Carpet] {
+        for p in [Pattern::Rain, Pattern::Ocean, Pattern::Julia, Pattern::Clouds, Pattern::Carpet, Pattern::Voronoi] {
             let params = GroundParams { pattern: p, contrast: 1.0, ..Default::default() };
             let mut g = ground(params);
             let before: Vec<f32> = pts.iter().map(|&uv| g.tone_at(uv)).collect();
@@ -1124,6 +1276,7 @@ mod tests {
             (Pattern::Clouds, PatternShape { octaves: 2, ..d }),
             (Pattern::Clouds, PatternShape { roughness: 0.8, ..d }),
             (Pattern::Radial, PatternShape { sectors: 6, ..d }),
+            (Pattern::Voronoi, PatternShape { cell_edge: 0.2, ..d }),
             (Pattern::Polka, PatternShape { dot_size: 0.8, ..d }),
             (Pattern::Polka, PatternShape { dot_spacing: 1.7, ..d }),
             (Pattern::Polka, PatternShape { dot_variability: 0.6, ..d }),

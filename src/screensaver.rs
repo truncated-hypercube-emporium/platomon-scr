@@ -209,6 +209,7 @@ pub fn seconds_per_cell(cfg: &Config) -> Result<f32, String> {
     // ...each at the costliest curvature it can reach
     for (i, s) in slots.iter().enumerate() {
         scene.set_curvature(i, s.worst_curvature());
+        scene.set_truncation(i, s.worst_truncation());
     }
     for _ in 0..5 {
         scene.update(&ch, &anim, 0.1);
@@ -269,14 +270,20 @@ pub struct Plan {
 pub fn plan(d: &Display, seed: u64, s: &ScrSettings) -> Result<Plan, String> {
     let config = plan_config(d, seed, s);
     let spc = seconds_per_cell(&config)?;
-    let budget = s.budget();
-    let (font_px, cols, rows) = if s.density_manual {
+    let (font_px, cols, rows) = text_size(d, &config, s, spc);
+    Ok(Plan { config, font_px, est_grid: (cols, rows), sec_per_cell: spc, budget: s.budget(), settings: s.clone() })
+}
+
+/// The text size for `s` on `d` (font height, est. cols, est. rows): the
+/// manual resolution, or what keeps `config`'s frame rate within the CPU
+/// budget at the speed test's `sec_per_cell`.
+pub fn text_size(d: &Display, config: &Config, s: &ScrSettings, sec_per_cell: f32) -> (i16, u32, u32) {
+    if s.density_manual {
         manual_font(d, s.density)
     } else {
-        let (px, ..) = font_height(d, config.fps_max, spc, budget);
+        let (px, ..) = font_height(d, config.fps_max, sec_per_cell, s.budget());
         apply_density(d, px, s.density)
-    };
-    Ok(Plan { config, font_px, est_grid: (cols, rows), sec_per_cell: spc, budget, settings: s.clone() })
+    }
 }
 
 /// Manual rendering resolution: rows of text on the screen at Standard
@@ -293,29 +300,16 @@ pub fn manual_font(d: &Display, density: u8) -> (i16, u32, u32) {
     apply_density(d, px, 1)
 }
 
-/// The settings a running preview cannot pick up: they set the text size
-/// (CPU budget, density, and the frame-rate cap the budget is spread
-/// over), which is fixed once its window is made.
-pub const PREVIEW_RESTART_KEYS: [&str; 5] = ["budget", "overdrive", "density", "density_manual", "fps_cap"];
+/// The settings that set the text size (CPU budget, density, and the
+/// frame-rate cap the budget is spread over). A running preview applies
+/// every setting live, these by re-sizing its text.
+pub const TEXT_SIZE_KEYS: [&str; 5] = ["budget", "overdrive", "density", "density_manual", "fps_cap"];
 
-/// Whether `edited` changes a setting the preview started with `running`
-/// cannot apply live (see [`PREVIEW_RESTART_KEYS`]).
-pub fn preview_needs_restart(running: &ScrSettings, edited: &ScrSettings) -> bool {
+/// Whether `edited` changes a setting that sets the text size (see
+/// [`TEXT_SIZE_KEYS`]).
+pub fn text_size_changed(running: &ScrSettings, edited: &ScrSettings) -> bool {
     (running.budget_pct, running.overdrive, running.density, running.density_manual, running.fps_cap)
         != (edited.budget_pct, edited.overdrive, edited.density, edited.density_manual, edited.fps_cap)
-}
-
-/// `edited` as a running preview applies it: everything but the
-/// [`PREVIEW_RESTART_KEYS`], which stay as `running` had them.
-pub fn preview_live(running: &ScrSettings, edited: &ScrSettings) -> ScrSettings {
-    ScrSettings {
-        budget_pct: running.budget_pct,
-        overdrive: running.overdrive,
-        density: running.density,
-        density_manual: running.density_manual,
-        fps_cap: running.fps_cap,
-        ..edited.clone()
-    }
 }
 
 /// Settings as the preview file holds them: one `key=value` per line.
@@ -780,7 +774,7 @@ macro_rules! tunable {
 /// Every numeric setting set with a slider, in the Tuning, Layout and
 /// Rendering dialogs ([`Tunable::panel`]). A set value applies every run
 /// (random look or not); unset ones keep the random or default value.
-pub const TUNABLES: [Tunable; 40] = [
+pub const TUNABLES: [Tunable; 43] = [
     tunable!(Tuning, "orbit_period", "Orbit period (s)", 15.0, 180.0, 5.0, "Seconds per camera orbit (orbit, tilt and resonance cameras). Tilt also takes one period per rise or fall."),
     tunable!(Tuning, "orbit_bob", "Orbit bob", 0.0, 1.0, 0.05, "How far the orbiting camera rises and falls twice per turn, in world units."),
     tunable!(Tuning, "focus_zoom", "Focus zoom", 0.0, 1.0, 0.05, "Focus camera: 0 only turns toward the busiest solid, 1 comes in to a close-up."),
@@ -800,6 +794,9 @@ pub const TUNABLES: [Tunable; 40] = [
     tunable!(Background, "bg_chop", "Wave choppiness", 0.0, 1.5, 0.05, "Ocean floor: 0 = smooth rolling waves, higher = sharper crests and flatter troughs."),
     tunable!(Background, "bg_julia_shape", "Julia shape", 0.6, 0.9, 0.005, "Julia floor: the radius of the circle its constant drifts round, which sets the family of shapes it passes through (0.79 = the classic dendrites and spirals)."),
     tunable!(Background, "bg_julia_iter", "Julia detail", 8.0, 64.0, 4.0, "Julia floor: iterations per point; more shows finer detail at the set's edge and costs more."),
+    tunable!(Background, "bg_tri_colors", "Triangle colours", 2.0, 8.0, 1.0, "Triangles floor: how many colours of the palette the triangles take, 2 to 8 (2: the two alternate). Triangles sharing an edge never match."),
+    tunable!(Background, "bg_cell_edge", "Cell edges", 0.0, 0.3, 0.01, "Voronoi floor: how wide the dark edges between the cells are, in tiles (0: none, the cells meet)."),
+    tunable!(Background, "bg_cell_cycle", "Cell colour speed", 0.0, 4.0, 0.1, "Voronoi floor: how fast each cell's colour drifts through the palette, each at its own pace (0: every cell keeps its colour). The cells wander at the Pattern flow speed."),
     tunable!(Background, "bg_carpet_levels", "Carpet levels", 1.0, 6.0, 1.0, "Carpet floor: how many sizes of square are cut out, each 3 times the last."),
     tunable!(Background, "bg_octaves", "Cloud octaves", 1.0, 8.0, 1.0, "Clouds floor: layers of noise, each twice as fine; more is more detailed."),
     tunable!(Background, "bg_roughness", "Cloud roughness", 0.3, 0.8, 0.05, "Clouds floor: how strong each finer layer is; higher is rougher and grainier, lower is softer."),
@@ -836,6 +833,8 @@ pub fn bg_applies(key: &str, p: Option<Pattern>) -> bool {
         "bg_wind" | "bg_chop" => p == Pattern::Ocean,
         "bg_julia_shape" | "bg_julia_iter" => p == Pattern::Julia,
         "bg_carpet_levels" => p == Pattern::Carpet,
+        "bg_tri_colors" => p == Pattern::Triangles,
+        "bg_cell_edge" | "bg_cell_cycle" => p == Pattern::Voronoi,
         "bg_octaves" | "bg_roughness" => p == Pattern::Clouds,
         "bg_sectors" => p == Pattern::Radial,
         "bg_dot_size" | "bg_dot_spacing" | "bg_dot_variability" | "bg_invert_half" => p == Pattern::Polka,
@@ -871,6 +870,9 @@ pub fn set_tunable(c: &mut Config, key: &str, v: f32) {
         "bg_julia_shape" => c.bg_julia_shape = v,
         "bg_julia_iter" => c.bg_julia_iter = v.round().max(1.0) as u32,
         "bg_carpet_levels" => c.bg_carpet_levels = v.round().max(1.0) as u32,
+        "bg_tri_colors" => c.bg_tri_colors = v.round().clamp(2.0, 8.0) as u32,
+        "bg_cell_edge" => c.bg_cell_edge = v,
+        "bg_cell_cycle" => c.bg_cell_cycle = v,
         "bg_octaves" => c.bg_octaves = v.round().max(1.0) as u32,
         "bg_roughness" => c.bg_roughness = v,
         "bg_dot_size" => c.bg_dot_size = v,
@@ -930,6 +932,9 @@ pub fn get_tunable(c: &Config, key: &str) -> f32 {
         "bg_julia_shape" => c.bg_julia_shape,
         "bg_julia_iter" => c.bg_julia_iter as f32,
         "bg_carpet_levels" => c.bg_carpet_levels as f32,
+        "bg_tri_colors" => c.bg_tri_colors as f32,
+        "bg_cell_edge" => c.bg_cell_edge,
+        "bg_cell_cycle" => c.bg_cell_cycle,
         "bg_octaves" => c.bg_octaves as f32,
         "bg_roughness" => c.bg_roughness,
         "bg_dot_size" => c.bg_dot_size,
@@ -971,13 +976,13 @@ pub fn help(key: &str) -> &'static str {
         "custom_color" => "Make a colour gradient of your own: 2 to 8 colours, picked or typed, or generated (random, harmonies, a single hue's shades) or started from a preset, and use it for the solids and/or the background.",
         "color_by" => "What picks each solid's colour. Brightness: how lit the cell is. Load: the solid's metric. Spin: its spin speed and direction seen from the camera. Sound: the loudness of its own frequency band (bass on simple solids, treble on complex ones).",
         "bg_color" => "Colouring of the floor and sky, separate from the solids. Auto: by brightness when the solids are. Off: uncoloured. Match: the solids' gradient by brightness. Or a gradient of its own.",
-        "bg_pattern" => "The floor's pattern. Quasicrystal: a flowing, never-repeating wave pattern. Rain: raindrops landing at random, each sending out spreading rings of ripples. Ocean: wind-driven waves, the long ones faster and taller. Julia: a Julia set fractal slowly changing shape. Carpet: the Sierpinski carpet fractal. Clouds: drifting fractal noise. Polka: dots on a triangular lattice, optionally varied and half inverted. Their settings are in Background options.",
+        "bg_pattern" => "The floor's pattern. Quasicrystal: a flowing, never-repeating wave pattern. Rain: raindrops landing at random, each sending out spreading rings of ripples. Ocean: wind-driven waves, the long ones faster and taller. Julia: a Julia set fractal slowly changing shape. Carpet: the Sierpinski carpet fractal. Clouds: drifting fractal noise. Polka: dots on a triangular lattice, optionally varied and half inverted. Voronoi: cells round wandering seeds, each cell's colour drifting through the palette. Their settings are in Background options.",
         "bg_options" => "Background options: the floor's colour, brightness, pattern contrast and tile size, sway and turning, and the moving patterns' flow, quasicrystal waves, raindrops and polka dots.",
         "bg_lum" => "Floor brightness, 0 (no floor) to 10.",
         "bg_invert_half" => "Polka floor: swap light and dark on one side of a line through the centre of the floor (the line turns when the floor turns).",
         "bg_rotate" => "Whether the floor pattern slowly turns about the centre, and which way (seen from above). Floor turn period sets how fast.",
         "bg_waves" => "Quasicrystal floor: the number of plane waves, which sets its rotational symmetry (7 = sevenfold).",
-        "bg_wave_speed" => "How fast the moving floor patterns flow: the quasicrystal's waves, the raindrops' ripples, the ocean's waves, the Julia set's drift and the clouds. Still holds them all.",
+        "bg_wave_speed" => "How fast the moving floor patterns flow: the quasicrystal's waves, the raindrops' ripples, the ocean's waves, the Julia set's drift, the clouds and the Voronoi cells. Still holds them all.",
         "wireframe" => "Draw the edges of every solid over its shading.",
         "stats" => "A line of metric readings and frame rate along the bottom of the screen.",
         "fps_invert" => "Normally a busy machine animates faster; inverted, it slows down when busy.",
@@ -991,6 +996,9 @@ pub fn help(key: &str) -> &'static str {
         "metric_curvature" => "The solid's curvature, -10 to +10: 0 is the flat-faced solid; toward +10 its faces bulge out until it is a sphere through its corners; toward -10 each face is dished in through its corners, pinching the edges (hyperboloid-like). With a curvature input, the curvature it reaches at the input's full load.",
         "metric_curvature_input" => "What sets how far the solid curves: flat when idle, the slider's curvature at full load (any metric: CPU, GPU, temperatures, clocks, voltages...). Off: the slider's curvature all the time. Changes show in a running preview.",
         "metric_curvature_both" => "\u{b1}: the curvature input sweeps both ways: the slider's curvature reversed when idle (-6 for +6), flat at half load, the slider's curvature at full load. Unticked: flat when idle.",
+        "metric_truncation" => "The solid's truncation, 0 to 1: every corner is cut off, from none at 0 to down to its edges' midpoints at 1 (a cube becomes a cuboctahedron, a tetrahedron an octahedron). The truncated solids are points on the way: a cube at 0.59 is the truncated cube, a tetrahedron, octahedron or icosahedron at 0.67 its truncated self. With a truncation input, the truncation it reaches at the input's full load. Changes show in a running preview.",
+        "metric_truncation_input" => "What sets how far the solid's corners are cut: none when idle, the slider's truncation at full load (any metric: CPU, RAM, disk, network, GPU, temperatures, clocks, voltages...). Off: the slider's truncation all the time.",
+        "metric_truncation_invert" => "\u{b1}: the truncation input is inverted: the slider's truncation when idle, none at full load (the solid sharpens as it gets busy). Unticked: none when idle.",
         "split_cpu" => "Split the CPU into its cores: every solid driven by the whole CPU becomes one solid per logical core (CPU0, CPU1, ...), alike in everything else. Up to 32 solids in all.",
         "metric_spin" => "What sets how fast the solid spins (rx/read on one axis and tx/write on the other for network and disks). Off: the idle spin.",
         "metric_colour" => "What sets the solid's colour when Colour by is Load. Off: the start of the gradient.",
@@ -1758,12 +1766,12 @@ mod tests {
         let (px_full, ..) = font_height(&d, q.config.fps_max, p.sec_per_cell, 1.0);
         let (px_ten, ..) = font_height(&d, p.config.fps_max, p.sec_per_cell, 0.10);
         assert!(px_full <= px_ten);
-        assert!(preview_needs_restart(&s, &od), "overdrive sets the text size");
+        assert!(text_size_changed(&s, &od), "overdrive sets the text size");
         assert!(preview_settings(&preview_text(&od)).overdrive);
     }
 
     #[test]
-    fn preview_file_round_trips_and_only_text_size_needs_a_restart() {
+    fn preview_file_round_trips_and_text_size_changes_are_told_apart() {
         let s = ScrSettings {
             random: false,
             camera: CameraMode::Tilt,
@@ -1773,21 +1781,22 @@ mod tests {
         };
         assert_eq!(preview_settings(&preview_text(&s)), s);
         assert_eq!(preview_settings(""), ScrSettings::default());
-        // look and every-run changes apply live
+        // everything applies live; the text size settings re-size the text
         let live = ScrSettings { camera: CameraMode::Orbit, sound: false, colors: 64, random: true, ..s.clone() };
-        assert!(!preview_needs_restart(&s, &live));
-        assert_eq!(preview_live(&s, &live), live);
-        // the text size settings need a restart, and stay as they were until then
+        assert!(!text_size_changed(&s, &live));
         for edited in [
             ScrSettings { budget_pct: 40, ..s.clone() },
             ScrSettings { density: 1, ..s.clone() },
             ScrSettings { fps_cap: None, ..s.clone() },
         ] {
-            assert!(preview_needs_restart(&s, &edited));
-            let applied = preview_live(&s, &edited);
-            assert_eq!((applied.budget_pct, applied.density, applied.fps_cap), (s.budget_pct, s.density, s.fps_cap));
+            assert!(text_size_changed(&s, &edited));
         }
-        for k in PREVIEW_RESTART_KEYS {
+        let d = Display { width: 1920, height: 1080, refresh: 60 };
+        let cfg = plan_config(&d, 9, &s);
+        let coarse = text_size(&d, &cfg, &ScrSettings { density_manual: true, density: 1, ..s.clone() }, 1e-6);
+        let fine = text_size(&d, &cfg, &ScrSettings { density_manual: true, density: 2, ..s.clone() }, 1e-6);
+        assert!(fine.0 < coarse.0, "a finer resolution: smaller text");
+        for k in TEXT_SIZE_KEYS {
             assert!(choices().iter().any(|c| c.key == k), "{k} is a dialog setting");
         }
         // the cheap re-plan is the plan's own config
@@ -1939,7 +1948,7 @@ mod tests {
         assert_eq!(manual_font(&d, 1).0, 24);
         assert_eq!(manual_font(&d, 2).0, 12);
         assert_eq!(manual_font(&d, 6).0, 4);
-        assert!(preview_needs_restart(&ScrSettings::default(), &ScrSettings { density_manual: true, ..ScrSettings::default() }));
+        assert!(text_size_changed(&ScrSettings::default(), &ScrSettings { density_manual: true, ..ScrSettings::default() }));
         assert_eq!(ScrSettings::default().tag_text, TagText::Auto);
         // the dialog offers 8, 16 and 32 only
         let lv = choices().into_iter().find(|c| c.key == "levels").unwrap();

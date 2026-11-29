@@ -52,6 +52,7 @@ mod win {
     use platomon::debug::{self, Avg, DebugPanel};
     use platomon::scrconfig;
     use platomon::tiles::TileCache;
+    use platomon::scene::Scene;
     use platomon::screensaver::{self, Display, PixelShift, Plan, ScrSettings};
     use platomon::ui;
 
@@ -469,6 +470,84 @@ mod win {
         }
     }
 
+    /// A text size's fonts (the text's and the debug panel's), their cell
+    /// sizes and glyph tiles, and the grid they make on a `w × h` buffer.
+    struct Fonts {
+        font: HGDIOBJ,
+        cw: i32,
+        ch: i32,
+        cols: usize,
+        rows: usize,
+        x0: i32,
+        y0: i32,
+        tiles: Tiles,
+        panel_font: HGDIOBJ,
+        pcw: i32,
+        pch: i32,
+        panel_tiles: Tiles,
+    }
+
+    impl Fonts {
+        /// The fonts for `font_px` text on the back buffer `mem` (the text's
+        /// font left selected into it).
+        fn new(mem: HDC, font_px: i16, w: i32, h: i32) -> Self {
+            let make = |px: i32| {
+                // SAFETY: valid parameters; the face name outlives the call.
+                unsafe {
+                    CreateFontW(
+                        px,
+                        0,
+                        0,
+                        0,
+                        FW_NORMAL,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET,
+                        0,
+                        0,
+                        CLEARTYPE_QUALITY,
+                        FIXED_PITCH_MODERN,
+                        wide("Consolas").as_ptr(),
+                    )
+                }
+            };
+            // Cell size from a run of wide glyphs (fixed pitch).
+            let probe: Vec<u16> = "MMMMMMMMMMMMMMMMMMMM".encode_utf16().collect();
+            let cell = |font: HGDIOBJ| {
+                let mut sz = SIZE::default();
+                // SAFETY: our back buffer and a font we made; valid out pointer.
+                unsafe {
+                    SelectObject(mem, font);
+                    GetTextExtentPoint32W(mem, probe.as_ptr(), probe.len() as i32, &mut sz);
+                }
+                (((sz.cx as f32 / probe.len() as f32).round() as i32).max(1), sz.cy.max(1))
+            };
+            let font = make(font_px as i32);
+            // the debug panel's font: a sixtieth of the screen's height,
+            // never smaller than the text's
+            let panel_font = make((font_px as i32).max(h / 60));
+            let (pcw, pch) = cell(panel_font);
+            let (cw, ch) = cell(font);
+            let cols = (w / cw).max(1) as usize;
+            let rows = (h / ch).max(1) as usize;
+            Self {
+                font,
+                cw,
+                ch,
+                cols,
+                rows,
+                x0: (w - cols as i32 * cw) / 2,
+                y0: (h - rows as i32 * ch) / 2,
+                tiles: Tiles::new(mem, font, cw, ch),
+                panel_font,
+                pcw,
+                pch,
+                panel_tiles: Tiles::new(mem, panel_font, pcw, pch),
+            }
+        }
+    }
+
     /// Borderless, topmost window over the whole primary display, with a
     /// back buffer and a fixed-width font.
     struct Screen {
@@ -575,64 +654,10 @@ mod win {
                     return Err("cannot create the screen buffer".into());
                 }
                 SelectObject(mem, bitmap);
-                let font = CreateFontW(
-                    font_px as i32,
-                    0,
-                    0,
-                    0,
-                    FW_NORMAL,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    0,
-                    0,
-                    CLEARTYPE_QUALITY,
-                    FIXED_PITCH_MODERN,
-                    wide("Consolas").as_ptr(),
-                );
-                SelectObject(mem, font);
                 let full = RECT { left: 0, top: 0, right: w, bottom: h };
                 FillRect(mem, &full, GetStockObject(BLACK_BRUSH));
                 SetBkColor(mem, 0);
-
-                // Cell size from a run of wide glyphs (fixed pitch).
-                let probe: Vec<u16> = "MMMMMMMMMMMMMMMMMMMM".encode_utf16().collect();
-                let mut sz = SIZE::default();
-                GetTextExtentPoint32W(mem, probe.as_ptr(), probe.len() as i32, &mut sz);
-                let cw = ((sz.cx as f32 / probe.len() as f32).round() as i32).max(1);
-                let ch = sz.cy.max(1);
-                let cols = (w / cw).max(1) as usize;
-                let rows = (h / ch).max(1) as usize;
-                let x0 = (w - cols as i32 * cw) / 2;
-                let y0 = (h - rows as i32 * ch) / 2;
-                let tiles = Tiles::new(mem, font, cw, ch);
-                // the debug panel's font: a sixtieth of the screen's height,
-                // never smaller than the text's
-                let panel_px = (font_px as i32).max(h / 60);
-                let panel_font = CreateFontW(
-                    panel_px,
-                    0,
-                    0,
-                    0,
-                    FW_NORMAL,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    0,
-                    0,
-                    CLEARTYPE_QUALITY,
-                    FIXED_PITCH_MODERN,
-                    wide("Consolas").as_ptr(),
-                );
-                SelectObject(mem, panel_font);
-                let mut psz = SIZE::default();
-                GetTextExtentPoint32W(mem, probe.as_ptr(), probe.len() as i32, &mut psz);
-                SelectObject(mem, font);
-                let pcw = ((psz.cx as f32 / probe.len() as f32).round() as i32).max(1);
-                let pch = psz.cy.max(1);
-                let panel_tiles = Tiles::new(mem, panel_font, pcw, pch);
+                let Fonts { font, cw, ch, cols, rows, x0, y0, tiles, panel_font, pcw, pch, panel_tiles } = Fonts::new(mem, font_px, w, h);
                 Ok(Self {
                     hwnd,
                     mem,
@@ -659,6 +684,27 @@ mod win {
                     all_dirty: true,
                 })
             }
+        }
+
+        /// Change the text's size to `font_px`: a new font, cell grid and
+        /// glyph tiles (the debug panel's font follows), the buffer cleared.
+        fn set_font(&mut self, font_px: i16) {
+            let f = Fonts::new(self.mem, font_px, self.w, self.h);
+            let (old_font, old_panel) = (self.font, self.panel_font);
+            // (the old tiles go first: they hold the old fonts)
+            self.tiles = f.tiles;
+            self.panel_tiles = f.panel_tiles;
+            // SAFETY: fonts made by `Fonts::new`, no longer selected anywhere
+            // (the new font is selected into the back buffer).
+            unsafe {
+                DeleteObject(old_font);
+                DeleteObject(old_panel);
+            }
+            (self.font, self.panel_font) = (f.font, f.panel_font);
+            (self.cw, self.ch, self.cols, self.rows, self.x0, self.y0, self.pcw, self.pch) = (f.cw, f.ch, f.cols, f.rows, f.x0, f.y0, f.pcw, f.pch);
+            self.shown = vec![None; f.cols * f.rows];
+            self.spans = vec![(usize::MAX, 0); f.rows];
+            self.set_shift(self.shift);
         }
 
         /// Move the grid by the burn-in offset; the back buffer is cleared so
@@ -926,17 +972,15 @@ mod win {
 
     // ------------------------------------------------------------ run
 
-    /// A preview's link to the settings dialog: the settings it started
-    /// with and the last text read from the dialog's preview file.
+    /// A preview's link to the settings dialog: the last text read from the
+    /// dialog's preview file.
     struct Watch {
-        started: ScrSettings,
         text: String,
         next: Instant,
     }
 
     impl Watch {
-        /// The dialog's settings, when they changed since the last look
-        /// (only the ones a running preview can apply).
+        /// The dialog's settings, when they changed since the last look.
         fn poll(&mut self) -> Option<ScrSettings> {
             let now = Instant::now();
             if now < self.next {
@@ -948,20 +992,35 @@ mod win {
                 return None;
             }
             self.text = text;
-            Some(screensaver::preview_live(&self.started, &screensaver::preview_settings(&self.text)))
+            Some(screensaver::preview_settings(&self.text))
         }
+    }
+
+    /// What a preview's reload keeps, so the picture carries on from where
+    /// it was (and glides to the new settings) instead of starting over:
+    /// the scene, the solids' inputs and metrics, the metrics collector
+    /// (and the rate it polls at), the quality governor and the frame clock.
+    struct Carry {
+        scene: Scene,
+        drives: Drives,
+        metrics: MetricsState,
+        collector: Collector,
+        poll_hz: f32,
+        governor: QualityGovernor,
+        fps: FrameClock,
     }
 
     /// How a run of [`run_with`] ended.
     enum Next {
         Quit,
-        /// A preview's settings changed: run again with these.
-        Reload(Box<ScrSettings>),
+        /// A preview's settings changed: run again with these, carrying on.
+        Reload(Box<ScrSettings>, Box<Carry>),
     }
 
     /// Run `plan` on a `win`-sized picture (`full`: the display, for the
-    /// look and frame rate). A preview (`watch`) restarts the run in the same
-    /// window whenever the dialog's settings change.
+    /// look and frame rate). A preview (`watch`) picks up the dialog's
+    /// settings whenever they change, in the same window and carrying the
+    /// scene on (the text re-sized when a setting that sets it changed).
     fn run(plan: Plan, full: &Display, win: &Display, seed: u64, kind: Kind, mut watch: Option<Watch>) -> Result<(), String> {
         KIND.store(kind as u8, Ordering::Relaxed);
         let mut screen = Screen::new(win, plan.font_px, kind)?;
@@ -970,13 +1029,26 @@ mod win {
         // show GDI's drawing there again) and isn't reopened on every edit.
         let mut renderer = AnyRenderer::new(plan.config.gpu);
         let mut plan = plan;
+        let mut carry = None;
         loop {
-            match run_with(&mut screen, &mut renderer, &plan, seed, kind, watch.as_mut())? {
+            match run_with(&mut screen, &mut renderer, &plan, seed, kind, watch.as_mut(), carry.take())? {
                 Next::Quit => return Ok(()),
-                Next::Reload(s) => {
-                    plan = Plan { config: screensaver::plan_config(full, seed, &s), settings: *s, ..plan };
+                Next::Reload(s, c) => {
+                    let config = screensaver::plan_config(full, seed, &s);
+                    if screensaver::text_size_changed(&plan.settings, &s) {
+                        // (the run's own speed test still holds: it timed the cells, not the text)
+                        let (px, cols, rows) = screensaver::text_size(full, &config, &s, plan.sec_per_cell);
+                        if px != plan.font_px {
+                            screen.set_font(px);
+                        }
+                        plan = Plan { font_px: px, est_grid: (cols, rows), budget: s.budget(), ..plan };
+                    }
+                    if s.shift != plan.settings.shift {
+                        screen.set_shift((0, 0));
+                    }
+                    plan = Plan { config, settings: *s, ..plan };
                     renderer.set_want_gpu(plan.config.gpu);
-                    screen.set_shift((0, 0));
+                    carry = Some(c);
                 }
             }
         }
@@ -989,6 +1061,7 @@ mod win {
         seed: u64,
         kind: Kind,
         mut watch: Option<&mut Watch>,
+        carry: Option<Box<Carry>>,
     ) -> Result<Next, String> {
         let s = &plan.settings;
         let mut shift = s.shift.then(|| {
@@ -1004,13 +1077,27 @@ mod win {
         let base = screensaver::render_settings(&cfg, cfg.char_aspect);
         let ramp = Ramp::new(&cfg.ramp);
 
-        let collector = Collector::spawn(cfg.poll_hz);
         let mut scene = screensaver::build_scene(&cfg, &slots);
         let mut metrics = MetricsState::new(&cfg, drives.sources());
-        let weights = drives.weights(&cfg.weights);
-        let mut fps = FrameClock::new(cfg.fps_min, cfg.fps_max, cfg.fps_curve, cfg.fps_slew).inverted(cfg.fps_invert);
-
         let mut governor = QualityGovernor::default();
+        let mut fps = FrameClock::new(cfg.fps_min, cfg.fps_max, cfg.fps_curve, cfg.fps_slew).inverted(cfg.fps_invert);
+        // A preview's reload carries on from the run before: the scene
+        // glides from where it was, the inputs, metrics and frame rate keep
+        // their state.
+        let collector = match carry {
+            Some(c) => {
+                let Carry { scene: old_scene, drives: old_drives, metrics: old_metrics, collector, poll_hz, governor: old_governor, fps: old_fps } = *c;
+                scene.inherit(&old_scene);
+                drives.inherit(&old_drives);
+                metrics.inherit(old_metrics);
+                governor = old_governor;
+                fps.carry(&old_fps);
+                if poll_hz == cfg.poll_hz { collector } else { Collector::spawn(cfg.poll_hz) }
+            }
+            None => Collector::spawn(cfg.poll_hz),
+        };
+        let weights = drives.weights(&cfg.weights);
+
         let mut overlays = Overlays::new(&scene);
         let mut levels: Vec<f32> = Vec::new();
         // Solid tags: one short metric label per solid, refreshed every full frame.
@@ -1131,7 +1218,8 @@ mod win {
                 return Ok(Next::Quit);
             }
             if let Some(s) = watch.as_mut().and_then(|w| w.poll()).filter(|s| *s != plan.settings) {
-                return Ok(Next::Reload(Box::new(s)));
+                let carry = Carry { scene, drives, metrics, collector, poll_hz: cfg.poll_hz, governor, fps };
+                return Ok(Next::Reload(Box::new(s), Box::new(carry)));
             }
             if REPAINT.swap(false, Ordering::SeqCst) {
                 screen.all_dirty = true;
@@ -1201,11 +1289,15 @@ mod win {
             drives.tick(&metrics, dt);
             let channels = drives.channels();
             fps.update_target(activity_score(channels, &weights), dt);
+            // shape, curvature and truncation: each glides to its setting
             for (i, k) in drives.shapes().enumerate() {
-                scene.set_kind(i, k);
+                scene.aim_kind(i, k);
             }
             for (i, &c) in drives.curvatures().iter().enumerate() {
-                scene.set_curvature(i, c);
+                scene.aim_curvature(i, c);
+            }
+            for (i, &t) in drives.truncations().iter().enumerate() {
+                scene.aim_truncation(i, t);
             }
             scene.update(channels, &anim, dt);
             scene.color_values(cfg.color_by, drives.color_channels(), &mut levels);
@@ -1527,7 +1619,7 @@ mod win {
         let text = std::fs::read_to_string(scrconfig::preview_path()).unwrap_or_default();
         let settings = if text.is_empty() { scrconfig::load() } else { screensaver::preview_settings(&text) };
         let plan = screensaver::plan(&d, seed, &settings)?;
-        let watch = Watch { started: settings, text, next: Instant::now() + PREVIEW_POLL };
+        let watch = Watch { text, next: Instant::now() + PREVIEW_POLL };
         if fullscreen {
             run(plan, &d, &d, seed, Kind::Full, Some(watch))
         } else {
