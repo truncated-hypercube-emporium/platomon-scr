@@ -1,0 +1,283 @@
+//! platomon's metrics daemon, for the user it runs as (no administrator
+//! rights):
+//!
+//! ```text
+//! platomond [--name NAME] [--hz RATE] [--idle SECONDS]
+//! platomond --once
+//! ```
+//!
+//! It samples only while someone asks, and exits after `--idle` seconds
+//! (60; 0 = never) without a request. `--once` prints one sample and exits.
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("platomond runs on Windows only for now");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
+fn main() {
+    if let Err(e) = daemon::main(std::env::args().skip(1).collect()) {
+        eprintln!("platomond: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+mod daemon {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use platomon_driver::{MIN_INTERVAL, RawMetrics, Sampler, wire::to_wire};
+    use platomon_proto::pipe::{Listener, default_name, serve};
+    use platomon_proto::{Catalog, Provider, Snapshot, Source};
+
+    /// Sampling goes on this long after the last request.
+    const LINGER: Duration = Duration::from_secs(5);
+    /// How long a request waits for the first sample (or the first after a
+    /// pause) rather than be answered with nothing, or with an old one.
+    const FIRST: Duration = Duration::from_millis(400);
+
+    #[derive(Default)]
+    struct State {
+        catalog: Catalog,
+        snapshot: Snapshot,
+        /// When `snapshot` was taken.
+        taken: Option<Instant>,
+        /// When anyone last asked.
+        asked: Option<Instant>,
+        sources: Vec<Source>,
+    }
+
+    impl State {
+        /// Take in a sample; the catalog's `rev` moves on when its devices do.
+        fn put(&mut self, m: &RawMetrics) {
+            let (mut c, readings) = to_wire(m);
+            c.sources = self.sources.clone();
+            c.rev = self.catalog.rev;
+            if c != self.catalog || c.rev == 0 {
+                c.rev = c.rev.wrapping_add(1).max(1);
+                self.catalog = c;
+            }
+            let seq = self.snapshot.seq + 1;
+            self.snapshot = Snapshot { seq, elapsed: m.elapsed, catalog: self.catalog.rev, readings };
+            self.taken = Some(Instant::now());
+        }
+
+        fn wanted(&self) -> bool {
+            self.asked.is_some_and(|t| t.elapsed() < LINGER)
+        }
+    }
+
+    #[derive(Default)]
+    struct Shared {
+        state: Mutex<State>,
+        /// Someone asked, or a sample came.
+        news: Condvar,
+        instance: u64,
+        /// A sample older than this is no answer.
+        fresh: Duration,
+    }
+
+    /// [`Shared::fresh`] when sampling every `interval`: some samples may be late.
+    fn freshness(interval: Duration) -> Duration {
+        (interval * 3).max(Duration::from_secs(1))
+    }
+
+    impl Shared {
+        fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Note a request, and wait (a little) for a recent sample.
+        fn recent(&self) -> std::sync::MutexGuard<'_, State> {
+            let mut s = self.lock();
+            s.asked = Some(Instant::now());
+            self.news.notify_all();
+            let until = Instant::now() + FIRST;
+            while s.taken.is_none_or(|t| t.elapsed() > self.fresh) && Instant::now() < until {
+                let left = until.saturating_duration_since(Instant::now());
+                s = self.news.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            s
+        }
+    }
+
+    impl Provider for Shared {
+        fn name(&self) -> String {
+            format!("platomond {}", env!("CARGO_PKG_VERSION"))
+        }
+        fn instance(&self) -> u64 {
+            self.instance
+        }
+        fn catalog(&self) -> Catalog {
+            self.recent().catalog.clone()
+        }
+        fn snapshot(&self) -> Snapshot {
+            let s = self.recent();
+            // (an old sample, from before a pause, is no answer)
+            match s.taken {
+                Some(t) if t.elapsed() <= self.fresh => s.snapshot.clone(),
+                _ => Snapshot { readings: vec![], ..s.snapshot.clone() },
+            }
+        }
+    }
+
+    /// Sample while wanted.
+    fn sample(shared: &Shared, interval: Duration) {
+        let Some(mut sampler) = Sampler::new() else { return };
+        let note = |name: String| Source { name, working: true, note: String::new() };
+        shared.lock().sources =
+            vec![note(format!("GPU load: {}", sampler.gpu_backend())), note(format!("sensors: {}", sampler.sensor_sources()))];
+        let mut last = Instant::now();
+        loop {
+            let mut s = shared.lock();
+            while !s.wanted() {
+                s = shared.news.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(s);
+            // the counters need a moment since their last reading: after a
+            // pause, read them once to start from now
+            if last.elapsed() > shared.fresh {
+                let start = Instant::now();
+                sampler.sample(start.duration_since(last).as_secs_f64());
+                last = start;
+            }
+            std::thread::sleep(interval.saturating_sub(last.elapsed()));
+            // (from start to start: a sample takes a while itself)
+            let start = Instant::now();
+            let m = sampler.sample(start.duration_since(last).as_secs_f64());
+            last = start;
+            let sources = sampler.sensor_sources();
+            let mut s = shared.lock();
+            if let Some(x) = s.sources.last_mut() {
+                // (a hardware monitor can come and go)
+                x.name = format!("sensors: {sources}");
+            }
+            s.put(&RawMetrics { cpu_self: None, ..m });
+            drop(s);
+            shared.news.notify_all();
+        }
+    }
+
+    fn once() -> Result<(), String> {
+        let mut s = Sampler::new().ok_or("can't read this machine")?;
+        s.sample(0.25);
+        std::thread::sleep(Duration::from_secs(1));
+        let (c, readings) = to_wire(&s.sample(1.0));
+        println!("GPU load: {}; sensors: {}", s.gpu_backend(), s.sensor_sources());
+        for d in &c.devices {
+            let values: Vec<String> =
+                readings.iter().filter(|r| r.device == d.id).map(|r| format!("{} {:.3}", r.metric.id(), r.value)).collect();
+            println!("{:<24} {}", d.id, values.join("  "));
+        }
+        Ok(())
+    }
+
+    pub fn main(args: Vec<String>) -> Result<(), String> {
+        let (mut name, mut hz, mut idle) = (default_name(), 4.0f32, 60u64);
+        let mut it = args.into_iter();
+        while let Some(a) = it.next() {
+            let mut value = || it.next().ok_or(format!("{a} needs a value"));
+            let bad = |v: &str| format!("{a}: not a number: {v}");
+            match a.as_str() {
+                "--once" => return once(),
+                "--name" => name = value()?,
+                "--hz" => hz = value().and_then(|v| v.parse().map_err(|_| bad(&v)))?,
+                "--idle" => idle = value().and_then(|v| v.parse().map_err(|_| bad(&v)))?,
+                _ => return Err(format!("unknown argument '{a}' (--once, --name, --hz, --idle)")),
+            }
+        }
+        let hz = if hz.is_finite() { hz.clamp(0.5, 20.0) } else { 4.0 };
+        let interval = Duration::from_secs_f32(1.0 / hz).max(MIN_INTERVAL);
+        // (another that has the name already serves as well)
+        let listener = Listener::bind(&name).map_err(|e| format!("{name}: {e}"))?;
+        let instance = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let shared = Arc::new(Shared { instance, fresh: freshness(interval), ..Shared::default() });
+        shared.lock().asked = Some(Instant::now());
+        let s = shared.clone();
+        std::thread::spawn(move || sample(&s, interval));
+        if idle > 0 {
+            let s = shared.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if s.lock().asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(idle)) {
+                        std::process::exit(0);
+                    }
+                }
+            });
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = serve(listener, shared, stop.clone()).map_err(|e| e.to_string());
+        stop.store(true, Ordering::Relaxed);
+        done
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use platomon_proto::{Ask, Body, Kind, Request, VERSION, answer};
+
+        fn ask(s: &Shared, ask: Ask) -> Body {
+            // (as the pipe does it)
+            let bytes = {
+                struct Buf(Vec<u8>);
+                impl std::io::Write for Buf {
+                    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                        self.0.extend_from_slice(b);
+                        Ok(b.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut b = Buf(vec![]);
+                platomon_proto::write_message(&mut b, &Request { v: VERSION, id: 1, ask }, 4096).unwrap();
+                b.0[4..].to_vec()
+            };
+            answer(s, &bytes).body
+        }
+
+        #[test]
+        fn the_catalog_changes_only_with_the_devices() {
+            let mut s = State::default();
+            let m = |cores: usize, v: f32| RawMetrics { cpu_total: Some(v), cpu_cores: vec![v; cores], elapsed: 0.25, ..RawMetrics::default() };
+            s.put(&m(2, 10.0));
+            let rev = s.catalog.rev;
+            assert!(rev > 0);
+            s.put(&m(2, 90.0));
+            assert_eq!((s.catalog.rev, s.snapshot.seq), (rev, 2), "other values, the same catalog");
+            s.put(&m(3, 90.0));
+            assert_ne!(s.catalog.rev, rev);
+            assert_eq!(s.snapshot.catalog, s.catalog.rev);
+        }
+
+        #[test]
+        fn it_samples_only_while_asked() {
+            let shared = Arc::new(Shared { fresh: freshness(MIN_INTERVAL), ..Shared::default() });
+            let s = shared.clone();
+            std::thread::spawn(move || sample(&s, MIN_INTERVAL));
+            std::thread::sleep(Duration::from_millis(600));
+            assert_eq!(shared.lock().snapshot.seq, 0, "nobody asked");
+            let start = Instant::now();
+            let mut got = 0;
+            while got == 0 && start.elapsed() < Duration::from_secs(10) {
+                if let Body::Sample(x) = ask(&shared, Ask::Sample { kinds: vec![Kind::Cpu] }) {
+                    got = x.readings.len();
+                }
+            }
+            assert!(got > 0, "the CPU's readings");
+            assert!(matches!(ask(&shared, Ask::Catalog), Body::Catalog(c) if !c.devices.is_empty() && c.rev > 0));
+            // nobody asks any more: it stops
+            std::thread::sleep(LINGER + Duration::from_millis(800));
+            let seq = shared.lock().snapshot.seq;
+            std::thread::sleep(Duration::from_millis(900));
+            assert_eq!(shared.lock().snapshot.seq, seq);
+            // and an old sample is never the answer
+            let Body::Sample(x) = ask(&shared, Ask::Sample { kinds: vec![] }) else { panic!() };
+            assert!(x.readings.is_empty() || x.seq > seq);
+        }
+    }
+}

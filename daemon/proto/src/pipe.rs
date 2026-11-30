@@ -41,6 +41,8 @@ unsafe extern "system" {
     fn ConnectNamedPipe(pipe: isize, overlapped: *mut c_void) -> i32;
     fn PeekNamedPipe(pipe: isize, buf: *mut c_void, len: u32, read: *mut u32, avail: *mut u32, left: *mut u32) -> i32;
     fn GetCurrentProcess() -> isize;
+    fn GetCurrentProcessId() -> u32;
+    fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn LocalFree(p: *mut c_void) -> *mut c_void;
 }
@@ -55,6 +57,14 @@ unsafe extern "system" {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// The user's daemon's usual name: one for each logged-in session.
+pub fn default_name() -> String {
+    let mut session = 0u32;
+    // SAFETY: a valid out pointer (left 0 on failure).
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    format!("{}-{session}", crate::DEFAULT_NAME)
 }
 
 fn path(name: &str) -> String {

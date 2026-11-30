@@ -22,6 +22,36 @@ const RETRY: Duration = Duration::from_secs(2);
 /// Without a new sample for this long, the daemon's readings are dropped.
 const STALE: Duration = Duration::from_secs(5);
 
+/// A daemon that doesn't stay up is started again no sooner than this.
+const RELAUNCH: Duration = Duration::from_secs(10);
+
+/// Start the user's daemon: the one in platomon's own folder, no other. It
+/// outlives platomon and exits by itself when nobody asks any more.
+#[cfg(windows)]
+fn start_daemon(name: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(exe) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("platomond.exe"))).filter(|e| e.is_file()) else {
+        return false;
+    };
+    let dir = exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    Command::new(exe)
+        .args(["--name", name])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+fn start_daemon(_: &str) -> bool {
+    false
+}
+
 /// This process's own CPU use (the daemon can't tell which one asks).
 struct SelfCpu {
     sys: Option<System>,
@@ -68,7 +98,7 @@ impl Link {
     }
 }
 
-pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Duration, name: String) {
+pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Duration, name: String, launch: bool) {
     let mut own = SelfCpu::new();
     let mut link: Option<Link> = None;
     let mut retry = Instant::now();
@@ -77,12 +107,24 @@ pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Durati
     let mut seen: Option<(u64, u64)> = None;
     let mut fresh = Instant::now();
     let mut empty = false;
+    let mut launched: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
         if link.is_none() && start >= retry {
-            link = Link::open(&name).ok();
+            let opened = Link::open(&name);
             retry = Instant::now() + RETRY;
+            // no daemon there: start one, and look again soon
+            if launch
+                && opened.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && launched.is_none_or(|t| t.elapsed() >= RELAUNCH)
+            {
+                launched = Some(Instant::now());
+                if start_daemon(&name) {
+                    retry = Instant::now() + Duration::from_millis(300);
+                }
+            }
+            link = opened.ok();
             if let Ok(mut b) = backend.lock() {
                 *b = if link.is_some() { "daemon" } else { "no daemon" };
             }

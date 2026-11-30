@@ -145,7 +145,7 @@ pub fn from_wire(c: &Catalog, readings: &[Reading]) -> RawMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collector::sensors::SensorSample;
+    use crate::sensors::SensorSample;
 
     fn full() -> RawMetrics {
         let io = |name: &str, alt: Option<&str>, a, b| IoSample { name: name.into(), alt: alt.map(Into::into), a_bps: a, b_bps: b };

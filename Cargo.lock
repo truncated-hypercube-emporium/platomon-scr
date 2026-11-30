@@ -824,13 +824,22 @@ dependencies = [
  "fastrand",
  "glam",
  "naga",
- "nvml-wrapper",
+ "platomon-driver",
  "platomon-proto",
  "rayon",
  "serde",
  "serde_json",
  "sysinfo",
  "toml",
+]
+
+[[package]]
+name = "platomon-driver"
+version = "0.1.0"
+dependencies = [
+ "nvml-wrapper",
+ "platomon-proto",
+ "sysinfo",
 ]
 
 [[package]]
@@ -847,6 +856,14 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "platomond"
+version = "0.1.0"
+dependencies = [
+ "platomon-driver",
+ "platomon-proto",
 ]
 
 [[package]]

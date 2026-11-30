@@ -430,14 +430,15 @@ voltages depend on what the machine reports:
 | GPU temperature, clock | NVIDIA: NVML. AMD: the driver's ADL (Overdrive 8 on Navi and later, 5/6 on older GCN such as the HD 7000s). Else the hardware monitor | `amdgpu` hwmon |
 | GPU voltage | AMD: ADL. Else the hardware monitor (NVIDIA reports none) | `amdgpu` hwmon |
 
-**Metrics daemon (experimental).** platomon can read its metrics from a separate process over a
-local pipe instead: set `PLATOMON_DAEMON` to the daemon's name before starting it. The protocol is
-in `daemon/proto`. Only a fake daemon for testing exists so far (`daemon/fake`), which plays waves
-or a recording:
+**Metrics daemon (experimental, Windows).** platomon can read its metrics from a separate process
+over a local pipe instead: `platomond`, which samples as your user, only while asked, and exits a
+minute after the last request. Set `PLATOMON_DAEMON=auto` before starting platomon to have it start
+the `platomond.exe` in its own folder when needed, or set it to the name of a daemon that is
+running. `platomond --once` prints one sample. While there is no daemon every reading is `n/a`.
 
-```
-cargo run --release -p platomon-fake-daemon -- --name platomon-metrics
-```
+The readings are in `daemon/driver`, the protocol in `daemon/proto`. `daemon/fake` plays waves or a
+recording for testing (`platomon-fake-daemon --name NAME`), and the `compare_daemon` example shows
+a daemon beside the built-in collector.
 
 `platomon --list sensors` prints what this machine gives. When a metric is unavailable on a
 particular machine, its solid sits at minimum scale with idle spin and the stats bar shows `n/a`.

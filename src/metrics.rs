@@ -5,6 +5,7 @@
 //! [`MetricsState::tick`] every frame so the solids move smoothly in between.
 
 use crate::collector::{IoSample, RawMetrics};
+pub use platomon_driver::self_cpu_system_basis;
 use crate::config::{Config, Weights};
 use crate::scene::sdf::SolidKind;
 
@@ -243,15 +244,6 @@ pub fn normalize_rate(x: f64, peak: f64, unit: f64) -> f32 {
     let unit = unit.max(1e-9);
     let denom = (peak.max(unit) / unit).ln_1p();
     ((x / unit).ln_1p() / denom).clamp(0.0, 1.0) as f32
-}
-
-/// sysinfo reports a process's CPU as % of one core; convert to the
-/// system-wide 0..=100 basis used by global CPU usage.
-pub fn self_cpu_system_basis(process_pct: f32, ncpus: usize) -> f32 {
-    if !process_pct.is_finite() {
-        return 0.0;
-    }
-    (process_pct / ncpus.max(1) as f32).clamp(0.0, 100.0)
 }
 
 /// Feedback-loop guard: system CPU minus our own share, clamped to 0..=100.

@@ -9,7 +9,7 @@ use sysinfo::{
 };
 
 use super::RawMetrics;
-use crate::metrics::self_cpu_system_basis;
+use crate::self_cpu_system_basis;
 
 /// Where disk throughput comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

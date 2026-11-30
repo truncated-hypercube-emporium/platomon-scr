@@ -1,0 +1,15 @@
+[package]
+name = "platomond"
+version = "0.1.0"
+edition = "2024"
+description = "platomon's metrics daemon"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["nvidia"]
+nvidia = ["platomon-driver/nvidia"]
+
+[dependencies]
+platomon-driver = { path = "../driver" }
+platomon-proto = { path = "../proto" }
