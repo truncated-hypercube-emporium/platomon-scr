@@ -397,6 +397,107 @@ mod tests {
         assert!(write_message(&mut Vec::new(), &"x".repeat(100), 50).is_err());
     }
 
+    /// Pseudo-random, the same every run.
+    fn roll(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// `b` with a few bytes changed, dropped, doubled or added.
+    fn mutate(b: &[u8], s: &mut u64) -> Vec<u8> {
+        let mut b = b.to_vec();
+        for _ in 0..1 + roll(s) % 6 {
+            let at = (roll(s) % (b.len() as u64 + 1)) as usize;
+            match roll(s) % 4 {
+                0 if at < b.len() => b[at] = roll(s) as u8,
+                1 if at < b.len() => drop(b.remove(at)),
+                2 if at < b.len() => b.insert(at, b[at]),
+                _ => b.insert(at, br#"{}[]",:0919eE+-."#[(roll(s) % 16) as usize]),
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn mutated_requests_never_get_more_than_readings() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let asks = [Ask::Hello, Ask::Catalog, Ask::Sample { kinds: vec![] }, Ask::Sample { kinds: vec![Kind::Gpu, Kind::Cpu] }];
+        for k in 0..40_000 {
+            let good = serde_json::to_vec(&Request { v: VERSION, id: k, ask: asks[k as usize % 4].clone() }).unwrap();
+            let a = answer(&Fixed, &mutate(&good, &mut s));
+            // whatever it was: an answer that fits, with nothing impossible
+            assert!(serde_json::to_vec(&a).unwrap().len() < 2000);
+            if let Body::Sample(x) = a.body {
+                assert!(x.readings.len() <= 2 && x.readings.iter().all(|r| r.metric.plausible(r.value)));
+            }
+        }
+        // deep nesting is refused, not followed
+        for open in ["[", "{\"a\":"] {
+            assert!(matches!(answer(&Fixed, open.repeat(800).as_bytes()).body, Body::Error { .. }));
+        }
+    }
+
+    /// Answers with the same bytes to everything.
+    struct Says(Vec<u8>, usize);
+    impl Read for Says {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.0.len() - self.1);
+            buf[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+            self.1 += n;
+            Ok(n)
+        }
+    }
+    impl Write for Says {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl client::Link for Says {
+        fn set_limit(&mut self, _: std::time::Duration) {}
+    }
+
+    #[test]
+    fn a_client_survives_any_daemon() {
+        let mut s = 0xdead_beef_cafe_f00du64;
+        let frame = |b: &[u8]| [&(b.len() as u32).to_le_bytes()[..], b].concat();
+        let hello = serde_json::to_vec(&Answer { id: 1, body: Body::Hello { version: VERSION, daemon: "d".into(), instance: 1 } }).unwrap();
+        let sample = serde_json::to_vec(&Answer { id: 2, body: Body::Sample(Fixed.snapshot_clean()) }).unwrap();
+        let catalog = serde_json::to_vec(&Answer { id: 2, body: Body::Catalog(Fixed.catalog()) }).unwrap();
+        let mut got = 0;
+        for k in 0..20_000 {
+            let (h, body) = (if k % 5 == 0 { mutate(&hello, &mut s) } else { hello.clone() }, if k % 2 == 0 { &sample } else { &catalog });
+            let mut all = [frame(&h), frame(&mutate(body, &mut s))].concat();
+            if k % 7 == 0 {
+                all = mutate(&all, &mut s);
+            }
+            let Ok(mut c) = client::Client::over(Box::new(Says(all, 0)), std::time::Duration::from_millis(1)) else { continue };
+            assert!(!c.daemon.chars().any(char::is_control));
+            if k % 2 == 0 {
+                if let Ok(x) = c.sample() {
+                    got += 1;
+                    assert!(x.elapsed.is_finite() && x.elapsed > 0.0);
+                    assert!(x.readings.iter().all(|r| r.metric.plausible(r.value)));
+                }
+            } else {
+                got += u32::from(c.catalog().is_ok());
+            }
+        }
+        assert!(got > 100, "some get through: {got}");
+    }
+
+    impl Fixed {
+        fn snapshot_clean(&self) -> Snapshot {
+            let mut s = self.snapshot();
+            s.readings.retain(|r| r.value.is_finite());
+            s
+        }
+    }
+
     #[test]
     fn names_are_plain() {
         assert!(valid_name(DEFAULT_NAME) && valid_name("a_1"));

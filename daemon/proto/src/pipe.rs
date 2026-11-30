@@ -6,20 +6,28 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::client::Link;
-use crate::{MAX_ANSWER, MAX_REQUEST, Provider, answer, read_message, valid_name, write_message};
+use crate::{Body, MAX_ANSWER, MAX_REQUEST, Provider, answer, read_message, valid_name, write_message};
 
 /// Room for the largest answer: a client that doesn't read what it asked for
 /// is let go, never waited for.
 const OUT_BUFFER: u32 = MAX_ANSWER as u32 + 4096;
 const IN_BUFFER: u32 = 16 * 1024;
-/// Most connections at once.
-pub const MAX_CLIENTS: u32 = 8;
-/// A client that asks nothing for this long is let go.
+/// Most connections at once (the pipe has a few instances more, so there is
+/// always one for a newcomer)...
+pub const MAX_CLIENTS: usize = 16;
+const SPARE: u32 = 4;
+/// ...and from one process.
+pub const PER_PROCESS: usize = 4;
+/// A client that hasn't asked anything yet has this long...
+const FIRST: Duration = Duration::from_secs(5);
+/// Between two answers to one client: it can't keep the daemon busy.
+const PACE: Duration = Duration::from_millis(5);
+/// ...and one that asks nothing more for this long is let go.
 const IDLE: Duration = Duration::from_secs(60);
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x3;
@@ -69,6 +77,7 @@ unsafe extern "system" {
     fn CreateNamedPipeW(name: *const u16, open: u32, mode: u32, max: u32, out: u32, inp: u32, wait: u32, sa: *const SecurityAttributes) -> isize;
     fn ConnectNamedPipe(pipe: isize, overlapped: *mut c_void) -> i32;
     fn PeekNamedPipe(pipe: isize, buf: *mut c_void, len: u32, read: *mut u32, avail: *mut u32, left: *mut u32) -> i32;
+    fn GetNamedPipeClientProcessId(pipe: isize, pid: *mut u32) -> i32;
     fn GetCurrentProcess() -> isize;
     fn GetCurrentProcessId() -> u32;
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
@@ -208,6 +217,14 @@ pub fn start_service(name: &str) -> io::Result<()> {
 pub struct Conn {
     file: File,
     until: Instant,
+    /// Set from elsewhere to end it.
+    over: Arc<AtomicBool>,
+}
+
+impl Conn {
+    fn new(file: File, until: Instant) -> Self {
+        Self { file, until, over: Arc::default() }
+    }
 }
 
 impl Link for Conn {
@@ -237,7 +254,7 @@ impl Read for Conn {
                 let n = buf.len().min(avail as usize);
                 return self.file.read(&mut buf[..n]);
             }
-            if Instant::now() >= self.until {
+            if Instant::now() >= self.until || self.over.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             std::thread::sleep(nap);
@@ -268,7 +285,7 @@ pub fn connect(name: &str, limit: Duration, owner: Owner) -> io::Result<Conn> {
                 if owner_of(&file)? != want {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "someone else's pipe"));
                 }
-                return Ok(Conn { file, until });
+                return Ok(Conn::new(file, until));
             }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e),
@@ -333,7 +350,7 @@ impl Listener {
                 self.name.as_ptr(),
                 PIPE_ACCESS_DUPLEX | flags,
                 PIPE_REJECT_REMOTE_CLIENTS,
-                MAX_CLIENTS,
+                MAX_CLIENTS as u32 + SPARE,
                 OUT_BUFFER,
                 IN_BUFFER,
                 0,
@@ -369,36 +386,102 @@ impl Listener {
                 let ok = unsafe {
                     SetNamedPipeHandleState(file.as_raw_handle() as isize, &mode, std::ptr::null(), std::ptr::null())
                 };
-                if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(Conn { file, until: Instant::now() + IDLE }) }
+                if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(Conn::new(file, Instant::now() + FIRST)) }
             }
         }
     }
 }
 
-/// Answer one client until it leaves, errs or goes quiet.
-pub fn serve_client(mut c: Conn, p: &dyn Provider) -> io::Result<()> {
+/// A connection being answered.
+struct Guest {
+    process: u32,
+    /// When it last asked (or came).
+    asked: Instant,
+    over: Arc<AtomicBool>,
+}
+
+/// Who is connected. A process may have only so many connections; when
+/// there are too many in all, whoever has been quiet longest leaves, so
+/// holding connections without asking keeps nobody else out.
+#[derive(Default)]
+struct Guests(Mutex<Vec<Guest>>);
+
+impl Guests {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Guest>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Let `c` in (`false`: its process has enough already).
+    fn admit(&self, c: &Conn, per_process: usize) -> bool {
+        let mut process = 0u32;
+        // SAFETY: our connected pipe; a valid out pointer.
+        if unsafe { GetNamedPipeClientProcessId(c.file.as_raw_handle() as isize, &mut process) } == 0 {
+            return false;
+        }
+        let mut all = self.lock();
+        if all.iter().filter(|g| g.process == process).count() >= per_process {
+            return false;
+        }
+        while all.len() >= MAX_CLIENTS {
+            let Some(k) = (0..all.len()).min_by_key(|&k| all[k].asked) else { break };
+            all.swap_remove(k).over.store(true, Ordering::Relaxed);
+        }
+        all.push(Guest { process, asked: Instant::now(), over: c.over.clone() });
+        true
+    }
+
+    fn asked(&self, c: &Conn) {
+        if let Some(g) = self.lock().iter_mut().find(|g| Arc::ptr_eq(&g.over, &c.over)) {
+            g.asked = Instant::now();
+        }
+    }
+
+    fn left(&self, c: &Conn) {
+        self.lock().retain(|g| !Arc::ptr_eq(&g.over, &c.over));
+    }
+}
+
+/// Answer one client until it leaves, errs, goes quiet or has to go.
+fn serve_client(c: &mut Conn, p: &dyn Provider, guests: &Guests) -> io::Result<()> {
+    let mut limit = FIRST;
     loop {
-        c.set_limit(IDLE);
-        let Some(bytes) = read_message(&mut c, MAX_REQUEST)? else { return Ok(()) };
-        write_message(&mut c, &answer(p, &bytes), MAX_ANSWER)?;
+        c.set_limit(limit);
+        let Some(bytes) = read_message(c, MAX_REQUEST)? else { return Ok(()) };
+        let a = answer(p, &bytes);
+        // (something that isn't a request counts as nothing asked)
+        if !matches!(a.body, Body::Error { .. }) {
+            guests.asked(c);
+            limit = IDLE;
+        }
+        write_message(c, &a, MAX_ANSWER)?;
+        std::thread::sleep(PACE);
     }
 }
 
 /// Answer clients until `stop` (noticed when the next client comes).
-pub fn serve(mut l: Listener, p: Arc<dyn Provider>, stop: Arc<AtomicBool>) -> io::Result<()> {
+pub fn serve(l: Listener, p: Arc<dyn Provider>, stop: Arc<AtomicBool>) -> io::Result<()> {
+    serve_some(l, p, stop, PER_PROCESS)
+}
+
+fn serve_some(mut l: Listener, p: Arc<dyn Provider>, stop: Arc<AtomicBool>, per_process: usize) -> io::Result<()> {
+    let guests = Arc::new(Guests::default());
     while !stop.load(Ordering::Relaxed) {
         match l.accept() {
-            Ok(c) => {
-                let p = p.clone();
-                std::thread::spawn(move || serve_client(c, &*p));
+            Ok(mut c) if guests.admit(&c, per_process) => {
+                let (p, guests) = (p.clone(), guests.clone());
+                // (no thread to be had: the client is turned away)
+                let _ = std::thread::Builder::new().name("client".into()).spawn(move || {
+                    let _ = serve_client(&mut c, &*p, &guests);
+                    guests.left(&c);
+                });
             }
+            Ok(_) => {}
             // (a client that left before it was met)
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,8 +515,140 @@ mod tests {
         let l = Listener::bind(name).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        std::thread::spawn(move || serve(l, Arc::new(Fixed), s));
+        std::thread::spawn(move || serve_some(l, Arc::new(Fixed), s, 100));
         stop
+    }
+
+    /// A provider whose catalog nearly fills an answer.
+    struct Large;
+    impl Provider for Large {
+        fn name(&self) -> String {
+            "large".into()
+        }
+        fn instance(&self) -> u64 {
+            1
+        }
+        fn catalog(&self) -> Catalog {
+            let d = |n: usize| Device { id: format!("core:{n}"), kind: Kind::Core, name: "x".repeat(60), alt: None };
+            Catalog { rev: 1, devices: (0..1500).map(d).collect(), sources: vec![] }
+        }
+        fn snapshot(&self) -> Snapshot {
+            Snapshot::default()
+        }
+    }
+
+    /// A few pseudo-random numbers, the same every run.
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn bytes(&mut self, most: u64) -> Vec<u8> {
+            (0..self.roll() % (most + 1)).map(|_| self.roll() as u8).collect()
+        }
+    }
+
+    #[test]
+    fn holding_every_connection_keeps_nobody_out() {
+        let name = unique("full");
+        let stop = start(&name);
+        // one that asks all along, and then far more than there is room for
+        // that say hello (so they may stay a while) and nothing more
+        let mut regular = Client::connect(&name, Duration::from_secs(5)).unwrap();
+        let mut held = Vec::new();
+        let start = Instant::now();
+        for k in 0..4 * MAX_CLIENTS {
+            held.push(Client::connect(&name, Duration::from_secs(2)).unwrap_or_else(|e| panic!("{k}: {e}")));
+            assert!(regular.sample().is_ok(), "the regular is still served after {k}");
+        }
+        // and a newcomer gets in too
+        assert!(Client::connect(&name, Duration::from_secs(5)).unwrap().sample().is_ok());
+        assert!(regular.sample().is_ok());
+        // (room is made at once, not when the holders' time is up)
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        drop(held);
+        stop.store(true, Ordering::Relaxed);
+        let _ = Client::connect(&name, LIMIT);
+    }
+
+    #[test]
+    fn one_process_gets_only_so_many() {
+        let name = unique("each");
+        let l = Listener::bind(&name).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || serve(l, Arc::new(Fixed), s));
+        let mut mine: Vec<Client> = (0..PER_PROCESS).map(|_| Client::connect(&name, Duration::from_secs(5)).unwrap()).collect();
+        assert!(Client::connect(&name, Duration::from_secs(1)).is_err(), "one too many");
+        assert!(mine.iter_mut().all(|c| c.sample().is_ok()), "the others stay");
+        // one leaves: there is room again
+        mine.pop();
+        let start = Instant::now();
+        while Client::connect(&name, Duration::from_secs(1)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(mine);
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = Client::connect(&name, LIMIT);
+    }
+
+    #[test]
+    fn a_silent_newcomer_is_let_go_soon() {
+        let name = unique("mute");
+        let stop = start(&name);
+        let mut c = connect(&name, LIMIT, Owner::Me).unwrap();
+        // (junk and half a message don't buy time)
+        let _ = c.write_all(b"\x02\0\0\0{}\x50\0\0");
+        c.set_limit(Duration::from_secs(20));
+        let start = Instant::now();
+        let mut buf = [0; 256];
+        while c.read(&mut buf).is_ok_and(|n| n > 0) {}
+        let t = start.elapsed();
+        assert!(t < FIRST + Duration::from_secs(2), "{t:?}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = Client::connect(&name, LIMIT);
+    }
+
+    #[test]
+    fn it_paces_a_client_that_floods_it() {
+        let name = unique("flood");
+        let stop = start(&name);
+        let mut c = Client::connect(&name, Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        for _ in 0..100 {
+            c.sample().unwrap();
+        }
+        assert!(start.elapsed() >= PACE * 90, "{:?}", start.elapsed());
+        stop.store(true, Ordering::Relaxed);
+        let _ = Client::connect(&name, LIMIT);
+    }
+
+    #[test]
+    fn random_junk_doesnt_stop_it() {
+        let name = unique("junk");
+        let stop = start(&name);
+        let mut dice = Dice(0x1234_5678_9abc_def1);
+        let mut regular = Client::connect(&name, Duration::from_secs(5)).unwrap();
+        for k in 0..300 {
+            let mut c = connect(&name, Duration::from_secs(5), Owner::Me).unwrap();
+            let body = dice.bytes(600);
+            // raw, or framed (with a right or a wrong length)
+            let _ = match k % 3 {
+                0 => c.write_all(&body),
+                1 => c.write_all(&[&(body.len() as u32).to_le_bytes()[..], &body].concat()),
+                _ => c.write_all(&[&(dice.roll() as u32).to_le_bytes()[..], &body].concat()),
+            };
+            if k % 20 == 0 {
+                assert!(regular.sample().is_ok(), "after {k}");
+            }
+        }
+        assert!(Client::connect(&name, Duration::from_secs(5)).unwrap().catalog().is_ok());
+        stop.store(true, Ordering::Relaxed);
+        let _ = Client::connect(&name, LIMIT);
     }
 
     #[test]
@@ -476,7 +691,10 @@ mod tests {
     #[test]
     fn a_client_that_never_reads_is_let_go() {
         let name = unique("deaf");
-        let stop = start(&name);
+        let l = Listener::bind(&name).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || serve(l, Arc::new(Large), s));
         let mut c = connect(&name, LIMIT, Owner::Me).unwrap();
         let mut one = Vec::new();
         write_message(&mut one, &crate::Request { v: crate::VERSION, id: 1, ask: crate::Ask::Catalog }, MAX_REQUEST).unwrap();
