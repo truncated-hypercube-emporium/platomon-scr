@@ -3,10 +3,10 @@
 //! * the configuration dialog is run by a dialog procedure named
 //!   [`ScreenSaverConfigureDialog`], which `platomon.scr /c` (Screen Saver
 //!   Settings › Settings…) and `platomon-config.exe` both invoke;
-//! * settings live in a private initialisation file, read and written with
-//!   `GetPrivateProfileString` / `WritePrivateProfileString` (as in the
-//!   Windows SDK screen saver sample): `%APPDATA%\platomon\screensaver.ini`,
-//!   section `[platomon]`.
+//! * settings live in the `[screensaver]` table of the file platomon's parts
+//!   share, `%APPDATA%\platomon\config.toml` ([`crate::settings`]). Until it
+//!   has one, those of `screensaver.ini` beside it apply (the private
+//!   initialisation file used before); that file is read, never written.
 //!
 //! Beside it, `config-log.ini` keeps the configuration log (one entry per
 //! OK, see [`crate::scrlog`]) and `configuration.log` the pinned entries and the
@@ -28,6 +28,7 @@ use crate::screensaver::{
 use crate::scene::ground::Pattern;
 use crate::scene::sdf::SolidKind;
 use crate::scrlog::{self, LogEntry, Prefs};
+use crate::settings;
 
 type HWND = isize;
 
@@ -87,7 +88,6 @@ unsafe extern "system" {
         size: u32,
         file: *const u16,
     ) -> u32;
-    fn WritePrivateProfileStringW(section: *const u16, key: *const u16, value: *const u16, file: *const u16) -> i32;
     fn GetLocalTime(t: *mut SystemTime);
 }
 
@@ -144,7 +144,8 @@ fn wide(s: &str) -> Vec<u16> {
 
 // ------------------------------------------------------------------ files
 
-/// `%APPDATA%\platomon\screensaver.ini`
+/// `%APPDATA%\platomon\screensaver.ini`: the settings from before
+/// `config.toml` had them.
 pub fn ini_path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("platomon").join("screensaver.ini")
@@ -205,9 +206,25 @@ pub fn defaults(prefs: &Prefs) -> ScrSettings {
     prefs.default.as_deref().map_or_else(ScrSettings::default, settings_from)
 }
 
-/// Settings from the INI file (defaults for anything missing or invalid;
-/// with no settings file yet, the user's own defaults).
+/// The saved settings (defaults for anything missing or invalid; with none
+/// saved yet, the user's own defaults).
 pub fn load() -> ScrSettings {
+    stored().0
+}
+
+/// The saved settings, and why the settings file could not be read (then
+/// the ones from before it apply).
+fn stored() -> (ScrSettings, Option<String>) {
+    let Some(p) = settings::path() else { return (from_ini(), None) };
+    match settings::read(&p).and_then(|t| settings::screensaver(&t)) {
+        Ok(Some(pairs)) => (settings_from(&pairs), None),
+        Ok(None) => (from_ini(), None),
+        Err(e) => (from_ini(), Some(format!("{}: {}", p.display(), e.lines().next().unwrap_or("")))),
+    }
+}
+
+/// The settings in `screensaver.ini`, if there is one.
+fn from_ini() -> ScrSettings {
     let path = ini_path();
     if !path.exists() {
         return defaults(&load_prefs());
@@ -216,7 +233,7 @@ pub fn load() -> ScrSettings {
     let section = wide(INI_SECTION);
     let empty = wide("");
     ScrSettings::from_lookup(|key| {
-        let mut buf = [0u16; 256];
+        let mut buf = [0u16; 2048];
         // SAFETY: NUL-terminated inputs; output buffer and its length match.
         let n = unsafe {
             GetPrivateProfileStringW(
@@ -232,29 +249,14 @@ pub fn load() -> ScrSettings {
     })
 }
 
-/// Write every setting to the INI file.
+/// Save every setting (and nothing else) to the settings file.
 pub fn save(s: &ScrSettings) -> Result<(), String> {
-    let path = ini_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    let file = wide(&path.to_string_lossy());
-    let section = wide(INI_SECTION);
-    for (k, v) in s.to_pairs() {
-        // SAFETY: NUL-terminated UTF-16 strings that outlive the call; a
-        // null value deletes the key (unset tuning values).
-        let ok = unsafe {
-            let value = wide(&v);
-            let vp = if v.is_empty() { std::ptr::null() } else { value.as_ptr() };
-            WritePrivateProfileStringW(section.as_ptr(), wide(k).as_ptr(), vp, file.as_ptr())
-        };
-        if ok == 0 && !v.is_empty() {
-            return Err(format!("cannot write {}", path.display()));
-        }
-    }
-    Ok(())
+    let p = settings::path().ok_or("no settings folder")?;
+    let text = settings::read(&p)?;
+    let new = settings::with_screensaver(&text, &s.to_pairs(), screensaver::is_flag)
+        .map_err(|e| format!("Nothing was saved: {} can't be changed.\n\n{e}", p.display()))?;
+    settings::write(&p, &new)
 }
-
 fn now_text() -> (u64, String) {
     let mut t = SystemTime::default();
     // SAFETY: valid out pointer.
@@ -951,7 +953,7 @@ fn build_template_counted() -> (Vec<u32>, usize) {
     // Save and Load sit under the details box, right above Apply and OK.
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (DLG_W - 182, bottom - 2, 55, 13), ID_SAVE_CONF as u16, BUTTON, "Sa&ve conf");
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (DLG_W - 122, bottom - 2, 55, 13), ID_LOAD as u16, BUTTON, "&Load config");
-    t.item(0, (10, bottom, DLG_W - 200, 10), ID_STATUS as u16, STATIC, "Saved to %APPDATA%\\platomon\\screensaver.ini.");
+    t.item(0, (10, bottom, DLG_W - 200, 10), ID_STATUS as u16, STATIC, "Saved to %APPDATA%\\platomon\\config.toml.");
     let by = bottom + 15;
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (10, by, 66, 14), ID_TUNING as u16, BUTTON, "&Tuning...");
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (80, by, 62, 14), ID_LAYOUT as u16, BUTTON, "&Layout...");
@@ -1643,7 +1645,11 @@ pub unsafe extern "system" fn ScreenSaverConfigureDialog(h: HWND, msg: u32, w: u
                 }
                 let r = radius_choice();
                 SendDlgItemMessageW(h, ID_RADIUS, TBM_SETRANGE, 1, (r.options.len().saturating_sub(1) as isize) << 16);
-                fill(h, &load());
+                let (saved, trouble) = stored();
+                fill(h, &saved);
+                if let Some(e) = trouble {
+                    status(h, &format!("Can't read the settings file, so nothing will be saved: {e}"));
+                }
                 refresh_log(h);
                 add_tips(h, &main_tips());
                 SetTimer(h, PREVIEW_TIMER, 500, 0);
@@ -3347,6 +3353,7 @@ mod tests {
         let p = ini_path();
         assert!(p.ends_with(r"platomon\screensaver.ini"));
         assert_eq!(log_path().parent(), p.parent());
+        assert_eq!(settings::path().unwrap(), p.with_file_name("config.toml"));
         assert!(prefs_path().ends_with(r"platomon\configuration.log"));
     }
 }

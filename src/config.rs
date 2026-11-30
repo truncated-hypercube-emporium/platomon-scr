@@ -352,6 +352,9 @@ pub struct Config {
     /// metric key → ring index (0 = innermost).
     pub rings: BTreeMap<String, u32>,
     pub weights: Weights,
+    /// The settings dialog's table ([`crate::settings`]): not platomon's own.
+    #[serde(skip_serializing)]
+    pub screensaver: Option<toml::Value>,
 }
 
 impl Default for Config {
@@ -466,6 +469,7 @@ impl Default for Config {
             solids: BTreeMap::new(),
             rings: BTreeMap::new(),
             weights: Weights::default(),
+            screensaver: None,
         }
     }
 }
@@ -536,11 +540,12 @@ fn lookup<'a, V>(table: &'a [(MetricSpec, V)], spec: &MetricSpec) -> Option<&'a 
 impl Config {
     /// `<platform config dir>/platomon/config.toml`
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("platomon").join("config.toml"))
+        crate::settings::path()
     }
 
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let mut c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut c: Self = toml::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+        c.screensaver = None;
         c.colors = color::palette_size(c.colors);
         c.color_depth = None;
         Ok(c)

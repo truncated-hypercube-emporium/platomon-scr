@@ -9,7 +9,7 @@
 # Install: right-click dist\platomon.scr > Install, or copy it to
 # C:\Windows\System32 and pick "platomon" in Screen Saver Settings.
 # Settings (from either Settings... or platomon-config.exe) are stored in
-# %APPDATA%\platomon\screensaver.ini.
+# %APPDATA%\platomon\config.toml.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

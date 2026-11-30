@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod scrconfig;
 pub mod screensaver;
 pub mod scrlog;
+pub mod settings;
 #[cfg(windows)]
 pub mod winconsole;
 pub mod render;

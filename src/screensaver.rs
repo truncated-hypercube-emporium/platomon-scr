@@ -509,7 +509,7 @@ fn parse_levels(v: &str) -> Option<Levels> {
 }
 
 /// The user's choices from the configuration dialog, stored in the
-/// screensaver's INI file.
+/// `[screensaver]` table of `config.toml` ([`crate::settings`]).
 ///
 /// With `random` on (the default) every run picks its own look and the look
 /// fields are ignored; with it off, the look fields are used as they are.
@@ -1275,6 +1275,12 @@ pub struct Choice {
     pub panel: Option<Panel>,
 }
 
+/// Whether `key` is an on/off setting.
+pub fn is_flag(key: &str) -> bool {
+    ["random", "shift", "custom_ramp", SPLIT_CPU_KEY].contains(&key)
+        || choices().iter().any(|c| c.key == key && c.options.len() == 2 && c.options.iter().all(|(v, _)| v == "on" || v == "off"))
+}
+
 /// Every drop-down in the configuration dialog, in display order.
 pub fn choices() -> Vec<Choice> {
     let opt = |v: &str, t: &str| (v.to_string(), t.to_string());
@@ -1464,7 +1470,8 @@ impl ScrSettings {
         if self.overdrive { 1.0 } else { self.budget_pct as f32 / 100.0 }
     }
 
-    /// `(key, value)` pairs as written to the INI file.
+    /// `(key, value)` pairs, as the settings file, the log and the preview
+    /// have them.
     pub fn to_pairs(&self) -> Vec<(&'static str, String)> {
         let mut v = self.look_pairs();
         // Tuning: every key, empty when not set (so saving clears it).

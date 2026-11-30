@@ -1016,74 +1016,75 @@ for the solid at full size, so they hold still. (Older settings with fixed tag l
 
 **Luminosity levels.** 8, 16 (default) or 32 glyphs from dark to bright, the same every run. The
 8-level ramp `" .:-=+#@"` is the classic 10-level one without `*` and `%`. The 32-level ramp `` `-.':"~=*+c7ix5ah6HmB80$MWNQg&@`` (after a
-blank) is the Consolas glyphs whose measured ink coverage is nearest to 32 even steps. Settings are stored, like the Windows SDK screensaver sample does, in a private
-INI file through `WritePrivateProfileString`: `%APPDATA%\platomon\screensaver.ini`, section
-`[platomon]`:
+blank) is the Consolas glyphs whose measured ink coverage is nearest to 32 even steps. Settings are stored in the `[screensaver]` table of `%APPDATA%\platomon\config.toml`, the file
+platomon itself reads its own settings from (the two don't affect each other). The dialog rewrites
+only that table; the rest of the file, comments and all, stays as it is, and a file that can't be
+read is never overwritten. Settings from before (`screensaver.ini` beside it) apply until the
+dialog first saves; the old file is kept, unchanged. A platomon from before this table refuses a
+`config.toml` that has one.
 
-```ini
-[platomon]
-random=on              ; on = random look each run; off = use the look below
-layout=rings           ; rings | sphere | line | stack | orbit
-ordering=listed        ; listed | simple | complex | random
-orbit_center=cpu       ; orbit layout's centre: cpu | ram | net | disk | size | spin
-adaptive=on            ; adaptive quality
-renderer=cpu           ; cpu | gpu (Space heater, characters) | pixels (Space heater, discrete pixels)
-camera=orbit           ; static | orbit | focus | tilt | resonance
-color=inferno          ; off | inferno | viridis | ... (see --list gradients) | custom
-custom_gradient=#0b1d3a:#2f6db5:#7ad3e8:#f4f1c9 ; the Custom colour dialog's gradient, 2-8 colours
-color_by=lum           ; lum | load | spin | sound
-bg_color=auto          ; auto | off | match | custom | a gradient preset (background, by brightness)
-colors=16              ; 16 | 32 | 64 | 128 (palette size; always applies)
-bg_pattern=checker     ; solid | checker | diamond | brick | triangles | hex | radial | quasicrystal | rain | ocean | julia | carpet | clouds | polka | voronoi
-bg_lum=2               ; 0..10 (Background options)
-bg_waves=7             ; quasicrystal waves (Background options)
-bg_wave_speed=0.6      ; pattern flow, 0 = still (Background options)
-tune_bg_drops=12       ; rain: raindrops at once (Background options, only when set)
-bg_invert_half=off     ; polka: invert one side of a line through the centre (Background options)
-bg_rotate=off          ; floor turn: off | cw | ccw (Background options)
-tune_bg_dot_variability=0.5 ; polka: how much dot sizes and places vary, 0..1 (also tune_bg_dot_size, tune_bg_dot_spacing)
-wireframe=off          ; on | off
-stats=off              ; on | off
-fps_invert=off         ; on | off
-solid1=auto|cpu|cpu|cpu|off ; Metrics dialog: SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]], up to solid12
-solid3=auto|gpu|gpu|gpu|off|-6@cpu-temp@both ; curvature -10..10: VALUE, VALUE@INPUT, VALUE@INPUT@both (±)
-solid4=cube|net|net|net|off|0|0.8@ram@inv ; truncation 0..1: VALUE, VALUE@INPUT, VALUE@INPUT@inv (±)
-solid2=cube|ram|delta:ram|ram|off ; delta:METRIC = its change over delta_period
-delta_period=10        ; seconds, 1..600
-split_cpu=off          ; on: one solid per logical core for each solid the whole CPU drives
-fps_cap=display        ; or 30..240
-budget=15              ; percent
-overdrive=off          ; on = ignore the budget and use all the CPU time rendering wants
-density=2              ; 1 = standard | 2 = double ... 6 = boiler mode
-density_manual=off     ; on = size the text from the density alone (60 rows per step)
-levels=16              ; 8 | 16 | 32 (older auto -> 16, 10 -> 8)
-custom_ramp=off        ; on = draw with the ramp below instead of the levels' ramp
-ramp=" .,:;-~=+*ox#%&@" ; custom character ramp, darkest first (quoted: keeps a leading space)
-sound=on               ; sound halo from the default output device
-halo_swing=10          ; halo size swing, percent of the radius: 10 | 30 | 60 (older halo_wide on -> 30)
-halo_bands=on          ; on = each solid's halo follows its frequency band; off = overall level
-halo_color=under       ; halo colour: under | solid | size | bass
-tags=on                ; solid tags with leader lines
-tag_color=complement   ; complement | theme | white | #RRGGBB (lifted to stay readable)
-tag_text=auto          ; auto (line, or block letters 1x-3x under 10 px) | line | blocks | blocks2 | blocks3 | blocks4
-auto_distance=off      ; dynamic camera distance (keep every solid in frame)
-far_ground=off         ; extended floor distance
-floor_clearance=on     ; minimum floor distance: solids float so their largest halo clears the floor
-dyn_lights=0           ; dynamic lights, 0..10
-dyn_motion=random      ; random | orbit | pogo | trailing | leading
-dyn_palette=rainbow    ; light colours: white | match | a gradient preset
-dyn_style=circle       ; light style: gradient | circle | invisible
-dyn_intensity=1        ; light intensity, 1..15 (times the standard radiance)
-dyn_react=off          ; light reactivity: loudness sets the lights' brightness, pitch their colour
-solar_sun=off          ; solar layout: a dynamic sun in the busiest solid, none in the centre (Layout dialog)
-tag_fixed=off          ; beside/below/trailing tags: on = placed for the current size (fixed leader length)
-tag_place=circle       ; circle | beside | corner | below | trailing
-tag_font_random=off    ; on = a random block-letter font each run
-tune_orbit_period=45   ; Tuning values (only those set): tune_<name>, see Tuning above
-shift=on
-shift_min_frames=600
-shift_max_frames=3600
-shift_radius=2         ; pixels, 1..25
+```toml
+[screensaver]
+random = true              # true = random look each run; false = use the look below
+layout = "rings"           # rings | sphere | line | stack | orbit
+ordering = "listed"        # listed | simple | complex | random
+orbit_center = "cpu"       # orbit layout's centre: cpu | ram | net | disk | size | spin
+adaptive = true            # adaptive quality
+renderer = "cpu"           # cpu | gpu (Space heater, characters) | pixels (Space heater, discrete pixels)
+camera = "orbit"           # static | orbit | focus | tilt | resonance
+color = "inferno"          # off | inferno | viridis | ... (see --list gradients) | custom
+custom_gradient = "#0b1d3a:#2f6db5:#7ad3e8:#f4f1c9" # the Custom colour dialog's gradient, 2-8 colours
+color_by = "lum"           # lum | load | spin | sound
+bg_color = "auto"          # auto | off | match | custom | a gradient preset (background, by brightness)
+colors = 16              # 16 | 32 | 64 | 128 (palette size; always applies)
+bg_pattern = "checker"     # solid | checker | diamond | brick | triangles | hex | radial | quasicrystal | rain | ocean | julia | carpet | clouds | polka | voronoi
+bg_lum = 2               # 0..10 (Background options)
+bg_waves = 7             # quasicrystal waves (Background options)
+bg_wave_speed = 0.6      # pattern flow, 0 = still (Background options)
+tune_bg_drops = 12       # rain: raindrops at once (Background options, only when set)
+bg_invert_half = false     # polka: invert one side of a line through the centre (Background options)
+bg_rotate = "off"          # floor turn: off | cw | ccw (Background options)
+tune_bg_dot_variability = 0.5 # polka: how much dot sizes and places vary, 0..1 (also tune_bg_dot_size, tune_bg_dot_spacing)
+wireframe = false          # true | false
+stats = false              # true | false
+fps_invert = false         # true | false
+# solids: Metrics dialog: SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]], up to 12 (at the end)
+delta_period = 10        # seconds, 1..600
+split_cpu = false          # true: one solid per logical core for each solid the whole CPU drives
+fps_cap = "display"        # or 30..240
+budget = 15              # percent
+overdrive = false          # true = ignore the budget and use all the CPU time rendering wants
+density = 2              # 1 = standard | 2 = double ... 6 = boiler mode
+density_manual = false     # true = size the text from the density alone (60 rows per step)
+levels = 16              # 8 | 16 | 32 (older auto -> 16, 10 -> 8)
+custom_ramp = false        # true = draw with the ramp below instead of the levels' ramp
+ramp = " .,:;-~=+*ox#%&@" # custom character ramp, darkest first (quoted: keeps a leading space)
+sound = true               # sound halo from the default output device
+halo_swing = 10          # halo size swing, percent of the radius: 10 | 30 | 60 (older halo_wide on -> 30)
+halo_bands = true          # true = each solid's halo follows its frequency band; false = overall level
+halo_color = "under"       # halo colour: under | solid | size | bass
+tags = true                # solid tags with leader lines
+tag_color = "complement"   # complement | theme | white | #RRGGBB (lifted to stay readable)
+tag_text = "auto"          # auto (line, or block letters 1x-3x under 10 px) | line | blocks | blocks2 | blocks3 | blocks4
+auto_distance = false      # dynamic camera distance (keep every solid in frame)
+far_ground = false         # extended floor distance
+floor_clearance = true     # minimum floor distance: solids float so their largest halo clears the floor
+dyn_lights = 0           # dynamic lights, 0..10
+dyn_motion = "random"      # random | orbit | pogo | trailing | leading
+dyn_palette = "rainbow"    # light colours: white | match | a gradient preset
+dyn_style = "circle"       # light style: gradient | circle | invisible
+dyn_intensity = 1        # light intensity, 1..15 (times the standard radiance)
+dyn_react = false          # light reactivity: loudness sets the lights' brightness, pitch their colour
+solar_sun = false          # solar layout: a dynamic sun in the busiest solid, none in the centre (Layout dialog)
+tag_fixed = false          # beside/below/trailing tags: true = placed for the current size (fixed leader length)
+tag_place = "circle"       # circle | beside | corner | below | trailing
+tag_font_random = false    # true = a random block-letter font each run
+tune_orbit_period = 45   # Tuning values (only those set): tune_<name>, see Tuning above
+shift = true
+shift_min_frames = 600
+shift_max_frames = 3600
+shift_radius = 2         # pixels, 1..25
+solids = ["auto|cpu|cpu|cpu|off", "auto|gpu|gpu|gpu|off|-6@cpu-temp@both", "cube|net|net|net|off|0|0.8@ram@inv", "cube|ram|delta:ram|ram|off"]
 ```
 
 The settings of the last run, with the measured speed and chosen font, are saved to

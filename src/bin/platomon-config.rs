@@ -1,7 +1,7 @@
 //! `platomon-config.exe`: opens the screensaver's configuration dialog
 //! ([`platomon::scrconfig::ScreenSaverConfigureDialog`]) on its own, the same
 //! dialog Screen Saver Settings › Settings… shows for `platomon.scr /c`.
-//! Settings are saved to `%APPDATA%\platomon\screensaver.ini`.
+//! Settings are saved to `%APPDATA%\platomon\config.toml`.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
