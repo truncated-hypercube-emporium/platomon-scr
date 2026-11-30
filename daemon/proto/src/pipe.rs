@@ -54,7 +54,8 @@ pub enum Access {
     /// This user (and the system) only.
     User,
     /// A service's: whoever is logged in at this machine may ask; only the
-    /// system may serve.
+    /// system (and an administrator's program, which could as well replace
+    /// the service) may serve.
     Service,
 }
 
@@ -537,6 +538,21 @@ mod tests {
         }
     }
 
+    /// Whether this process runs with administrator rights.
+    fn elevated() -> bool {
+        const TOKEN_ELEVATION: u32 = 20;
+        let (mut token, mut on, mut need) = (0isize, 0u32, 0u32);
+        // SAFETY: our own process's token, closed once; a u32 as asked for.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let ok = GetTokenInformation(token, TOKEN_ELEVATION, &mut on as *mut u32 as *mut c_void, 4, &mut need);
+            CloseHandle(token);
+            ok != 0 && on != 0
+        }
+    }
+
     /// A few pseudo-random numbers, the same every run.
     struct Dice(u64);
     impl Dice {
@@ -719,8 +735,10 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert!(Client::connect_system(&name, LIMIT).is_err());
         assert!(connect(&name, LIMIT, Owner::Me).is_ok());
-        // and only the system can make one that passes
-        assert!(Listener::bind_for(&unique("service"), Access::Service).is_err());
+        // and nobody without administrator rights can make one that passes
+        // (CI runs with them, and then can)
+        let made = Listener::bind_for(&unique("service"), Access::Service);
+        assert!(made.is_err() || elevated(), "made without administrator rights");
         stop.store(true, Ordering::Relaxed);
         let _ = Client::connect(&name, LIMIT);
     }
