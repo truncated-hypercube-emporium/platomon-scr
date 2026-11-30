@@ -1,0 +1,11 @@
+[package]
+name = "platomon-fake-daemon"
+version = "0.1.0"
+edition = "2024"
+description = "A metrics daemon with made-up or recorded readings, for testing platomon"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+platomon-proto = { path = "../proto" }
+serde_json = "1"

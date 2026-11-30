@@ -825,10 +825,28 @@ dependencies = [
  "glam",
  "naga",
  "nvml-wrapper",
+ "platomon-proto",
  "rayon",
  "serde",
+ "serde_json",
  "sysinfo",
  "toml",
+]
+
+[[package]]
+name = "platomon-fake-daemon"
+version = "0.1.0"
+dependencies = [
+ "platomon-proto",
+ "serde_json",
+]
+
+[[package]]
+name = "platomon-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

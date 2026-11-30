@@ -1,9 +1,12 @@
 //! Background collector thread. Polls the system at `poll_hz` and publishes
-//! the latest immutable [`RawMetrics`] snapshot.
+//! the latest immutable [`RawMetrics`] snapshot. The readings are this
+//! machine's own, or (experimental) a metrics daemon's ([`remote`]).
 
 pub mod gpu;
+mod remote;
 pub mod sensors;
 pub mod system;
+pub mod wire;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +68,11 @@ pub struct RawMetrics {
 }
 
 type Shared = Arc<Mutex<Option<RawMetrics>>>;
+type Stop = Arc<AtomicBool>;
+type Backend = Arc<Mutex<&'static str>>;
+
+/// Environment variable naming the metrics daemon to sample from.
+pub const DAEMON_VAR: &str = "PLATOMON_DAEMON";
 
 pub struct Collector {
     shared: Shared,
@@ -74,7 +82,21 @@ pub struct Collector {
 }
 
 impl Collector {
+    /// Sample this machine, or the daemon [`DAEMON_VAR`] names.
     pub fn spawn(poll_hz: f32) -> Self {
+        match std::env::var(DAEMON_VAR) {
+            Ok(name) if platomon_proto::valid_name(&name) => Self::spawn_remote(&name, poll_hz),
+            _ => Self::start(poll_hz, run),
+        }
+    }
+
+    /// Sample the metrics daemon called `name`.
+    pub fn spawn_remote(name: &str, poll_hz: f32) -> Self {
+        let name = name.to_string();
+        Self::start(poll_hz, move |s, stop, backend, interval| remote::run(s, stop, backend, interval, name))
+    }
+
+    fn start(poll_hz: f32, run: impl FnOnce(Shared, Stop, Backend, Duration) + Send + 'static) -> Self {
         let shared: Shared = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let gpu_backend = Arc::new(Mutex::new("probing"));
@@ -89,7 +111,6 @@ impl Collector {
 
         Self { shared, stop, handle, gpu_backend }
     }
-
     /// Latest snapshot, if any has been published yet.
     pub fn latest(&self) -> Option<RawMetrics> {
         self.shared.lock().ok().and_then(|g| g.clone())
