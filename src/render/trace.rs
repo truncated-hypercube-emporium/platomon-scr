@@ -189,10 +189,10 @@ fn direct_light(scene: &Scene, p: Vec3A, n: Vec3A, rng: &mut fastrand::Rng, s: &
 /// channel (each light's share times its colour) and in all (`[3]`).
 pub type Tint = [f32; 4];
 
-/// Distance along the ray to the nearest dynamic light drawn as a disc
-/// ([`LightStyle::Circle`]), and which.
+/// The nearest dynamic light drawn as a disc ([`LightStyle::Circle`]) that
+/// a camera ray sees: in front of what it meets (`hit`), or inside it.
 #[inline]
-fn dyn_light_hit(scene: &Scene, ro: Vec3A, rd: Vec3A) -> Option<(f32, usize)> {
+fn dyn_light_hit(scene: &Scene, ro: Vec3A, rd: Vec3A, hit: Option<Hit>) -> Option<usize> {
     let mut best: Option<(f32, usize)> = None;
     for (i, l) in scene.dyn_lights.lights.iter().enumerate() {
         if scene.dyn_lights.style_of(i) != LightStyle::Circle {
@@ -205,25 +205,26 @@ fn dyn_light_hit(scene: &Scene, ro: Vec3A, rd: Vec3A) -> Option<(f32, usize)> {
             continue;
         }
         let t = -b - disc.sqrt();
-        if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
+        let seen = hit.is_none_or(|h| t < h.t || l.is_inside(h.id));
+        if t > 0.0 && seen && best.is_none_or(|(bt, _)| t < bt) {
             best = Some((t, i));
         }
     }
-    best
+    best.map(|(_, i)| i)
 }
 
 /// The glow of the dynamic lights drawn as gradients ([`LightStyle::Gradient`])
-/// along a camera ray, those in front of `limit` (where it meets something):
+/// along a camera ray, those in front of what it meets (`hit`) or inside it:
 /// per colour channel and in all, like [`dyn_direct`].
 #[inline]
-fn dyn_glow(scene: &Scene, ro: Vec3A, rd: Vec3A, limit: f32) -> Tint {
+fn dyn_glow(scene: &Scene, ro: Vec3A, rd: Vec3A, hit: Option<Hit>) -> Tint {
     let mut out = [0.0f32; 4];
     for (i, l) in scene.dyn_lights.lights.iter().enumerate() {
         if scene.dyn_lights.style_of(i) != LightStyle::Gradient {
             continue;
         }
         let tc = (l.center - ro).dot(rd);
-        if tc <= 0.0 || tc >= limit {
+        if tc <= 0.0 || hit.is_some_and(|h| tc >= h.t && !l.is_inside(h.id)) {
             continue;
         }
         let g = glow((l.center - (ro + rd * tc)).length(), l.radius, l.emission);
@@ -236,8 +237,8 @@ fn dyn_glow(scene: &Scene, ro: Vec3A, rd: Vec3A, limit: f32) -> Tint {
 }
 
 /// The dynamic lights at `p` (normal `n`), times `albedo`: each sampled
-/// over its sphere with a shadow ray (soft shadows), added up in all and
-/// per colour channel.
+/// over its sphere with a shadow ray (soft shadows; a solid the light is
+/// inside casts none), added up in all and per colour channel.
 #[inline]
 fn dyn_direct(scene: &Scene, p: Vec3A, n: Vec3A, albedo: f32, rng: &mut fastrand::Rng, s: &TraceSettings) -> Tint {
     let mut out = [0.0f32; 4];
@@ -256,7 +257,7 @@ fn dyn_direct(scene: &Scene, p: Vec3A, n: Vec3A, albedo: f32, rng: &mut fastrand
         let (t, b) = onb(w);
         let dir = t * (cp * sin_t) + b * (sp * sin_t) + w * cos_t;
         let ndl = n.dot(dir);
-        if ndl <= 0.0 || march_solids_in(scene, p, dir, 0.0, d - l.radius, s.max_steps, ALL_SOLIDS).is_some() {
+        if ndl <= 0.0 || march_solids_in(scene, p, dir, 0.0, d - l.radius, s.max_steps, ALL_SOLIDS & !l.inside).is_some() {
             continue;
         }
         let e = albedo * l.emission * ndl * 2.0 * (1.0 - cos_max);
@@ -303,10 +304,9 @@ pub fn radiance_primary(
             {
                 return (scene.light.emission, None, tint);
             }
-            // a dynamic light in front of everything: its glow, in its colour
+            // a dynamic light in front of everything (or inside it): its glow, in its colour
             if dyn_on
-                && let Some((tl, i)) = dyn_light_hit(scene, ro, rd)
-                && hit.is_none_or(|h| tl < h.t)
+                && let Some(i) = dyn_light_hit(scene, ro, rd, hit)
             {
                 let l = &scene.dyn_lights.lights[i];
                 return (l.emission, None, [l.emission * l.color[0], l.emission * l.color[1], l.emission * l.color[2], l.emission]);
@@ -363,7 +363,7 @@ pub fn radiance_primary(
     }
     // gradient lights glow over whatever is behind them
     if dyn_on && scene.dyn_lights.style() == LightStyle::Gradient {
-        let g = dyn_glow(scene, ro0, rd0, primary.map_or(f32::INFINITY, |h| h.t));
+        let g = dyn_glow(scene, ro0, rd0, primary);
         acc += g[3];
         for k in 0..4 {
             tint[k] += g[k];
@@ -406,6 +406,35 @@ mod tests {
         if hit.is_none() && l == crate::scene::lights::DYN_EMISSION {
             assert_eq!(t, [0.0, l, 0.0, l]);
         }
+    }
+
+    #[test]
+    fn a_solid_does_not_block_the_light_inside_it() {
+        use crate::scene::lights::LightMotion;
+        use crate::scene::{AnimParams, Scene};
+        let mut s = Scene::demo(&AnimParams::default());
+        s.set_dynamic_lights(1, LightMotion::Random, &[0xff0000], 2);
+        let host = s.solids[0].center;
+        s.dyn_lights.lights[0].center = host;
+        s.dyn_lights.lights[0].radius = 0.05;
+        s.locate_lights();
+        assert!(s.dyn_lights.lights[0].is_inside(0) && !s.dyn_lights.lights[0].is_inside(GROUND));
+        let ts = TraceSettings::default();
+        let mut rng = fastrand::Rng::with_seed(4);
+        // the floor right under it is lit, and the camera sees it in there
+        let below = Vec3A::new(host.x, host.y, RAY_OFFSET);
+        let lit = |s: &Scene, rng: &mut fastrand::Rng| dyn_direct(s, below, Vec3A::Z, 0.5, rng, &ts)[3];
+        assert!(lit(&s, &mut rng) > 0.0);
+        let ro = host + Vec3A::Z * 20.0;
+        let hit = march_in(&s, ro, -Vec3A::Z, ts.max_dist, ts.max_steps, ALL_SOLIDS);
+        assert_eq!(hit.map(|h| h.id), Some(0));
+        assert_eq!(dyn_light_hit(&s, ro, -Vec3A::Z, hit), Some(0));
+        s.dyn_lights.set_look(LightStyle::Gradient, 1.0);
+        assert!(dyn_glow(&s, ro, -Vec3A::Z, hit)[3] > 0.0);
+        // other solids still block it
+        s.dyn_lights.lights[0].inside = 1 << 1;
+        assert_eq!(lit(&s, &mut rng), 0.0);
+        assert_eq!(dyn_glow(&s, ro, -Vec3A::Z, hit)[3], 0.0);
     }
 
     #[test]

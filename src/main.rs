@@ -178,8 +178,8 @@ struct Cli {
     /// the solids, lighting and tinting what the camera sees.
     #[arg(long, value_name = "0..10")]
     dyn_lights: Option<u32>,
-    /// How the dynamic lights move: random (wandering), orbit, pogo (hopping).
-    #[arg(long, value_name = "random|orbit|pogo")]
+    /// How the dynamic lights move: random (wandering), orbit (round a solid each), pogo (hopping), trailing or leading (a solid each).
+    #[arg(long, value_name = "random|orbit|pogo|trailing|leading")]
     light_motion: Option<platomon::scene::lights::LightMotion>,
     /// The dynamic lights' colours: rainbow or another gradient preset (see
     /// --list gradients), white, or match (the solids' gradient).
@@ -197,8 +197,8 @@ struct Cli {
     /// largest halo clears it (a big halo can then dip into the floor).
     #[arg(long)]
     no_floor_clearance: bool,
-    /// Solar layout: a glowing sun in the centre instead of the largest
-    /// solid; every solid orbits it as a planet or a moon.
+    /// Solar layout: a glowing sun inside the busiest solid, no solid in the
+    /// centre; every solid orbits it as a planet or a moon.
     #[arg(long)]
     solar_sun: bool,
 

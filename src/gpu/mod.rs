@@ -414,7 +414,7 @@ impl GpuRenderer {
             me.ensure(B_WAVES, 16)?;
             me.ensure(B_HALO, 16)?;
             me.ensure(B_TRACED, 16)?;
-            me.ensure(B_LIGHTS, (crate::scene::lights::MAX_DYN_LIGHTS * 32) as u64)?;
+            me.ensure(B_LIGHTS, (crate::scene::lights::MAX_DYN_LIGHTS * 48) as u64)?;
             me.ensure(B_TINTS, 16)?;
             Ok(me)
         }
@@ -592,12 +592,15 @@ impl GpuRenderer {
                 0,
             ],
         };
-        // dynamic lights: centre, radius; colour, emission
+        // dynamic lights: centre, radius; colour, emission; the solids each is inside (16 bits a float)
         let lights: Vec<[f32; 4]> = scene
             .dyn_lights
             .lights
             .iter()
-            .flat_map(|l| [v4(l.center, l.radius), [l.color[0], l.color[1], l.color[2], l.emission]])
+            .flat_map(|l| {
+                let half = |shift: u32| ((l.inside >> shift) & 0xffff) as f32;
+                [v4(l.center, l.radius), [l.color[0], l.color[1], l.color[2], l.emission], [half(0), half(16), 0.0, 0.0]]
+            })
             .collect();
         if !lights.is_empty() {
             self.ensure(B_LIGHTS, std::mem::size_of_val(&lights[..]) as u64)?;
@@ -1110,6 +1113,11 @@ mod tests {
         let mut scene = Scene::demo(&AnimParams::default());
         scene.set_dynamic_lights(6, crate::scene::lights::LightMotion::Orbit, &[0xff2000, 0x00ff40, 0x3060ff], 5);
         scene.dyn_lights.advance(3.0);
+        // two of them inside solids
+        scene.dyn_lights.lights[0].center = scene.solids[0].center;
+        scene.dyn_lights.lights[3].center = scene.solids[2].center;
+        scene.locate_lights();
+        assert!(scene.dyn_lights.lights[3].is_inside(2));
         let (w, h) = (96, 36);
         let rs = RenderSettings { spp: 64, ..RenderSettings::default() };
         let mut glow_weight = 0.0;

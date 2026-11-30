@@ -1,8 +1,9 @@
 //! Dynamic lights: up to [`MAX_DYN_LIGHTS`] small coloured lights moving
-//! among the solids (wandering at random, orbiting the scene, or hopping
-//! like pogo sticks). They light what the camera sees first (no bounces),
-//! with shadows, and tint it their colour; a camera ray that meets one sees
-//! its glow.
+//! among the solids (wandering at random, hopping like pogo sticks, or
+//! orbiting, trailing or leading a solid each). They light what the camera
+//! sees first (no bounces), with shadows, and tint it their colour; a camera
+//! ray that meets one sees its glow. A solid with a light inside it doesn't
+//! block that light.
 
 use glam::Vec3A;
 use std::f32::consts::TAU;
@@ -68,12 +69,15 @@ impl std::str::FromStr for LightStyle {
 /// [`DYN_EMISSION`] (the 4th root of the radiance's multiple further at
 /// more: x16 reaches twice as far).
 pub const GLOW_REACH: f32 = 10.0;
+/// Gradient style: the whole glow's size (its bright core and its reach).
+pub const GLOW_SIZE: f32 = 0.2;
 
 /// Gradient style: the glow a camera ray passing `b` from the centre of a
-/// light of radius `r` and radiance `e` sees: the full radiance within the
-/// light, falling with the 4th power of the distance outside it (a bright
-/// core in a soft halo) and faded to nothing at its reach.
+/// light of radius `r` and radiance `e` sees: the full radiance within its
+/// core (the light shrunk by [`GLOW_SIZE`]), falling with the 4th power of
+/// the distance outside it and faded to nothing at its reach.
 pub fn glow(b: f32, r: f32, e: f32) -> f32 {
+    let r = r * GLOW_SIZE;
     let reach = r * GLOW_REACH * (e / DYN_EMISSION).max(0.0).sqrt().sqrt();
     // (a NaN distance glows nothing)
     if b.is_nan() || b >= reach || r <= 0.0 {
@@ -111,20 +115,27 @@ pub enum LightMotion {
     /// Each wanders smoothly over and among the solids.
     #[default]
     Random,
-    /// Each circles the scene at its own radius, height, speed and direction.
+    /// Each circles a solid of its own, on its own tilted orbit.
     Orbit,
     /// Each hops from spot to spot in high arcs.
     Pogo,
+    /// Each follows behind a solid of its own.
+    Trailing,
+    /// Each runs ahead of a solid of its own.
+    Leading,
 }
 
 impl LightMotion {
-    pub const ALL: [LightMotion; 3] = [LightMotion::Random, LightMotion::Orbit, LightMotion::Pogo];
+    pub const ALL: [LightMotion; 5] =
+        [LightMotion::Random, LightMotion::Orbit, LightMotion::Pogo, LightMotion::Trailing, LightMotion::Leading];
 
     pub fn id(self) -> &'static str {
         match self {
             LightMotion::Random => "random",
             LightMotion::Orbit => "orbit",
             LightMotion::Pogo => "pogo",
+            LightMotion::Trailing => "trailing",
+            LightMotion::Leading => "leading",
         }
     }
 }
@@ -133,7 +144,7 @@ impl std::str::FromStr for LightMotion {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         let s = s.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|m| m.id() == s).ok_or_else(|| format!("unknown light motion '{s}' (random|orbit|pogo)"))
+        Self::ALL.into_iter().find(|m| m.id() == s).ok_or_else(|| format!("unknown light motion '{s}' (random|orbit|pogo|trailing|leading)"))
     }
 }
 
@@ -145,7 +156,36 @@ pub struct DynLight {
     pub emission: f32,
     /// Its colour, the brightest channel 1.
     pub color: [f32; 3],
+    /// The solids its centre is inside (bit `i` = solid `i`): they don't
+    /// block its light, nor the camera's view of it.
+    pub inside: u64,
 }
+
+impl DynLight {
+    /// Whether solid `id` contains the light (the floor never does).
+    #[inline]
+    pub fn is_inside(&self, id: u8) -> bool {
+        id < 64 && self.inside & (1 << id) != 0
+    }
+}
+
+/// A solid as the lights that keep to one see it.
+#[derive(Debug, Clone, Copy)]
+struct Body {
+    center: Vec3A,
+    scale: f32,
+    /// Its smoothed velocity, units/s.
+    vel: Vec3A,
+    /// Which way it is heading (unit).
+    dir: Vec3A,
+}
+
+/// Solids slower than this (units/s) count as standing still.
+const STILL: f32 = 0.03;
+/// Smoothing of a solid's velocity and heading, seconds.
+const HEADING_TAU: f32 = 0.4;
+/// The lowest a light keeping to a solid goes.
+const BODY_FLOOR: f32 = DYN_RADIUS + 0.02;
 
 /// A light's own motion parameters (fixed for the run).
 #[derive(Debug, Clone, Copy)]
@@ -175,6 +215,11 @@ pub struct DynLights {
     /// How far out from the centre they range, and between which heights.
     reach: f32,
     z: (f32, f32),
+    /// The solids, for the motions that keep to one ([`Self::follow`]), and
+    /// which one each light takes (in turn).
+    bodies: Vec<Body>,
+    turns: Vec<usize>,
+    seed: u64,
     /// Each moving light's own colour (from the palette).
     base_colors: Vec<[f32; 3]>,
     /// How the moving lights look ([`LightStyle`]; the sun is always a disc).
@@ -191,6 +236,10 @@ pub struct DynLights {
 pub const SUN_COLOR: u32 = 0xffc060;
 pub const SUN_EMISSION: f32 = 150.0;
 const SUN_SWING: f32 = 0.3;
+/// The sun's radius is at most this share of its solid's circumradius, and
+/// its radiance is raised at most this much for being shrunk.
+const SUN_FIT: f32 = 0.4;
+const SUN_BOOST_MAX: f32 = 8.0;
 
 /// The sun at `centre`, radius `r`, at activity `a` (0..=1): it swells and
 /// brightens as the system gets busier.
@@ -201,7 +250,17 @@ pub fn sun_light(centre: Vec3A, r: f32, a: f32) -> DynLight {
         radius: r * (1.0 - SUN_SWING * (1.0 - a)),
         emission: SUN_EMISSION * (0.7 + 0.6 * a),
         color: light_color(SUN_COLOR),
+        inside: 0,
     }
+}
+
+/// The sun inside a solid of circumradius `host`: [`sun_light`] shrunk to
+/// fit, its radiance raised to make up for the size (within reason).
+pub fn sun_inside(centre: Vec3A, r: f32, host: f32, a: f32) -> DynLight {
+    let full = sun_light(centre, r, a);
+    let radius = full.radius.min(SUN_FIT * host).max(1e-3);
+    let k = (full.radius / radius).powi(2).min(SUN_BOOST_MAX);
+    DynLight { radius, emission: full.emission * k, ..full }
 }
 
 /// `0xRRGGBB` as a colour with its brightest channel 1 (black: white).
@@ -241,7 +300,7 @@ impl DynLights {
         let base_colors: Vec<[f32; 3]> = (0..n).map(|i| light_color(colors[i % colors.len()])).collect();
         let lights = base_colors
             .iter()
-            .map(|&color| DynLight { center: centre, radius: DYN_RADIUS, emission: DYN_EMISSION, color })
+            .map(|&color| DynLight { center: centre, radius: DYN_RADIUS, emission: DYN_EMISSION, color, inside: 0 })
             .collect();
         let mut me = Self {
             lights,
@@ -251,6 +310,9 @@ impl DynLights {
             centre,
             reach: reach.max(1.0),
             z: (z.0, z.1.max(z.0 + 0.5)),
+            bodies: Vec::new(),
+            turns: Vec::new(),
+            seed,
             base_colors,
             style: LightStyle::Circle,
             intensity: 1.0,
@@ -326,6 +388,11 @@ impl DynLights {
     pub fn carry_phase(&mut self, old: &DynLights) {
         if self.paths.len() == old.paths.len() && self.motion == old.motion {
             self.t = old.t;
+            if self.bodies.len() == old.bodies.len() {
+                for (b, o) in self.bodies.iter_mut().zip(&old.bodies) {
+                    (b.vel, b.dir) = (o.vel, o.dir);
+                }
+            }
             self.advance(0.0);
         }
     }
@@ -342,6 +409,65 @@ impl DynLights {
         self.motion
     }
 
+    /// Where the solids are now (centre, circumradius), `dt` seconds after
+    /// the last call; `moving` when the layout itself moves them. A solid
+    /// that stands still heads round the scene's centre, anticlockwise.
+    pub fn follow(&mut self, solids: impl ExactSizeIterator<Item = (Vec3A, f32)>, moving: bool, dt: f32) {
+        let c = self.centre;
+        let fresh = self.bodies.len() != solids.len();
+        if fresh {
+            self.bodies.clear();
+            self.turns = (0..solids.len()).collect();
+            fastrand::Rng::with_seed(self.seed ^ 0x00B0_D1E5).shuffle(&mut self.turns);
+        }
+        for (i, (center, scale)) in solids.enumerate() {
+            let off = Vec3A::new(center.x - c.x, center.y - c.y, 0.0);
+            let round = if off.length() > 0.05 { Vec3A::new(-off.y, off.x, 0.0).normalize() } else { Vec3A::X };
+            if fresh {
+                self.bodies.push(Body { center, scale, vel: Vec3A::ZERO, dir: round });
+                continue;
+            }
+            let b = &mut self.bodies[i];
+            if dt > 1e-5 && dt.is_finite() {
+                let a = 1.0 - (-dt / HEADING_TAU).exp();
+                b.vel += ((center - b.center) / dt - b.vel) * a;
+                let speed = b.vel.length();
+                let want = if moving && speed > STILL { b.vel / speed } else { round };
+                let d = b.dir + (want - b.dir) * a;
+                b.dir = if d.length() > 1e-2 { d.normalize() } else { want };
+            }
+            (b.center, b.scale) = (center, scale);
+        }
+    }
+
+    /// Where light `i` (path `p`) is, for the motions that keep to a solid.
+    fn beside_solid(&self, i: usize, p: &Path) -> Vec3A {
+        let t = self.t;
+        let n = self.bodies.len().max(1);
+        // (before the scene's solids are known: a body in the centre)
+        let lone = Body { center: self.centre, scale: 1.0, vel: Vec3A::ZERO, dir: Vec3A::X };
+        let b = self.turns.get(i % n).and_then(|&k| self.bodies.get(k)).copied().unwrap_or(lone);
+        // further lights of the same solid keep further out
+        let rank = (i / n) as f32;
+        let pos = if self.motion == LightMotion::Orbit {
+            let r = 1.3 * b.scale + 0.3 + 0.3 * rank;
+            let tilt = 1.05 * (2.0 * p.height - 1.0);
+            let (ss, cs) = p.phase[1].sin_cos();
+            let (st, ct) = tilt.sin_cos();
+            let (sa, ca) = (p.phase[0] + p.dir * 1.5 * p.freq[0] * t).sin_cos();
+            b.center + Vec3A::new(cs, ss, 0.0) * (r * ca) + Vec3A::new(-ss * ct, cs * ct, st) * (r * sa)
+        } else {
+            let way = if self.motion == LightMotion::Leading { 1.0 } else { -1.0 };
+            let d = 1.3 * b.scale + 0.3 + 0.5 * rank;
+            let side = b.dir.cross(Vec3A::Z).normalize_or_zero();
+            // swaying and bobbing a little behind (or ahead of) it
+            let sway = 0.3 * d * (p.phase[0] + 1.5 * p.freq[0] * t).sin();
+            let bob = 0.2 * d * (p.phase[1] + 1.5 * p.freq[1] * t).sin();
+            b.center + b.dir * (way * d) + side * sway + Vec3A::Z * bob
+        };
+        Vec3A::new(pos.x, pos.y, pos.z.max(BODY_FLOOR))
+    }
+
     /// Move them on by `dt` seconds.
     pub fn advance(&mut self, dt: f32) {
         if self.lights.is_empty() || !dt.is_finite() {
@@ -355,15 +481,16 @@ impl DynLights {
     fn place(&mut self) {
         let (t, c, reach, (z0, z1)) = (self.t, self.centre, self.reach, self.z);
         let zr = z1 - z0;
+        if matches!(self.motion, LightMotion::Orbit | LightMotion::Trailing | LightMotion::Leading) {
+            for i in 0..self.paths.len() {
+                self.lights[i].center = self.beside_solid(i, &self.paths[i]);
+            }
+            return;
+        }
         for (l, p) in self.lights.iter_mut().zip(&self.paths) {
             let pos = match self.motion {
-                LightMotion::Orbit => {
-                    // a circle at its own radius and height, bobbing a little
-                    let a = p.phase[0] + p.dir * (0.6 * p.freq[0]) * t;
-                    let r = reach * p.reach;
-                    let z = z0 + zr * (0.3 + 0.6 * p.height) + 0.15 * zr * (p.phase[1] + p.freq[1] * t).sin();
-                    Vec3A::new(c.x + r * a.cos(), c.y + r * a.sin(), z)
-                }
+                // (placed above)
+                LightMotion::Orbit | LightMotion::Trailing | LightMotion::Leading => l.center,
                 LightMotion::Random => {
                     // two unrelated sines per axis: smooth, never repeating soon
                     let w = |k: usize, f2: f32| {
@@ -404,7 +531,7 @@ mod tests {
     #[test]
     fn lights_move_within_their_bounds() {
         let c = Vec3A::new(1.0, -2.0, 1.5);
-        for motion in LightMotion::ALL {
+        for motion in [LightMotion::Random, LightMotion::Pogo] {
             let mut l = DynLights::new(10, motion, &[0xff0000, 0x00ff00, 0x2040ff], 7, c, 5.0, (0.4, 4.0));
             assert_eq!(l.len(), 10);
             assert_eq!(l.lights[1].color, [0.0, 1.0, 0.0]);
@@ -445,6 +572,59 @@ mod tests {
     }
 
     #[test]
+    fn lights_keep_to_their_solids() {
+        let c = Vec3A::new(0.0, 0.0, 2.0);
+        // three solids, the first circling the centre, the others still
+        let at = |t: f32| {
+            let a = 0.5 * t;
+            [(Vec3A::new(4.0 * a.cos(), 4.0 * a.sin(), 2.0), 1.0), (Vec3A::new(-9.0, 0.0, 2.0), 0.5), (Vec3A::new(0.0, 15.0, 2.0), 0.8)]
+        };
+        for motion in [LightMotion::Orbit, LightMotion::Trailing, LightMotion::Leading] {
+            let mut l = DynLights::new(4, motion, &[], 7, c, 5.0, (0.4, 4.0));
+            l.follow(at(0.0).into_iter(), true, 0.0);
+            l.advance(0.0);
+            let mut turned = 0.0;
+            for k in 1..400 {
+                let (dt, t) = (0.05, k as f32 * 0.05);
+                let was: Vec<Vec3A> = l.lights.iter().map(|x| x.center).collect();
+                l.follow(at(t).into_iter(), true, dt);
+                l.advance(dt);
+                for (i, x) in l.lights.iter().enumerate() {
+                    let host = l.turns[i % 3];
+                    let (hc, hs) = at(t)[host];
+                    let d = (x.center - hc).length();
+                    assert!(d > hs + DYN_RADIUS && d < 1.3 * hs + 2.0, "{motion:?}: light {i} beside solid {host}: {d}");
+                    assert!((x.center - was[i]).length() < 0.6, "{motion:?}: no jumps");
+                    turned += (x.center - was[i]).length();
+                    // once settled: behind or ahead of the moving solid
+                    if host == 0 && k > 60 {
+                        let a = 0.5 * t;
+                        let ahead = (x.center - hc).dot(Vec3A::new(-a.sin(), a.cos(), 0.0));
+                        match motion {
+                            LightMotion::Trailing => assert!(ahead < -0.5, "trailing: {ahead}"),
+                            LightMotion::Leading => assert!(ahead > 0.5, "leading: {ahead}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert!(turned > 5.0, "{motion:?} moves");
+            assert!((0..3).all(|s| l.turns.contains(&s)), "every solid gets a light before any gets a second");
+        }
+        assert_eq!("Trailing".parse::<LightMotion>(), Ok(LightMotion::Trailing));
+        assert_eq!("leading".parse::<LightMotion>(), Ok(LightMotion::Leading));
+    }
+
+    #[test]
+    fn the_sun_fits_its_solid() {
+        let full = sun_light(Vec3A::ZERO, 1.2, 1.0);
+        let s = sun_inside(Vec3A::ZERO, 1.2, 0.8, 1.0);
+        assert!(s.radius < 0.8 && s.emission > full.emission);
+        assert!(s.emission * s.radius * s.radius <= full.emission * full.radius * full.radius * 1.001, "no more light than before");
+        assert!(sun_inside(Vec3A::ZERO, 1.2, 0.0, 0.5).radius > 0.0);
+    }
+
+    #[test]
     fn style_intensity_and_reactivity() {
         let c = Vec3A::new(0.0, 0.0, 1.0);
         let mut l = DynLights::new(3, LightMotion::Orbit, &[0xff0000, 0x00ff00], 1, c, 5.0, (0.4, 4.0));
@@ -476,13 +656,14 @@ mod tests {
     #[test]
     fn the_glow_fades_out_and_reaches_further_when_brighter() {
         let (r, e) = (DYN_RADIUS, DYN_EMISSION);
-        assert_eq!(glow(0.0, r, e), e, "full radiance within the light");
-        let near = glow(2.0 * r, r, e);
-        let far = glow(8.0 * r, r, e);
+        // distances in cores: the glow is a fifth of the light's own size
+        let at = |cores: f32, e: f32| glow(cores * GLOW_SIZE * r, r, e);
+        assert_eq!(at(0.0, e), e, "full radiance in the core");
+        let (near, far) = (at(2.0, e), at(8.0, e));
         assert!(e > near && near > far && far > 0.0, "{near} {far}");
-        assert_eq!(glow(GLOW_REACH * r, r, e), 0.0, "nothing at its reach");
-        assert!(glow(GLOW_REACH * r * 1.9, r, 16.0 * e) > 0.0, "x16 reaches twice as far");
-        assert!(glow(3.0 * r, r, e) < 2.0 && glow(3.0 * r, r, 15.0 * e) > 2.0, "a soft halo, brighter when more intense");
+        assert_eq!(at(GLOW_REACH, e), 0.0, "nothing at its reach");
+        assert!(at(GLOW_REACH * 1.9, 16.0 * e) > 0.0, "x16 reaches twice as far");
+        assert!(at(3.0, e) < 2.0 && at(3.0, 15.0 * e) > 2.0, "a soft halo, brighter when more intense");
         assert_eq!(glow(f32::NAN, r, e), 0.0);
     }
 }

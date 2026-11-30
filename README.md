@@ -35,7 +35,7 @@ platomon [OPTIONS]
 | `--ordering` | which solid takes which place: `listed` (metric order), `simple` (simplest first), `complex` (most complex first) or `random` | `listed` |
 | `--spacing` | neighbour spacing as a multiple of the standard, 0.25–4 (orbits: 10% × this of their radius apart) | `1` |
 | `--distance-scale` | each solid's size times 1 + N × (nearest neighbour's distance ÷ standard spacing − 1), −2–2; 0 = off | `0` |
-| `--solar-sun` | solar layout: a glowing sun light in the centre instead of the largest solid; every solid orbits | off |
+| `--solar-sun` | solar layout: a glowing sun light inside the busiest solid; every solid orbits the empty centre | off |
 | `--orbit-center` | orbit layout: the solid in the centre, `cpu`, `ram`, `net`, `disk`, `size` (largest now) or `spin` (fastest now) | `cpu` |
 | `--orbit-velocity` | orbit layout: angular speed of the innermost orbit, radians/s, 0.05–2 | `0.35` |
 | `--orbit-inclination` | orbit layout: tilt of the orbits, degrees, 0–90 | `15` |
@@ -55,7 +55,7 @@ platomon [OPTIONS]
 | **Camera** | | |
 | `--camera` | `static\|orbit\|focus\|tilt\|resonance` (focus: glide toward the busiest solid; tilt: orbit while rising 20–80° and back; resonance: orbit with three 20° waves per turn) | `static` |
 | `--dyn-lights` | 0..10 small coloured lights moving among the solids (see *Dynamic lights*) | `0` |
-| `--light-motion` | `random`, `orbit` or `pogo`: how the dynamic lights move | `random` |
+| `--light-motion` | `random`, `orbit`, `pogo`, `trailing` or `leading`: how the dynamic lights move | `random` |
 | `--light-colors` | the dynamic lights' colours: `rainbow` or another gradient preset, `white`, or `match` (the solids' gradient) | `rainbow` |
 | `--light-style` | `gradient`, `circle` or `invisible`: how the dynamic lights themselves look | `circle` |
 | `--light-intensity` | the dynamic lights' brightness, `1` to `15` times the standard | `1` |
@@ -145,17 +145,22 @@ from them doesn't bounce on (that would cost one more shadow ray per light per b
 costs about one more shadow ray per sample.
 
 - `--light-motion` (the *Light movement* drop-down): `random` wanders each light smoothly over and
-  among the solids; `orbit` circles each round the scene at its own radius, height, speed and
-  direction; `pogo` hops each from spot to spot in high arcs, touching down just above the floor.
+  among the solids; `orbit` circles each round a solid of its own, on its own tilted orbit; `pogo`
+  hops each from spot to spot in high arcs, touching down just above the floor; `trailing` keeps
+  each behind a solid of its own along its way and `leading` ahead of it, swaying a little (a solid
+  that stands still counts as heading round the centre, anticlockwise). Every solid gets a light
+  before any gets a second.
 - `--light-colors` (the *Light colours* drop-down in *Appearance*): the lights' colours, spread
   evenly along a gradient (`rainbow`, the default, gives each its own hue; any preset from `--list
   gradients`), `white`, or `match` (the solids' gradient). Each is used at full brightness.
 - `--light-style` (the *Light style* drop-down): how the lights themselves look; what they light is
   the same. `gradient` draws a soft radial glow over whatever is behind the light, at full
-  radiance within it, falling with the 4th power of the distance outside (a bright core in a soft
-  halo) and fading out at 10 light radii (further when brighter: x16 would reach twice as far);
+  radiance in a core a fifth of the light's size, falling with the 4th power of the distance
+  outside and fading out at 2 light radii (further when brighter: x16 would reach twice as far);
   `circle` (the default) a solid disc;
   `invisible` nothing, only their light and shadows. The solar layout's sun is always a disc.
+- A solid with a light inside it doesn't block that light: it lights what is outside, and shows
+  through the solid's surface. Other solids cast shadows as ever.
 - `--light-intensity` (the *Light intensity* slider, x1–x15): the lights' radiance as a multiple of
   the standard one. Light falls off with the square of distance, so x4 lights a surface twice as
   far away as brightly.
@@ -242,8 +247,9 @@ tilt, speed and starting point; above 0.5 every third planet goes the other way)
 doesn't apply (the orbits are circles), nor does distance scaling (the rings are spaced for every
 solid at full size).
 
-`--solar-sun` (the Layout dialog's *Dynamic sun*) puts a glowing sun light in the centre instead
-of the largest solid, and every solid then orbits as a planet or a moon. The sun lights what the
+`--solar-sun` (the Layout dialog's *Dynamic sun*) puts a glowing sun light inside the busiest
+solid (it glides over when another becomes the busiest), and every solid then orbits the empty
+centre as a planet or a moon. The sun shines through its own solid's surface, lights what the
 camera sees with soft shadows and tints it its warm colour, as the dynamic lights do (see *Dynamic
 lights*). It swells and brightens with the system's mean activity, and the scene's own light dims
 to half so the sun leads.
@@ -735,7 +741,7 @@ Random start or not (Randomize still rolls it): halo colour, tag colour, *Tag po
 *Light colours* (the dynamic lights'), extended floor distance, the minimum floor distance, *Tags*, *Fixed tag length* and *Random font*. The *Performance & Features* group always applies too: the frame-rate cap (the
 display's refresh rate by default), the CPU budget used to size the text, the *Rendering resolution*
 with its *Manual* box, the number of luminosity levels, the palette size, the *Dynamic lights* slider (0–10) with
-its *Light movement* drop-down (Random, Orbit, Pogo), *Light style* drop-down (Gradient, Circle,
+its *Light movement* drop-down (Random, Orbit, Pogo, Trailing, Leading), *Light style* drop-down (Gradient, Circle,
 Invisible), *Light intensity* slider (x1–x15) and *Light reactivity* box, and dynamic camera distance, with
 the OLED burn-in shift (on/off, frame interval, range) nested at its bottom. On/off settings are
 check boxes, settings with three or more numeric steps are sliders showing their value (the main
@@ -1043,12 +1049,12 @@ auto_distance=off      ; dynamic camera distance (keep every solid in frame)
 far_ground=off         ; extended floor distance
 floor_clearance=on     ; minimum floor distance: solids float so their largest halo clears the floor
 dyn_lights=0           ; dynamic lights, 0..10
-dyn_motion=random      ; random | orbit | pogo
+dyn_motion=random      ; random | orbit | pogo | trailing | leading
 dyn_palette=rainbow    ; light colours: white | match | a gradient preset
 dyn_style=circle       ; light style: gradient | circle | invisible
 dyn_intensity=1        ; light intensity, 1..15 (times the standard radiance)
 dyn_react=off          ; light reactivity: loudness sets the lights' brightness, pitch their colour
-solar_sun=off          ; solar layout: a dynamic sun replaces the central solid (Layout dialog)
+solar_sun=off          ; solar layout: a dynamic sun in the busiest solid, none in the centre (Layout dialog)
 tag_fixed=off          ; beside/below/trailing tags: on = placed for the current size (fixed leader length)
 tag_place=circle       ; circle | beside | corner | below | trailing
 tag_font_random=off    ; on = a random block-letter font each run

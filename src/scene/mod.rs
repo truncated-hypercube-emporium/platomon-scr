@@ -17,7 +17,7 @@ pub use camera::{Camera, CameraParams, CameraRig};
 pub use ground::{Ground, GroundParams, GroundShade, Pattern, PatternShape};
 pub use orbit::{OrbitCenter, OrbitParams, Orbits};
 use sdf::{Polyhedron, SolidKind, inverse_rotation};
-use lights::sun_light;
+use lights::sun_inside;
 use solar::Solar;
 pub use sdf::MAX_AXES;
 
@@ -429,8 +429,8 @@ pub struct Arrangement {
     /// largest halo clears the floor. Off, they rest just above it (the
     /// solids never touch it, but a large halo can dip into it).
     pub halo_clearance: bool,
-    /// Solar layout: a glowing sun light in the centre instead of the
-    /// largest solid (every solid then orbits).
+    /// Solar layout: a glowing sun light inside the busiest solid (every
+    /// solid then orbits the empty centre).
     pub sun: bool,
 }
 
@@ -559,6 +559,10 @@ pub struct Scene {
     pub size_factor: Vec<f32>,
     /// The dynamic lights (none unless [`Scene::set_dynamic_lights`]).
     pub dyn_lights: lights::DynLights,
+    /// The sun light: the solid it is in, and its offset from that solid's
+    /// centre (gliding to nothing after it moves to another).
+    sun_slot: Option<usize>,
+    sun_lag: Vec3A,
     /// Per solid: its size (scale before `presence`), its offset from its
     /// place (gliding to nothing), how present it is (0 = shrunk away, while
     /// changing shape or appearing) and the shape it is changing to, and
@@ -745,6 +749,8 @@ impl Scene {
             distance_scale: k_dist,
             size_factor,
             dyn_lights: lights::DynLights::default(),
+            sun_slot: None,
+            sun_lag: Vec3A::ZERO,
             size: vec![anim.min_scale; slots.len()],
             glide: vec![Vec3A::ZERO; slots.len()],
             presence: vec![1.0; slots.len()],
@@ -759,14 +765,57 @@ impl Scene {
             s.size[i] = anim.min_scale * s.size_factor[i];
             s.set_scale(i, s.size[i]);
         }
-        // a sun light in the centre: the scene's own light dims to let it lead
-        if let Some(sys) = s.solar.as_ref().filter(|sys| sys.sun_light()) {
-            s.dyn_lights.set_sun(Some(lights::sun_light(sys.centre, sys.sun_radius, 0.0)));
+        // a sun light: the scene's own light dims to let it lead
+        if s.solar.as_ref().is_some_and(|sys| sys.sun_light()) {
             s.light.emission *= SUN_MAIN_LIGHT;
             s.light_aim = s.light;
         }
         s.refresh_transforms();
+        s.place_sun(&[], 0.0);
+        s.locate_lights();
         s
+    }
+
+    /// Put the sun light (if the solar layout has one) in the busiest solid,
+    /// as bright and large as the system is busy; when another becomes the
+    /// busiest it glides over.
+    fn place_sun(&mut self, channels: &[Channel], dt: f32) {
+        let Some(sys) = self.solar.as_ref().filter(|s| s.sun_light()) else { return };
+        let innermost = || sys.roles().iter().position(|r| *r == solar::Role::Planet(0));
+        let Some(slot) = self.focus.or(self.sun_slot).or_else(innermost).filter(|&i| i < self.solids.len()) else { return };
+        let host = &self.solids[slot];
+        self.sun_lag *= 1.0 - Ema::alpha(dt, GLIDE_TAU);
+        if self.sun_slot != Some(slot) {
+            if let (Some(_), Some(sun)) = (self.sun_slot, self.dyn_lights.sun()) {
+                self.sun_lag = sun.center - host.center;
+            }
+            self.sun_slot = Some(slot);
+        }
+        if self.sun_lag.length_squared() < 1e-6 {
+            self.sun_lag = Vec3A::ZERO;
+        }
+        let live: Vec<f32> = channels.iter().filter(|c| c.available).map(|c| c.level.clamp(0.0, 1.0)).collect();
+        let a = if live.is_empty() { 0.0 } else { live.iter().sum::<f32>() / live.len() as f32 };
+        self.dyn_lights.set_sun(Some(sun_inside(host.center + self.sun_lag, sys.sun_radius, host.scale, a)));
+    }
+
+    /// Tell the dynamic lights where the solids are, `dt` seconds on.
+    fn follow_solids(&mut self, dt: f32) {
+        let moving = self.orbits.is_some() || self.solar.is_some();
+        self.dyn_lights.follow(self.solids.iter().map(|s| (s.center, s.scale)), moving, dt);
+    }
+
+    /// Note which solids each dynamic light is inside (they don't block it).
+    pub fn locate_lights(&mut self) {
+        for l in &mut self.dyn_lights.lights {
+            l.inside = 0;
+            for (i, s) in self.solids.iter().enumerate().take(64) {
+                let dc = l.center - s.center;
+                if dc.length_squared() < s.scale * s.scale && s.sdf_local(dc) < 0.0 {
+                    l.inside |= 1 << i;
+                }
+            }
+        }
     }
 
     /// Replace the background settings (keeps the focal-point pivot).
@@ -880,6 +929,15 @@ impl Scene {
             self.set_scale(i, self.size[i]);
         }
         self.refresh_transforms();
+        // the lights from where the solids are, the sun from where it was
+        self.follow_solids(0.0);
+        self.dyn_lights.advance(0.0);
+        self.sun_slot = old.sun_slot.filter(|&i| i < self.solids.len()).or(self.sun_slot);
+        if let (Some(i), Some(was)) = (self.sun_slot, old.dyn_lights.sun()) {
+            self.sun_lag = was.center - self.solids[i].center;
+        }
+        self.place_sun(&[], 0.0);
+        self.locate_lights();
     }
 
     /// Move the smooth changes on by `dt`: glides, shape changes, and
@@ -925,6 +983,9 @@ impl Scene {
         let sun = self.dyn_lights.sun();
         self.dyn_lights = lights::DynLights::new(n, motion, colors, seed, self.centroid, self.extent, (0.4, top.max(2.0)));
         self.dyn_lights.set_sun(sun);
+        self.follow_solids(0.0);
+        self.dyn_lights.advance(0.0);
+        self.locate_lights();
     }
 
     /// Set solid `i`'s curvature, -10 (dished faces) to +10 (a sphere).
@@ -1037,12 +1098,7 @@ impl Scene {
             for (i, p) in self.ring_pos.iter_mut().enumerate() {
                 *p = s.position(i);
             }
-            // the sun light breathes with the system's activity
-            if s.sun_light() {
-                let live: Vec<f32> = channels.iter().filter(|c| c.available).map(|c| c.level.clamp(0.0, 1.0)).collect();
-                let a = if live.is_empty() { 0.0 } else { live.iter().sum::<f32>() / live.len() as f32 };
-                self.dyn_lights.set_sun(Some(sun_light(s.centre, s.sun_radius, a)));
-            }
+
         }
         self.advance_changes(dt);
         let ease = if self.easing > 0.0 { Ema::alpha(dt, GLIDE_TAU) } else { 1.0 };
@@ -1083,7 +1139,10 @@ impl Scene {
             }
         }
         self.ground.advance(dt);
+        self.follow_solids(dt);
         self.dyn_lights.advance(dt);
+        self.place_sun(channels, dt);
+        self.locate_lights();
     }
 }
 
@@ -1332,9 +1391,25 @@ mod tests {
         assert_eq!(with.dyn_lights.len(), 4);
         with.update(&full(5), &anim, 0.1);
         let busy = with.dyn_lights.sun().unwrap();
-        assert!(busy.radius > sun.radius && busy.emission > sun.emission, "{busy:?} vs {sun:?}");
-        for i in &with.solids {
-            assert!((i.center - busy.center).length() > busy.radius + i.scale, "no solid inside the sun");
+        let power = |l: &lights::DynLight| l.emission * l.radius * l.radius;
+        assert!(power(&busy) > power(&sun), "{busy:?} vs {sun:?}");
+        // it sits in the busiest solid, and glides over when that changes
+        let mut ch = full(5);
+        let settle = |s: &mut Scene, ch: &[Channel]| {
+            for _ in 0..200 {
+                let was = s.dyn_lights.sun().unwrap().center;
+                s.update(ch, &anim, 0.05);
+                assert!((s.dyn_lights.sun().unwrap().center - was).length() < 1.5, "no jumps");
+            }
+        };
+        for busiest in [3, 1] {
+            for (i, c) in ch.iter_mut().enumerate() {
+                c.level = if i == busiest { 0.9 } else { 0.2 };
+            }
+            settle(&mut with, &ch);
+            let sun = with.dyn_lights.sun().unwrap();
+            assert!((sun.center - with.solids[busiest].center).length() < 1e-2, "in solid {busiest}");
+            assert!(sun.is_inside(busiest as u8) && sun.radius < with.solids[busiest].scale);
         }
     }
 

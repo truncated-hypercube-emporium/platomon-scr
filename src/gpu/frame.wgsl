@@ -104,7 +104,8 @@ struct Solid {
 // the last traced discrete pixels, before the halo: colour (0xRRGGBB, the
 // solid hit in the top byte), depth bits; halo-only frames redraw from it
 @group(0) @binding(9) var<storage, read_write> traced: array<vec2<u32>>;
-// the dynamic lights: per light centre xyz, radius; colour rgb, emission
+// the dynamic lights: per light centre xyz, radius; colour rgb, emission; the
+// solids it is inside (a mask: low 16 bits, high 16 bits), unused
 @group(0) @binding(10) var<storage, read> dyn_lights: array<vec4<f32>>;
 // the text stream's per-cell tint from them (color.rs: pack_tint)
 @group(0) @binding(11) var<storage, read_write> tints: array<u32>;
@@ -121,6 +122,7 @@ const STYLE_GRADIENT: u32 = 0u;
 const STYLE_CIRCLE: u32 = 1u;
 const DYN_EMISSION: f32 = 160.0;
 const GLOW_REACH: f32 = 10.0;
+const GLOW_SIZE: f32 = 0.2;
 const AMBIENT_OCCLUSION: f32 = 0.5;
 const GRAZING_MIN: f32 = 0.02;
 const RIM: f32 = 0.15;
@@ -264,8 +266,9 @@ struct Hit {
 const MISS: Hit = Hit(INF, 0u, false);
 
 // Solids only, over tmin..tmax: the height band holding them, then just the
-// solids whose bounding spheres the ray meets, where it meets them.
-fn march_solids(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32) -> Hit {
+// solids whose bounding spheres the ray meets, where it meets them (but
+// none of those in the mask `skip`).
+fn march_solids(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32, skip: u32) -> Hit {
     var t = tmin;
     var end = tmax;
     let top = frame.centroid.w;
@@ -288,6 +291,9 @@ fn march_solids(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32) -> Hit {
     var lo = INF;
     var hi = -INF;
     for (var i = 0u; i < frame.misc.y; i++) {
+        if (skip & (1u << i)) != 0u {
+            continue;
+        }
         let r = solids[i].centre.w + pad;
         let oc = ro - solids[i].centre.xyz;
         let b = dot(oc, rd);
@@ -334,7 +340,7 @@ fn march(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         t_plane = -ro.z / rd.z;
     }
     let beyond = length(ro - frame.centroid.xyz) + frame.trace.w + SCENE_MARGIN;
-    let h = march_solids(ro, rd, 0.0, min(beyond, t_plane));
+    let h = march_solids(ro, rd, 0.0, min(beyond, t_plane), 0u);
     if h.ok {
         return h;
     }
@@ -778,7 +784,7 @@ fn direct_light(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if ndl <= 0.0 {
         return 0.0;
     }
-    if march_solids(p, dir, 0.0, d - rl).ok {
+    if march_solids(p, dir, 0.0, d - rl, 0u).ok {
         return 0.0;
     }
     return frame.shade.x * ndl * 2.0 * (1.0 - cos_max);
@@ -792,13 +798,24 @@ fn far_ground_radiance(p: vec3<f32>, albedo: f32) -> f32 {
     return albedo * (frame.shade.x * ndl * 2.0 * (1.0 - cos_max) + frame.shade.y * AMBIENT_OCCLUSION);
 }
 
+// The solids dynamic light i is inside, as a mask: they don't block it.
+fn dyn_inside(i: u32) -> u32 {
+    let m = dyn_lights[i * 3u + 2u];
+    return u32(m.x) | (u32(m.y) << 16u);
+}
+
+// Whether dynamic light i is inside what a ray met.
+fn is_inside(i: u32, h: Hit) -> bool {
+    return h.ok && h.id < 32u && (dyn_inside(i) & (1u << h.id)) != 0u;
+}
+
 // The dynamic lights at p (normal n), times albedo (trace.rs: dyn_direct):
 // per colour channel and in all (w).
 fn dyn_direct(p: vec3<f32>, n: vec3<f32>, albedo: f32) -> vec4<f32> {
     var out = vec4<f32>(0.0);
     for (var i = 0u; i < frame.dyn_lights.x; i++) {
-        let lc = dyn_lights[i * 2u];
-        let col = dyn_lights[i * 2u + 1u];
+        let lc = dyn_lights[i * 3u];
+        let col = dyn_lights[i * 3u + 1u];
         let to_c = lc.xyz - p;
         let d2 = dot(to_c, to_c);
         let d = sqrt(d2);
@@ -812,7 +829,7 @@ fn dyn_direct(p: vec3<f32>, n: vec3<f32>, albedo: f32) -> vec4<f32> {
         let ph = TAU * rnd();
         let dir = onb_t(w) * (cos(ph) * sin_t) + onb_b(w) * (sin(ph) * sin_t) + w * cos_t;
         let ndl = dot(n, dir);
-        if ndl <= 0.0 || march_solids(p, dir, 0.0, d - lc.w).ok {
+        if ndl <= 0.0 || march_solids(p, dir, 0.0, d - lc.w, dyn_inside(i)).ok {
             continue;
         }
         let e = albedo * col.w * ndl * 2.0 * (1.0 - cos_max);
@@ -829,15 +846,15 @@ fn dyn_style(i: u32) -> u32 {
     return STYLE_CIRCLE;
 }
 
-// The nearest dynamic light drawn as a disc along the ray: distance (INF:
-// none), and which.
-fn dyn_light_hit(ro: vec3<f32>, rd: vec3<f32>) -> vec2<f32> {
+// The nearest dynamic light drawn as a disc the ray sees, in front of what
+// it meets (h) or inside it: distance (INF: none), and which.
+fn dyn_light_hit(ro: vec3<f32>, rd: vec3<f32>, h: Hit) -> vec2<f32> {
     var best = vec2<f32>(INF, 0.0);
     for (var i = 0u; i < frame.dyn_lights.x; i++) {
         if dyn_style(i) != STYLE_CIRCLE {
             continue;
         }
-        let lc = dyn_lights[i * 2u];
+        let lc = dyn_lights[i * 3u];
         let oc = ro - lc.xyz;
         let b = dot(oc, rd);
         let disc = b * b - (dot(oc, oc) - lc.w * lc.w);
@@ -845,33 +862,34 @@ fn dyn_light_hit(ro: vec3<f32>, rd: vec3<f32>) -> vec2<f32> {
             continue;
         }
         let t = -b - sqrt(disc);
-        if t > 0.0 && t < best.x {
+        if t > 0.0 && t < best.x && (!h.ok || t < h.t || is_inside(i, h)) {
             best = vec2<f32>(t, f32(i));
         }
     }
     return best;
 }
 
-// Gradient lights' glow along a camera ray, those in front of limit
+// Gradient lights' glow along a camera ray, those in front of what it met or inside it
 // (src/scene/lights.rs: glow; trace.rs: dyn_glow): per channel, in all.
-fn dyn_glow(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> vec4<f32> {
+fn dyn_glow(ro: vec3<f32>, rd: vec3<f32>, h: Hit) -> vec4<f32> {
     var out = vec4<f32>(0.0);
     for (var i = 0u; i < frame.dyn_lights.x; i++) {
         if dyn_style(i) != STYLE_GRADIENT {
             continue;
         }
-        let lc = dyn_lights[i * 2u];
-        let col = dyn_lights[i * 2u + 1u];
+        let lc = dyn_lights[i * 3u];
+        let col = dyn_lights[i * 3u + 1u];
         let tc = dot(lc.xyz - ro, rd);
-        if tc <= 0.0 || tc >= limit {
+        if tc <= 0.0 || (h.ok && tc >= h.t && !is_inside(i, h)) {
             continue;
         }
         let b = length(lc.xyz - (ro + rd * tc));
-        let reach = lc.w * GLOW_REACH * sqrt(sqrt(max(col.w / DYN_EMISSION, 0.0)));
-        if b >= reach || lc.w <= 0.0 {
+        let r = lc.w * GLOW_SIZE;
+        let reach = r * GLOW_REACH * sqrt(sqrt(max(col.w / DYN_EMISSION, 0.0)));
+        if b >= reach || r <= 0.0 {
             continue;
         }
-        let q = lc.w * lc.w / max(b * b, lc.w * lc.w);
+        let q = r * r / max(b * b, r * r);
         let g = col.w * q * q * (1.0 - b / reach);
         out += vec4<f32>(col.xyz * g, g);
     }
@@ -901,9 +919,9 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> Sample {
                 return Sample(frame.shade.x, MISS, tint);
             }
             if frame.dyn_lights.x > 0u {
-                let dl = dyn_light_hit(ro, rd);
-                if dl.x < INF && (!h.ok || dl.x < h.t) {
-                    let col = dyn_lights[u32(dl.y) * 2u + 1u];
+                let dl = dyn_light_hit(ro, rd, h);
+                if dl.x < INF {
+                    let col = dyn_lights[u32(dl.y) * 3u + 1u];
                     return Sample(col.w, MISS, vec4<f32>(col.xyz * col.w, col.w));
                 }
             }
@@ -955,11 +973,7 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> Sample {
     }
     // gradient lights glow over whatever is behind them
     if frame.dyn_lights.x > 0u && frame.dyn_lights.y == STYLE_GRADIENT {
-        var limit = INF;
-        if primary.ok {
-            limit = primary.t;
-        }
-        let g = dyn_glow(ro0, rd0, limit);
+        let g = dyn_glow(ro0, rd0, primary);
         acc += g.w;
         tint += g;
     }

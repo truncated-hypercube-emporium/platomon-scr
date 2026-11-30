@@ -1,8 +1,8 @@
 //! The solar-system layout: the largest solid in the centre as the sun,
 //! the larger half of the rest on planetary orbits round it, and the
 //! smaller half as moons circling the planets (the largest moons round the
-//! largest planets). Optionally a glowing sun light takes the centre
-//! instead, and every solid is a planet or a moon.
+//! largest planets). Optionally a glowing sun light shines from inside the
+//! busiest solid (scene/mod.rs), and every solid is a planet or a moon.
 //!
 //! The rings are spaced for solids of a typical size ([`DESIGN_SIZE`] of
 //! the largest): a planet never meets the sun, another planet or its own
@@ -209,7 +209,7 @@ impl Solar {
         &self.roles
     }
 
-    /// Whether a sun light holds the centre.
+    /// Whether there is a sun light (and no solid in the centre).
     pub fn sun_light(&self) -> bool {
         self.sun_light
     }

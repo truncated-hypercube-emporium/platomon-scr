@@ -249,7 +249,7 @@ pub struct Config {
     /// solids' gradient).
     pub dyn_lights: u32,
     pub dyn_motion: LightMotion,
-    /// Solar layout: a glowing sun in the centre instead of the largest solid.
+    /// Solar layout: a glowing sun inside the busiest solid; every solid orbits.
     pub solar_sun: bool,
     pub dyn_palette: String,
     /// How the dynamic lights look (gradient, circle or invisible), their
