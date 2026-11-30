@@ -627,6 +627,9 @@ pub struct ScrSettings {
     pub stats: bool,
     pub fps_invert: bool,
     // --- always applied
+    /// Dynamic mode: the running screensaver changes one setting of its look
+    /// every few seconds ([`Dynamic`]).
+    pub dynamic: bool,
     /// The Metrics dialog: up to [`MAX_SOLIDS`] solids, each with its
     /// shape and the inputs driving its size, spin, colour and complexity.
     pub solids: Vec<Binding>,
@@ -738,6 +741,7 @@ impl Default for ScrSettings {
             wireframe: false,
             stats: false,
             fps_invert: false,
+            dynamic: false,
             solids: default_solids(),
             delta_period: DELTA_PERIOD_DEFAULT as u32,
             split_cpu: false,
@@ -1112,6 +1116,7 @@ pub fn help(key: &str) -> &'static str {
         "halo_swing" => "How far the sound halo grows and shrinks around 1.2x the solid's size: +-10%, +-30% or +-60% of its radius.",
         "halo_color" => "Colour of the sound halo (with a colour gradient on). Under: whatever it passes over. Solid: its own solid's colour. Size: quiet halos at the gradient's start, loud ones at its end. Bass: the bass level, which also sets its brightness.",
         "halo_bands" => "On: each solid's halo follows its own frequency band, simple solids the bass and complex ones the treble. Off: every halo follows the overall level.",
+        "dynamic" => "Dynamic mode: while it runs, the screensaver changes one setting of its look at random every 5 to 15 seconds: layout, camera, colours, the floor, wireframe, halo, dynamic lights or tags, whichever show at the moment. The changes glide where settings do, and are never saved; it starts from the look chosen here (or the random one).",
         "dyn_lights" => "Small coloured lights (0 to 10) that move among the solids, lighting and tinting whatever the camera sees, with soft shadows; looking straight at one shows its glow. Each light costs about one more shadow ray per sample, so many of them slow rendering (the governor makes up for it).",
         "dyn_motion" => "How the dynamic lights move. Random: each wanders smoothly over and among the solids. Orbit: each circles a solid of its own (solids are shared out evenly), on its own tilted orbit. Pogo: each hops from spot to spot in high arcs, touching down near the floor. Trailing: each follows behind a solid of its own along its way. Leading: each runs ahead of one. In layouts that stand still, a solid's way is round the centre.",
         "dyn_style" => "How the dynamic lights themselves look (what they light is the same). Gradient: a soft radial glow, brightest at the light and fading out, reaching further the higher the light intensity. Circle: a solid disc. Invisible: not drawn at all, only their light and shadows show. The solar layout's sun is always a disc.",
@@ -1485,6 +1490,7 @@ pub fn choices() -> Vec<Choice> {
             (INTENSITY_RANGE.0 as u32..=INTENSITY_RANGE.1 as u32).map(|n| opt(&n.to_string(), &format!("x{n}"))).collect(),
         ),
         always("dyn_react", "Light reactivity", on_off()),
+        styled("dynamic", "Dynamic mode", on_off()),
         styled("sound", "Sound halo", on_off()),
         tuning_styled(
             "halo_swing",
@@ -1585,6 +1591,7 @@ impl ScrSettings {
             ("wireframe", on_off(self.wireframe)),
             ("stats", on_off(self.stats)),
             ("fps_invert", on_off(self.fps_invert)),
+            ("dynamic", on_off(self.dynamic)),
             ("fps_cap", self.fps_cap.map_or_else(|| "display".to_string(), |f| f.to_string())),
             ("budget", self.budget_pct.to_string()),
             ("overdrive", on_off(self.overdrive)),
@@ -1672,6 +1679,7 @@ impl ScrSettings {
             wireframe: flag("wireframe", d.wireframe),
             stats: flag("stats", d.stats),
             fps_invert: flag("fps_invert", d.fps_invert),
+            dynamic: flag("dynamic", d.dynamic),
             // (settings from before the Metrics dialog: the Extra metrics choice)
             solids: if SOLID_KEYS.iter().any(|k| get(k).is_some_and(|v| !v.trim().is_empty())) {
                 let s: Vec<Binding> = SOLID_KEYS.iter().filter_map(|k| Binding::parse(get(k)?.trim()).ok()).collect();
@@ -1824,6 +1832,149 @@ impl ScrSettings {
     }
 }
 
+// ------------------------------------------------------------------ dynamic mode
+
+/// Dynamic mode: seconds between changes, the least and the most.
+pub const DYNAMIC_SECS: (f32, f32) = (5.0, 15.0);
+
+/// The settings Dynamic mode changes: what the picture looks like (not its
+/// size, speed, cost, or what it shows).
+pub const DYNAMIC_KEYS: [&str; 17] = [
+    "layout",
+    "camera",
+    "color",
+    "color_by",
+    "bg_color",
+    "bg_pattern",
+    "bg_lum",
+    "bg_waves",
+    "bg_wave_speed",
+    "bg_invert_half",
+    "bg_rotate",
+    "wireframe",
+    "halo_color",
+    "dyn_palette",
+    "dyn_motion",
+    "dyn_style",
+    "tag_color",
+];
+
+/// Dynamic mode: picks one setting at a time and another value for it.
+#[derive(Debug, Clone)]
+pub struct Dynamic {
+    rng: fastrand::Rng,
+}
+
+impl Dynamic {
+    pub fn new(seed: u64) -> Self {
+        Self { rng: fastrand::Rng::with_seed(seed ^ 0x00D1_4A31_C0DE) }
+    }
+
+    /// How long until the next change.
+    pub fn gap(&mut self) -> std::time::Duration {
+        let (lo, hi) = DYNAMIC_SECS;
+        std::time::Duration::from_secs_f32(lo + (hi - lo) * self.rng.f32())
+    }
+
+    /// Change one setting that shows in the running look `c` (chosen by `s`)
+    /// to another of its values: which, and to what.
+    pub fn change(&mut self, c: &mut Config, s: &mut ScrSettings) -> Option<(&'static str, String)> {
+        let keys: Vec<&str> = DYNAMIC_KEYS.into_iter().filter(|k| shows(k, c, s)).collect();
+        let key = *keys.get(self.rng.usize(..keys.len().max(1)))?;
+        let key = DYNAMIC_KEYS.into_iter().find(|k| *k == key)?;
+        let now = look_value(key, c, s);
+        let others: Vec<String> = choices()
+            .into_iter()
+            .find(|x| x.key == key)?
+            .options
+            .into_iter()
+            .map(|(v, _)| v)
+            // (no floor, or no colour, would hide most of the rest for good)
+            .filter(|v| !matches!((key, v.as_str()), ("bg_lum", "0") | ("color", "off")))
+            .filter(|v| !(key == "color_by" && v == "sound" && !s.sound))
+            .filter(|v| set_value(key, v, c, s).0 != now)
+            .collect();
+        let v = others.get(self.rng.usize(..others.len().max(1)))?.clone();
+        let (_, config, settings) = set_value(key, &v, c, s);
+        (*c, *s) = (config, settings);
+        Some((key, v))
+    }
+}
+
+/// Whether setting `key` makes a difference to look `c`.
+fn shows(key: &str, c: &Config, s: &ScrSettings) -> bool {
+    let floor = c.bg_lum > 0.0;
+    let coloured = !c.color.trim().eq_ignore_ascii_case("off");
+    let lights = c.dyn_lights > 0;
+    match key {
+        "color_by" => coloured,
+        "bg_color" | "bg_pattern" | "bg_lum" => floor,
+        "bg_waves" => floor && c.bg_pattern == Pattern::Quasicrystal,
+        "bg_wave_speed" => floor && c.bg_pattern.animated(),
+        "bg_invert_half" => floor && c.bg_pattern == Pattern::Polka,
+        "bg_rotate" => floor && c.bg_pattern != Pattern::Solid,
+        "halo_color" => s.sound && coloured,
+        "dyn_palette" | "dyn_motion" | "dyn_style" => lights,
+        "tag_color" => s.tags && coloured,
+        _ => true,
+    }
+}
+
+/// Look `c`'s value of setting `key`, to tell values apart.
+fn look_value(key: &str, c: &Config, s: &ScrSettings) -> String {
+    match key {
+        "layout" => c.layout.id().into(),
+        "camera" => c.camera.id().into(),
+        "color" => c.color.clone(),
+        "color_by" => c.color_by.id().into(),
+        "bg_color" => c.bg_color.clone(),
+        "bg_pattern" => c.bg_pattern.id().into(),
+        "bg_lum" => c.bg_lum.to_string(),
+        "bg_waves" => c.bg_waves.to_string(),
+        "bg_wave_speed" => c.bg_wave_speed.to_string(),
+        "bg_invert_half" => c.bg_invert_half.to_string(),
+        "bg_rotate" => format!("{:?}", c.bg_rotate),
+        "wireframe" => c.wireframe.to_string(),
+        "halo_color" => c.halo_color.id().into(),
+        "dyn_palette" => c.dyn_palette.clone(),
+        "dyn_motion" => c.dyn_motion.id().into(),
+        "dyn_style" => c.dyn_style.id().into(),
+        "tag_color" => s.tag_color.id(),
+        _ => String::new(),
+    }
+}
+
+/// Look `c` (and `s`) with setting `key` at `v`, after its value there.
+fn set_value(key: &str, v: &str, c: &Config, s: &ScrSettings) -> (String, Config, ScrSettings) {
+    let gradient = gradient_text(&s.custom_gradient);
+    let one = ScrSettings::from_lookup(|k| match k {
+        CUSTOM_GRADIENT_KEY => Some(gradient.clone()),
+        _ => (k == key).then(|| v.to_string()),
+    });
+    let (mut c, mut s) = (c.clone(), s.clone());
+    match key {
+        "layout" => c.layout = one.layout,
+        "camera" => c.camera = one.camera,
+        "color" => c.color = one.color_spec(&one.color),
+        "color_by" => c.color_by = one.color_by,
+        "bg_color" => c.bg_color = one.color_spec(&one.bg_color),
+        "bg_pattern" => c.bg_pattern = one.bg_pattern,
+        "bg_lum" => c.bg_lum = one.bg_lum as f32,
+        "bg_waves" => c.bg_waves = one.bg_waves,
+        "bg_wave_speed" => c.bg_wave_speed = one.bg_wave_speed,
+        "bg_invert_half" => c.bg_invert_half = one.bg_invert_half,
+        "bg_rotate" => c.bg_rotate = one.bg_rotate,
+        "wireframe" => c.wireframe = one.wireframe,
+        "halo_color" => c.halo_color = one.halo_color,
+        "dyn_palette" => c.dyn_palette = one.dyn_palette,
+        "dyn_motion" => c.dyn_motion = one.dyn_motion,
+        "dyn_style" => c.dyn_style = one.dyn_style,
+        "tag_color" => s.tag_color = one.tag_color,
+        _ => {}
+    }
+    (look_value(key, &c, &s), c, s)
+}
+
 // ------------------------------------------------------------------ burn-in shift
 
 /// OLED burn-in protection: every N frames (N random in `min..=max`) the
@@ -1922,6 +2073,57 @@ mod tests {
         let d = Display { width: 1920, height: 1080, refresh: 60 };
         let p = plan(&d, 9, &s).unwrap();
         assert_eq!(plan_config(&d, 9, &s).to_toml(), p.config.to_toml());
+    }
+
+    #[test]
+    fn dynamic_mode_changes_one_setting_at_a_time() {
+        let d = Display { width: 1920, height: 1080, refresh: 60 };
+        let mut seen = std::collections::BTreeSet::new();
+        for (seed, random) in [(1u64, false), (2, true), (3, true)] {
+            let mut s = ScrSettings { random, dynamic: true, dyn_lights: 3, bg_pattern: Pattern::Quasicrystal, ..ScrSettings::default() };
+            let mut c = plan_config(&d, seed, &s);
+            let mut dy = Dynamic::new(seed);
+            for k in 0..600 {
+                let gap = dy.gap().as_secs_f32();
+                assert!((DYNAMIC_SECS.0..=DYNAMIC_SECS.1).contains(&gap), "{gap}");
+                let (was_c, was_s) = (c.clone(), s.clone());
+                let had_floor = c.bg_lum > 0.0;
+                let (key, v) = dy.change(&mut c, &mut s).expect("there is always something");
+                seen.insert(key);
+                // exactly one setting, to another value
+                let (a, b) = (was_c.to_toml(), c.to_toml());
+                let lines = a.lines().zip(b.lines()).filter(|(x, y)| x != y).count() + usize::from(was_s != s);
+                assert_eq!(a.lines().count(), b.lines().count(), "{key}={v}");
+                assert_eq!(lines, 1, "{k}: {key}={v}");
+                // one that can be run
+                let mut clean = c.clone();
+                clean.sanitize();
+                assert_eq!(clean, c, "{key}={v}");
+                assert!(c.color_map().is_ok() && c.resolve_slots().is_ok(), "{key}={v}");
+                assert_eq!(c.bg_lum > 0.0, had_floor, "the floor stays");
+                if k % 60 == 0 {
+                    build_scene(&c, &c.resolve_slots().unwrap());
+                }
+            }
+        }
+        assert_eq!(seen.len(), DYNAMIC_KEYS.len(), "all of them, in time: {seen:?}");
+        // what doesn't show is left alone: no sound, tags, lights or floor
+        let mut s = ScrSettings { random: false, sound: false, tags: false, bg_lum: 0, ..ScrSettings::default() };
+        let mut c = plan_config(&d, 5, &s);
+        let mut dy = Dynamic::new(9);
+        for _ in 0..300 {
+            let (key, v) = dy.change(&mut c, &mut s).unwrap();
+            assert!(["layout", "camera", "color", "color_by", "wireframe"].contains(&key), "{key}");
+            assert!((key, v.as_str()) != ("color_by", "sound"));
+        }
+        // the same seed, the same changes; every key is a setting of the dialog
+        let mut two = [Dynamic::new(4), Dynamic::new(4)].map(|mut d| (d.gap(), d.change(&mut c.clone(), &mut s.clone())));
+        two[0].0 = two[1].0;
+        assert_eq!(two[0], two[1]);
+        for k in DYNAMIC_KEYS {
+            assert!(choices().iter().any(|x| x.key == k), "{k}");
+        }
+        assert!(is_flag("dynamic") && choices().iter().any(|x| x.key == "dynamic" && x.appearance && !x.look));
     }
 
     #[test]
@@ -2184,6 +2386,7 @@ mod tests {
             halo_swing: 60,
             tuning: vec![("orbit_period", 45.0), ("max_spin", 2.5)],
             halo_bands: false,
+            dynamic: true,
             halo_color: crate::color::HaloColor::Size,
             ordering: Ordering::Complex,
             orbit_center: OrbitCenter::Spin,

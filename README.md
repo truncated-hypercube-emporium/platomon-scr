@@ -723,6 +723,12 @@ the settings utility, not the daemon (remove them later in Windows Security › 
 
 **New in 1.3.1:**
 
+- **Dynamic mode** (off by default, in *Appearance*): while it runs, the screensaver changes one
+  setting of its look at random every 5 to 15 seconds: layout, camera, colours, the floor, wireframe,
+  halo colour, the dynamic lights or tag colour, of those that make a difference at the moment. It
+  starts from the chosen look (or the random one), changes glide where settings do, and nothing is
+  saved. It never takes the floor or the colours away, and leaves sizes, speeds, frame rates and
+  the metrics alone.
 - **Halo bounce by frequency** (on by default): each solid's halo follows its own part of the
   spectrum, the simplest solid in the scene the bass and the most complex the treble, on a gradient
   in between. *Halo bounce source* › Overall level brings back one size for all.
@@ -1065,6 +1071,7 @@ tune_bg_dot_variability = 0.5 # polka: how much dot sizes and places vary, 0..1 
 wireframe = false          # true | false
 stats = false              # true | false
 fps_invert = false         # true | false
+dynamic = false            # true = change one setting of the look every 5 to 15 s while running
 # solids: Metrics dialog: SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]], up to 12 (at the end)
 delta_period = 10        # seconds, 1..600
 split_cpu = false          # true: one solid per logical core for each solid the whole CPU drives

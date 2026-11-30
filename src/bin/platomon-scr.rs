@@ -44,6 +44,7 @@ mod win {
     use platomon::drive::Drives;
     use platomon::clock::FrameClock;
     use platomon::collector::Collector;
+    use platomon::scene::sdf::SolidKind;
     use platomon::color::{self, ColorBy, ColorMap};
     use platomon::metrics::{MetricsState, activity_score};
     use platomon::overlay::{Halo, OverlayOptions, Overlays, TagFont, halo_factor, halo_lum, halo_reach, pixel_colors, PixelPalette};
@@ -1005,13 +1006,61 @@ mod win {
         poll_hz: f32,
         governor: QualityGovernor,
         fps: FrameClock,
+        /// The burn-in shift, and the settings it was made with.
+        shift: (ShiftKey, Option<PixelShift>),
+        /// The sound meter, and what it was made for.
+        sound: Option<(SoundKey, SoundHalo)>,
+        tally: Tally,
     }
 
+    /// On, range, least and most frames between moves.
+    type ShiftKey = (bool, u8, u32, u32);
+    /// Halo swing, bounce by frequency, solids coloured by sound, the solids.
+    type SoundKey = (u8, bool, bool, Vec<SolidKind>);
+
+    /// What a whole run counts, whatever is changed while it goes on.
+    struct Tally {
+        full_frames: u64,
+        halo_frames: u64,
+        halo_cells: u64,
+        /// Full frames the GPU rendered, and of them presented straight to
+        /// the window.
+        gpu_frames: u64,
+        direct_frames: u64,
+        /// Seconds spent per stage: render, compose, draw (GDI text),
+        /// present, halo-only frame.
+        spent: [f64; 5],
+        /// Burn-in shift: largest drift reached per axis, and moves made.
+        shift_reach: (i32, i32),
+        shift_moves: u64,
+        started: Instant,
+        /// Where the mouse was when it started to count.
+        origin: Option<(i32, i32)>,
+    }
+
+    impl Default for Tally {
+        fn default() -> Self {
+            Self {
+                full_frames: 0,
+                halo_frames: 0,
+                halo_cells: 0,
+                gpu_frames: 0,
+                direct_frames: 0,
+                spent: [0.0; 5],
+                shift_reach: (0, 0),
+                shift_moves: 0,
+                started: Instant::now(),
+                origin: None,
+            }
+        }
+    }
     /// How a run of [`run_with`] ended.
     enum Next {
         Quit,
         /// A preview's settings changed: run again with these, carrying on.
         Reload(Box<ScrSettings>, Box<Carry>),
+        /// Dynamic mode: time for a change; run on with it.
+        Change(Box<Carry>),
     }
 
     /// Run `plan` on a `win`-sized picture (`full`: the display, for the
@@ -1027,9 +1076,16 @@ mod win {
         let mut renderer = AnyRenderer::new(plan.config.gpu);
         let mut plan = plan;
         let mut carry = None;
+        let mut dynamic = screensaver::Dynamic::new(seed);
+        let mut change_at = plan.settings.dynamic.then(|| Instant::now() + dynamic.gap());
         loop {
-            match run_with(&mut screen, &mut renderer, &plan, seed, kind, watch.as_mut(), carry.take())? {
+            match run_with(&mut screen, &mut renderer, &plan, seed, kind, watch.as_mut(), change_at, carry.take())? {
                 Next::Quit => return Ok(()),
+                Next::Change(c) => {
+                    dynamic.change(&mut plan.config, &mut plan.settings);
+                    change_at = Some(Instant::now() + dynamic.gap());
+                    carry = Some(c);
+                }
                 Next::Reload(s, c) => {
                     let config = screensaver::plan_config(full, seed, &s);
                     if screensaver::text_size_changed(&plan.settings, &s) {
@@ -1044,6 +1100,8 @@ mod win {
                         screen.set_shift((0, 0));
                     }
                     plan = Plan { config, settings: *s, ..plan };
+                    // (an edit leaves the time of the next change as it is)
+                    change_at = plan.settings.dynamic.then(|| change_at.unwrap_or_else(|| Instant::now() + dynamic.gap()));
                     renderer.set_want_gpu(plan.config.gpu);
                     carry = Some(c);
                 }
@@ -1051,6 +1109,7 @@ mod win {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with(
         screen: &mut Screen,
         renderer: &mut AnyRenderer,
@@ -1058,12 +1117,16 @@ mod win {
         seed: u64,
         kind: Kind,
         mut watch: Option<&mut Watch>,
+        change_at: Option<Instant>,
         carry: Option<Box<Carry>>,
     ) -> Result<Next, String> {
         let s = &plan.settings;
+        let shift_key = (s.shift, s.shift_radius, s.shift_min_frames, s.shift_max_frames);
         let mut shift = s.shift.then(|| {
             PixelShift::new(seed ^ 0x0005_EED0_FB0B, s.shift_radius, s.shift_min_frames, s.shift_max_frames)
         });
+        let mut tally = Tally::default();
+        let mut old_sound: Option<(SoundKey, SoundHalo)> = None;
         let mut cfg = plan.config.clone();
         cfg.char_aspect = screen.char_aspect();
         let cmap: Option<ColorMap> = cfg.color_map()?;
@@ -1083,7 +1146,14 @@ mod win {
         // their state.
         let collector = match carry {
             Some(c) => {
-                let Carry { scene: old_scene, drives: old_drives, metrics: old_metrics, collector, poll_hz, governor: old_governor, fps: old_fps } = *c;
+                let Carry { scene: old_scene, drives: old_drives, metrics: old_metrics, collector, poll_hz, governor: old_governor, fps: old_fps, shift: old_shift, sound: kept, tally: old_tally } = *c;
+                // the burn-in shift goes on where it was, the sound meter
+                // listens on, the run's counts and mouse watch go on
+                if old_shift.0 == shift_key {
+                    shift = old_shift.1;
+                }
+                old_sound = kept;
+                tally = old_tally;
                 scene.inherit(&old_scene);
                 drives.inherit(&old_drives);
                 metrics.inherit(old_metrics);
@@ -1110,8 +1180,12 @@ mod win {
         let color_sound = cfg.color_by == ColorBy::Sound && cmap.as_ref().is_some_and(|m| m.solid.is_some());
         // Light reactivity: the dynamic lights' brightness and colour by the sound
         let light_sound = cfg.dyn_react && scene.dyn_lights.moving() > 0;
+        let kinds: Vec<SolidKind> = scene.solids.iter().map(|i| i.poly.kind()).collect();
+        let sound_key: SoundKey = (s.halo_swing, s.halo_bands, color_sound, kinds.clone());
         let mut sound = (halo_on || color_sound || light_sound).then(|| {
-            let kinds: Vec<_> = scene.solids.iter().map(|i| i.poly.kind()).collect();
+            if let Some((_, kept)) = old_sound.take_if(|(k, _)| *k == sound_key) {
+                return kept;
+            }
             let places = if s.halo_bands { frequency_gradient(&kinds) } else { Vec::new() };
             SoundHalo::new(s.halo_swing as f32 / 100.0, places, color_sound.then(|| frequency_gradient(&kinds)))
         });
@@ -1124,16 +1198,7 @@ mod win {
         let mut render_avg = 0.0f32;
         let mut last_full: Option<Instant> = None;
         // Frame counts for last-run-frames.txt (written on exit).
-        let (mut full_frames, mut halo_frames, mut halo_cells) = (0u64, 0u64, 0u64);
-        // Space heater: full frames the GPU rendered.
-        let mut gpu_frames = 0u64;
-        // ... of them presented straight to the window
-        let mut direct_frames = 0u64;
-        // Seconds spent per stage: render, compose, draw (GDI text), present,
-        // halo-only frame.
-        let mut spent = [0.0f64; 5];
-        // Burn-in shift: largest drift reached per axis, and moves made.
-        let (mut shift_reach, mut shift_moves) = ((0i32, 0i32), 0u64);
+        let Tally { mut full_frames, mut halo_frames, mut halo_cells, mut gpu_frames, mut direct_frames, mut spent, mut shift_reach, mut shift_moves, started, mut origin } = tally;
         let scene_kinds: Vec<_> = scene.solids.iter().map(|i| i.poly.kind()).collect();
         let report = |full: u64, halo: u64, cells: u64, secs: f32, spent: &[f64; 5], sound: Option<&SoundHalo>, shift: ((i32, i32), u64), gpu: (Option<String>, u64, u64)| {
             let ms = |s: f64, n: u64| s * 1e3 / n.max(1) as f64;
@@ -1194,8 +1259,15 @@ mod win {
         let (mut t_render, mut t_compose, mut t_draw, mut t_present) = (Avg::default(), Avg::default(), Avg::default(), Avg::default());
         let area_rows = screen.rows.saturating_sub(cfg.show_stats as usize).max(1);
         let vp = aspect::viewport(screen.cols, area_rows, None, cfg.aspect_mode, cfg.char_aspect);
-        let started = Instant::now();
-        let mut origin: Option<(i32, i32)> = None;
+        // everything this run hands on to the next
+        macro_rules! carry {
+            () => {{
+                let tally = Tally { full_frames, halo_frames, halo_cells, gpu_frames, direct_frames, spent, shift_reach, shift_moves, started, origin };
+                let sound = sound.map(|x| (sound_key, x));
+                let shift = (shift_key, shift);
+                Box::new(Carry { scene, drives, metrics, collector, poll_hz: cfg.poll_hz, governor, fps, shift, sound, tally })
+            }};
+        }
 
         loop {
             screen.pump();
@@ -1217,8 +1289,10 @@ mod win {
                 return Ok(Next::Quit);
             }
             if let Some(s) = watch.as_mut().and_then(|w| w.poll()).filter(|s| *s != plan.settings) {
-                let carry = Carry { scene, drives, metrics, collector, poll_hz: cfg.poll_hz, governor, fps };
-                return Ok(Next::Reload(Box::new(s), Box::new(carry)));
+                return Ok(Next::Reload(Box::new(s), carry!()));
+            }
+            if change_at.is_some_and(|t| Instant::now() >= t) {
+                return Ok(Next::Change(carry!()));
             }
             if REPAINT.swap(false, Ordering::SeqCst) {
                 screen.all_dirty = true;
