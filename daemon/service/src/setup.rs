@@ -9,7 +9,8 @@ use std::time::Duration;
 use platomon_proto::SERVICE_NAME;
 use platomon_proto::client::Client;
 
-use crate::pawnio::{self, MODULE};
+use crate::pawnio::{self, LPC_MODULE, MODULE};
+use crate::vcore;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EXE: &str = "platomon-service.exe";
@@ -85,7 +86,7 @@ pub fn uninstall() -> Result<(), String> {
         stop();
         run(&format!("delete {SERVICE_NAME}"))?;
     }
-    for f in [EXE, MODULE] {
+    for f in [EXE, MODULE, LPC_MODULE] {
         let p = dir.join(f);
         if p.exists() {
             patiently(|| std::fs::remove_file(&p)).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -96,19 +97,26 @@ pub fn uninstall() -> Result<(), String> {
     Ok(())
 }
 
-/// Install (or update) the service from this program and `module`.
-pub fn install(module: Option<&str>) -> Result<(), String> {
+/// Install (or update) the service from this program and the modules
+/// beside it.
+pub fn install() -> Result<(), String> {
     if !pawnio::intel() {
         return Err("only Intel CPUs are supported so far".into());
     }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let beside = me.with_file_name(MODULE);
-    let module = module.map_or(beside, PathBuf::from);
+    let module = me.with_file_name(MODULE);
+    let lpc = me.with_file_name(LPC_MODULE);
+    let board = pawnio::board_name().and_then(|b| vcore::board(&b));
     if !module.is_file() {
         return Err(format!("{} is missing: get {MODULE} from https://github.com/namazso/PawnIO.Modules/releases", module.display()));
     }
     if pawnio::library().is_none() {
         println!("Note: PawnIO is not installed (https://pawnio.eu); the service has no readings until it is.");
+    }
+    match (board.is_some(), lpc.is_file()) {
+        (true, false) => println!("Note: no {LPC_MODULE} beside this program, so no CPU voltage."),
+        (false, _) => println!("Note: this motherboard is not known well enough, so no CPU voltage."),
+        (true, true) => {}
     }
     let dir = home()?;
     let exe = dir.join(EXE);
@@ -122,6 +130,10 @@ pub fn install(module: Option<&str>) -> Result<(), String> {
         }
         if module != dir.join(MODULE) {
             std::fs::copy(&module, dir.join(MODULE)).map_err(|e| format!("{MODULE}: {e}"))?;
+        }
+        // (only where it is of use)
+        if board.is_some() && lpc.is_file() && lpc != dir.join(LPC_MODULE) {
+            std::fs::copy(&lpc, dir.join(LPC_MODULE)).map_err(|e| format!("{LPC_MODULE}: {e}"))?;
         }
         let config = format!("{SERVICE_NAME} binPath= \"\\\"{}\\\" service\" start= demand obj= LocalSystem", exe.display());
         run(&format!("{} {config} DisplayName= \"platomon sensors\"", if exists() { "config" } else { "create" }))?;

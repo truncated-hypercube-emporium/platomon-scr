@@ -436,15 +436,20 @@ minute after the last request. Set `PLATOMON_DAEMON=auto` before starting platom
 the `platomond.exe` in its own folder when needed, or set it to the name of a daemon that is
 running. `platomond --once` prints one sample. While there is no daemon every reading is `n/a`.
 
-The CPU's own temperature and voltage need the sensor service, `platomon-service` (Intel CPUs so
-far). It reads them through the [PawnIO](https://pawnio.eu) driver, which opens only for
+The CPU's own temperature and its core voltage need the sensor service, `platomon-service` (Intel
+CPUs so far). It reads them through the [PawnIO](https://pawnio.eu) driver, which opens only for
 administrators and the system. Install PawnIO, put `IntelMSR.bin` from
 [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules/releases) beside `platomon-service.exe`
 and run `platomon-service install` as administrator, once. It copies itself and the module to
 `Program Files\platomon-service` and registers a service that runs as the system with one
 privilege. `platomond` has Windows start it when needed, and it stops after a minute without
 questions. All it does is answer those two readings, to whoever is logged in at this machine.
-`platomon-service status` shows what it reads; `platomon-service uninstall` (as administrator)
+The core voltage is measured by the motherboard's monitoring chip, and which of the chip's inputs it
+is differs from board to board, so it is only read on boards it was tried on (so far the MSI X99A
+RAIDER, MS-7885; `daemon/service/src/vcore.rs`) and needs `LpcIO.bin` beside `platomon-service.exe`
+too. Reading that chip means selecting its registers through its ports, which the service does
+holding the mutex monitoring programs share; it changes none of the chip's settings, and leaves a
+locked one alone. `platomon-service status` shows what it reads; `platomon-service uninstall` (as administrator)
 removes it.
 
 The readings are in `daemon/driver`, the protocol in `daemon/proto`. `daemon/fake` plays waves or a

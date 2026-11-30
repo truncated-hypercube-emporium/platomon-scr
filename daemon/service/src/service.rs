@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime};
 use platomon_proto::SERVICE_NAME;
 use platomon_proto::pipe::{Access, Listener, serve};
 
-use crate::pawnio::PawnIo;
+use crate::pawnio::{self, IsaBus, LPC_MODULE, MODULE, PawnIo};
 use crate::sensors::{Msrs, Sensors};
+use crate::vcore::{self, Trouble, Vcore};
 use crate::wide;
 
 /// It stops after this long without a question.
@@ -86,8 +87,17 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let Ok(listener) = Listener::bind_for(SERVICE_NAME, Access::Service) else { stop(true) };
     let dir: PathBuf = std::env::current_exe().ok().and_then(|e| e.parent().map(Into::into)).unwrap_or_default();
     let instance = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-    let open = move || PawnIo::open(&dir).map(|p| Box::new(p) as Box<dyn Msrs>);
-    let sensors = Arc::new(Sensors::new(Box::new(open), instance));
+    let msr = dir.join(MODULE);
+    let msrs = move || match pawnio::intel() {
+        true => PawnIo::open(&msr).map(|p| Box::new(p) as Box<dyn Msrs>),
+        false => Err("only Intel CPUs are supported so far".to_string()),
+    };
+    let lpc = dir.join(LPC_MODULE);
+    let vcore = move || {
+        let board = pawnio::board_name().and_then(|b| vcore::board(&b)).ok_or(Trouble::Wrong("this motherboard is not known well enough".into()))?;
+        Vcore::open(Box::new(PawnIo::open(&lpc)?), Box::new(IsaBus::open()?), board)
+    };
+    let sensors = Arc::new(Sensors::new(Box::new(move || msrs().map_err(Trouble::Wrong)), Box::new(vcore), instance));
     set(RUNNING, false);
     let s = sensors.clone();
     std::thread::spawn(move || {

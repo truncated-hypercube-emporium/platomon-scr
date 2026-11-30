@@ -1,10 +1,11 @@
-//! platomon's sensor service: the CPU's temperature and voltage through the
+//! platomon's sensor service: the CPU's temperature and (on motherboards
+//! known well enough, see vcore.rs) its measured core voltage through the
 //! PawnIO driver, which opens only for administrators and the system. The
 //! only part of platomon that runs with such rights; it takes no settings
 //! and answers two readings over a local pipe ([`platomon_proto`]).
 //!
 //! ```text
-//! platomon-service install [MODULE]   (as administrator)
+//! platomon-service install            (as administrator)
 //! platomon-service uninstall          (as administrator)
 //! platomon-service status
 //! ```
@@ -26,6 +27,8 @@ mod sensors;
 mod service;
 #[cfg(windows)]
 mod setup;
+#[cfg(windows)]
+mod vcore;
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -37,10 +40,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (done, hold) = match (args.first().map(String::as_str), args.get(1)) {
         (Some("service"), None) => (service::run(), false),
-        (Some("install"), module) => (setup::install(module.map(String::as_str)).map(|_| println!("Installed.")), true),
+        (Some("install"), None) => (setup::install().map(|_| println!("Installed.")), true),
         (Some("uninstall"), None) => (setup::uninstall().map(|_| println!("Removed.")), true),
         (Some("status"), None) => (setup::status(), false),
-        _ => (Err("install [MODULE] | uninstall | status".into()), false),
+        _ => (Err("install | uninstall | status".into()), false),
     };
     if let Err(e) = done {
         eprintln!("platomon-service: {e}");

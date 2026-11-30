@@ -1,15 +1,18 @@
-//! Intel's registers through the PawnIO driver and its IntelMSR module. It
-//! only ever reads (`ioctl_read_msr`), and only the registers sensors.rs
-//! names: none comes from outside the service.
+//! The PawnIO driver and two of its modules: IntelMSR, whose registers are
+//! only ever read, and only those sensors.rs names; and LpcIO, used as
+//! vcore.rs says. No register or port comes from outside the service.
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 
 use crate::sensors::Msrs;
+use crate::vcore::{BUS_WAIT, Bus, Ports, Trouble};
 use crate::wide;
 
-/// The module's file, beside the service.
+/// The modules' files, beside the service: the second is only needed for
+/// the core voltage.
 pub const MODULE: &str = "IntelMSR.bin";
+pub const LPC_MODULE: &str = "LpcIO.bin";
 
 const E_ACCESSDENIED: u32 = 0x8007_0005;
 /// Look for a DLL's own imports in its folder and System32 only.
@@ -22,10 +25,23 @@ unsafe extern "system" {
     fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> i32;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn CreateMutexW(sa: *const SecurityAttributes, own: i32, name: *const u16) -> isize;
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn ReleaseMutex(h: isize) -> i32;
+    fn CloseHandle(h: isize) -> i32;
+    fn LocalFree(p: *mut c_void) -> *mut c_void;
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    len: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, out: *mut *mut c_void, size: *mut u32) -> i32;
     fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
 }
 
@@ -45,6 +61,11 @@ pub fn machine_value(sub: &str, value: &str) -> Option<String> {
     };
     let text = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1).min(buf.len())]);
     (r == 0 && !text.trim().is_empty()).then(|| text.trim().to_string())
+}
+
+/// The motherboard's product name, as the firmware gives it.
+pub fn board_name() -> Option<String> {
+    machine_value(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct")
 }
 
 /// Whether this is an Intel CPU.
@@ -77,14 +98,10 @@ pub struct PawnIo {
 unsafe impl Send for PawnIo {}
 
 impl PawnIo {
-    /// Open the driver with the module in `dir`.
-    pub fn open(dir: &Path) -> Result<Self, String> {
-        if !intel() {
-            return Err("only Intel CPUs are supported so far".into());
-        }
+    /// Open the driver with the module in `file`.
+    pub fn open(file: &Path) -> Result<Self, String> {
         let dll = library().ok_or("PawnIO is not installed (https://pawnio.eu)")?;
-        let module = dir.join(MODULE);
-        let blob = std::fs::read(&module).map_err(|e| format!("{}: {e}", module.display()))?;
+        let blob = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
         // SAFETY: an absolute, NUL-terminated path.
         let lib = unsafe { LoadLibraryExW(wide(&dll.to_string_lossy()).as_ptr(), std::ptr::null_mut(), SEARCH_DLL_DIR_AND_SYSTEM32) };
         if lib.is_null() {
@@ -126,22 +143,102 @@ impl PawnIo {
         // SAFETY: our open handle; `blob` is `blob.len()` bytes.
         let hr = unsafe { load(handle, blob.as_ptr(), blob.len()) };
         if hr < 0 {
-            return Err(format!("PawnIO refused {MODULE} (0x{:08x})", hr as u32));
+            return Err(format!("PawnIO refused {} (0x{:08x})", file.display(), hr as u32));
         }
         Ok(me)
     }
 }
 
+impl PawnIo {
+    /// Call one of the module's functions.
+    fn call<const N: usize>(&self, name: &CStr, input: &[u64]) -> Result<[u64; N], String> {
+        let (mut out, mut n) = ([0u64; N], 0usize);
+        // SAFETY: our open handle with the module loaded; a NUL-terminated
+        // name; both buffers with their lengths.
+        let hr = unsafe {
+            (self.execute)(self.handle, name.as_ptr() as *const u8, input.as_ptr(), input.len(), out.as_mut_ptr(), N, &mut n)
+        };
+        if hr >= 0 && n == N { Ok(out) } else { Err(format!("{name:?}: 0x{:08x}", hr as u32)) }
+    }
+}
+
 impl Msrs for PawnIo {
     fn read(&self, msr: u32) -> Result<u64, String> {
-        let (input, mut out, mut n) = (u64::from(msr), 0u64, 0usize);
-        // SAFETY: our open handle with the module loaded; a NUL-terminated
-        // name; one u64 in and one out.
-        let hr = unsafe { (self.execute)(self.handle, c"ioctl_read_msr".as_ptr() as *const u8, &input, 1, &mut out, 1, &mut n) };
-        match n {
-            1 if hr >= 0 => Ok(out),
-            _ => Err(format!("MSR 0x{msr:X}: 0x{:08x}", hr as u32)),
+        self.call::<1>(c"ioctl_read_msr", &[msr.into()]).map(|v| v[0])
+    }
+}
+
+impl Ports for PawnIo {
+    fn inb(&self, port: u16) -> Result<u8, String> {
+        self.call::<1>(c"ioctl_pio_inb", &[port.into()]).map(|v| v[0] as u8)
+    }
+    fn outb(&self, port: u16, value: u8) -> Result<(), String> {
+        self.call::<0>(c"ioctl_pio_outb", &[port.into(), value.into()]).map(drop)
+    }
+    fn select_slot(&self, slot: u8) -> Result<(), String> {
+        self.call::<0>(c"ioctl_select_slot", &[slot.into()]).map(drop)
+    }
+    fn find_ports(&self) -> Result<(), String> {
+        self.call::<0>(c"ioctl_find_bars", &[]).map(drop)
+    }
+    fn config(&self, reg: u8) -> Result<u8, String> {
+        self.call::<1>(c"ioctl_superio_inb", &[reg.into()]).map(|v| v[0] as u8)
+    }
+    fn set_config(&self, reg: u8, value: u8) -> Result<(), String> {
+        self.call::<0>(c"ioctl_superio_outb", &[reg.into(), value.into()]).map(drop)
+    }
+}
+
+/// The mutex monitoring programs share for the ISA bus's ports.
+pub struct IsaBus(isize);
+
+impl IsaBus {
+    pub fn open() -> Result<Self, String> {
+        // if we are first to make it: the others can use it as we do, but
+        // only administrators and the system can change who may
+        let sddl = wide("D:(A;;0x1f0001;;;SY)(A;;0x1f0001;;;BA)(A;;0x120001;;;WD)");
+        let mut sa = SecurityAttributes { len: size_of::<SecurityAttributes>() as u32, descriptor: std::ptr::null_mut(), inherit: 0 };
+        // SAFETY: NUL-terminated strings and valid out pointers; the
+        // descriptor outlives its use and is freed once.
+        let h = unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sa.descriptor, std::ptr::null_mut()) == 0 {
+                return Err(format!("the ISA bus mutex: {}", std::io::Error::last_os_error()));
+            }
+            let h = CreateMutexW(&sa, 0, wide(r"Global\Access_ISABUS.HTP.Method").as_ptr());
+            let e = std::io::Error::last_os_error();
+            LocalFree(sa.descriptor);
+            if h == 0 {
+                return Err(format!("the ISA bus mutex: {e}"));
+            }
+            h
+        };
+        Ok(Self(h))
+    }
+}
+
+impl Bus for IsaBus {
+    fn hold(&self, f: &mut dyn FnMut() -> Result<(), Trouble>) -> Result<(), Trouble> {
+        // SAFETY: our handle. (0: taken; 0x80: from a program that died)
+        if !matches!(unsafe { WaitForSingleObject(self.0, BUS_WAIT.as_millis() as u32) }, 0 | 0x80) {
+            return Err(Trouble::Busy);
         }
+        // (given back even if `f` panics)
+        struct Release(isize);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                // SAFETY: taken above, on this thread.
+                unsafe { ReleaseMutex(self.0) };
+            }
+        }
+        let _release = Release(self.0);
+        f()
+    }
+}
+
+impl Drop for IsaBus {
+    fn drop(&mut self) {
+        // SAFETY: our handle, closed once.
+        unsafe { CloseHandle(self.0) };
     }
 }
 

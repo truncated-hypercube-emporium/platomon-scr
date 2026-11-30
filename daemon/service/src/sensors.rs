@@ -6,10 +6,14 @@ use std::time::{Duration, Instant};
 
 use platomon_proto::{Catalog, Device, Kind, Metric, Provider, Reading, Snapshot, Source};
 
+use crate::vcore::{Trouble, Vcore};
+
 /// Readings are taken no more often than this...
 pub const EVERY: Duration = Duration::from_millis(100);
-/// ...and a source that can't be opened is tried again after this.
+/// ...and a source that can't be opened is tried again after this (sooner
+/// when it was only busy).
 const REOPEN: Duration = Duration::from_secs(30);
+const REOPEN_BUSY: Duration = Duration::from_secs(1);
 
 /// Reads model-specific registers, by number.
 pub trait Msrs: Send {
@@ -19,7 +23,6 @@ pub trait Msrs: Send {
 const TEMPERATURE_TARGET: u32 = 0x1A2;
 const THERM_STATUS: u32 = 0x19C;
 const PACKAGE_THERM_STATUS: u32 = 0x1B1;
-const PERF_STATUS: u32 = 0x198;
 
 /// The package's temperature (else this core's), degrees Celsius: the
 /// CPU's limit less how far below it the sensor reads.
@@ -38,18 +41,41 @@ fn temperature(m: &dyn Msrs) -> Option<f64> {
     Metric::Temp.plausible(t).then_some(t)
 }
 
-/// The core voltage, volts.
-fn voltage(m: &dyn Msrs) -> Option<f64> {
-    let v = ((m.read(PERF_STATUS).ok()? >> 32) & 0xffff) as f64 / 8192.0;
-    Metric::Volt.plausible(v).then_some(v)
+type Open<T> = Box<dyn Fn() -> Result<T, Trouble> + Send>;
+
+/// A source, opened again now and then while it doesn't work.
+struct Part<T> {
+    open: Open<T>,
+    now: Result<T, Trouble>,
+    opened: Instant,
 }
 
-type Open = Box<dyn Fn() -> Result<Box<dyn Msrs>, String> + Send>;
+impl<T> Part<T> {
+    fn new(open: Open<T>) -> Self {
+        Self { now: open(), open, opened: Instant::now() }
+    }
+
+    fn retry(&mut self) {
+        let after = if matches!(self.now, Err(Trouble::Busy)) { REOPEN_BUSY } else { REOPEN };
+        if self.now.is_err() && self.opened.elapsed() >= after {
+            self.now = (self.open)();
+            self.opened = Instant::now();
+        }
+    }
+
+    fn fail(&mut self, e: Trouble) {
+        self.now = Err(e);
+        self.opened = Instant::now();
+    }
+
+    fn source(&self, name: &str) -> Source {
+        Source { name: name.into(), working: self.now.is_ok(), note: self.now.as_ref().err().map(ToString::to_string).unwrap_or_default() }
+    }
+}
 
 struct State {
-    open: Open,
-    msrs: Result<Box<dyn Msrs>, String>,
-    opened: Instant,
+    msrs: Part<Box<dyn Msrs>>,
+    vcore: Part<Vcore>,
     taken: Option<Instant>,
     seq: u64,
     elapsed: f64,
@@ -64,10 +90,10 @@ pub struct Sensors {
 }
 
 impl Sensors {
-    pub fn new(open: Open, instance: u64) -> Self {
-        let msrs = open();
+    pub fn new(msrs: Open<Box<dyn Msrs>>, vcore: Open<Vcore>, instance: u64) -> Self {
         let now = Instant::now();
-        let state = State { open, msrs, opened: now, taken: None, seq: 0, elapsed: 1.0, readings: vec![], asked: now };
+        let (msrs, vcore) = (Part::new(msrs), Part::new(vcore));
+        let state = State { msrs, vcore, taken: None, seq: 0, elapsed: 1.0, readings: vec![], asked: now };
         Self { state: Mutex::new(state), instance }
     }
 
@@ -88,19 +114,32 @@ impl State {
         if self.taken.is_some_and(|t| now - t < EVERY) {
             return;
         }
-        if self.msrs.is_err() && now - self.opened >= REOPEN {
-            self.opened = now;
-            self.msrs = (self.open)();
-        }
+        self.msrs.retry();
+        self.vcore.retry();
         self.elapsed = self.taken.map_or(1.0, |t| (now - t).as_secs_f64());
         self.taken = Some(now);
         self.seq += 1;
         self.readings.clear();
-        if let Ok(m) = &self.msrs {
-            for (metric, value) in [(Metric::Temp, temperature(&**m)), (Metric::Volt, voltage(&**m))] {
-                self.readings.extend(value.map(|value| Reading { device: "cpu".into(), metric, value }));
-            }
+        let temp = self.msrs.now.as_ref().ok().and_then(|m| temperature(&**m));
+        let volt = match &mut self.vcore.now {
+            Ok(v) => match v.read() {
+                Ok(v) => Some(v).filter(|&v| Metric::Volt.plausible(v)),
+                Err(e) => {
+                    self.vcore.fail(e);
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        for (metric, value) in [(Metric::Temp, temp), (Metric::Volt, volt)] {
+            self.readings.extend(value.map(|value| Reading { device: "cpu".into(), metric, value }));
         }
+    }
+
+    /// The catalog's revision: the devices never change, whether a source
+    /// works can.
+    fn rev(&self) -> u32 {
+        1 + u32::from(self.msrs.now.is_err()) + 2 * u32::from(self.vcore.now.is_err())
     }
 }
 
@@ -115,19 +154,15 @@ impl Provider for Sensors {
 
     fn catalog(&self) -> Catalog {
         let s = self.lock();
-        let source = match &s.msrs {
-            Ok(_) => Source { name: "PawnIO".into(), working: true, note: String::new() },
-            Err(e) => Source { name: "PawnIO".into(), working: false, note: e.clone() },
-        };
+        let sources = vec![s.msrs.source("CPU temperature"), s.vcore.source("CPU voltage")];
         let cpu = Device { id: "cpu".into(), kind: Kind::Cpu, name: "CPU".into(), alt: None };
-        // (the devices never change; whether the source works can)
-        Catalog { rev: if s.msrs.is_ok() { 1 } else { 2 }, devices: vec![cpu], sources: vec![source] }
+        Catalog { rev: s.rev(), devices: vec![cpu], sources }
     }
 
     fn snapshot(&self) -> Snapshot {
         let mut s = self.lock();
         s.refresh();
-        Snapshot { seq: s.seq, elapsed: s.elapsed, catalog: if s.msrs.is_ok() { 1 } else { 2 }, readings: s.readings.clone() }
+        Snapshot { seq: s.seq, elapsed: s.elapsed, catalog: s.rev(), readings: s.readings.clone() }
     }
 }
 
@@ -136,6 +171,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Arc;
+    use crate::vcore::tests::{Chip, Sim, open};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     struct Fake(HashMap<u32, u64>, Arc<AtomicU32>);
@@ -153,40 +189,72 @@ mod tests {
     #[test]
     fn registers_are_read_as_the_cpu_means_them() {
         // an i7-5960X's own answers (tools/pawnio-spike)
-        let m = fake(&[(0x1A2, 0x641200), (0x1B1, 0x882d0000), (0x19C, 0x88320000), (0x198, 0x242e_0000_2800)]);
+        let m = fake(&[(0x1A2, 0x641200), (0x1B1, 0x882d0000), (0x19C, 0x88320000)]);
         assert_eq!(temperature(&m), Some(55.0));
-        assert!((voltage(&m).unwrap() - 1.1306).abs() < 1e-3);
         // no package sensor: the core's, if valid
         assert_eq!(temperature(&fake(&[(0x1A2, 0x641200), (0x19C, 0x88320000)])), Some(50.0));
         assert_eq!(temperature(&fake(&[(0x1A2, 0x641200), (0x19C, 0x00320000)])), None);
         // nothing, or nonsense
         assert_eq!(temperature(&fake(&[])), None);
         assert_eq!(temperature(&fake(&[(0x1A2, 0xff0000), (0x1B1, 0)])), None, "255 degrees");
-        assert_eq!(voltage(&fake(&[(0x198, 0)])), None);
-        assert_eq!(voltage(&fake(&[(0x198, u64::MAX)])), None);
     }
 
     #[test]
     fn many_asking_read_no_more_often() {
         let count: Arc<AtomicU32> = Arc::default();
         let c = count.clone();
-        let regs: HashMap<u32, u64> = [(0x1A2, 0x641200), (0x1B1, 0x882d0000), (0x198, 0x242e_0000_2800)].into();
-        let s = Sensors::new(Box::new(move || Ok(Box::new(Fake(regs.clone(), c.clone())))), 1);
+        let regs: HashMap<u32, u64> = [(0x1A2, 0x641200), (0x1B1, 0x882d0000)].into();
+        let sim = Sim::new(Chip::new());
+        let chip = sim.clone();
+        let s = Sensors::new(Box::new(move || Ok(Box::new(Fake(regs.clone(), c.clone())))), Box::new(move || open(&sim)), 1);
         for _ in 0..1000 {
             assert_eq!(s.snapshot().readings.len(), 2);
         }
         let reads = count.load(Ordering::Relaxed);
         assert!(reads < 60, "{reads} reads for 1000 questions");
+        assert!(chip.0.lock().unwrap().writes < 600, "and as few of the chip");
         assert!(s.quiet() < Duration::from_secs(1));
-        assert!(s.catalog().sources[0].working);
+        assert!(s.catalog().sources.iter().all(|x| x.working));
     }
 
     #[test]
     fn without_pawnio_it_says_why() {
-        let s = Sensors::new(Box::new(|| Err("PawnIO is not installed".into())), 1);
+        let s = Sensors::new(Box::new(|| Err(Trouble::Wrong("PawnIO is not installed".into()))), Box::new(|| Err(Trouble::Wrong("no known board".into()))), 1);
         assert!(s.snapshot().readings.is_empty());
         let c = s.catalog();
         assert_eq!((c.sources[0].working, c.sources[0].note.as_str()), (false, "PawnIO is not installed"));
         assert_eq!(c.rev, s.snapshot().catalog);
+        assert_eq!(c.sources[1].note, "no known board");
+    }
+
+    #[test]
+    fn one_source_failing_leaves_the_other() {
+        let sim = Sim::new(Chip::new());
+        let chip = sim.clone();
+        let regs: HashMap<u32, u64> = [(0x1A2, 0x641200), (0x1B1, 0x882d0000)].into();
+        let s = Sensors::new(Box::new(move || Ok(Box::new(Fake(regs.clone(), Arc::default())))), Box::new(move || open(&sim)), 1);
+        assert_eq!(s.snapshot().readings.len(), 2);
+        let rev = s.catalog().rev;
+        // others use the chip for a while: gone, then back within seconds
+        chip.0.lock().unwrap().busy = true;
+        std::thread::sleep(Duration::from_millis(2300));
+        assert_eq!(s.snapshot().readings.len(), 1);
+        assert!(s.catalog().sources[1].note.contains("using the chip"));
+        chip.0.lock().unwrap().busy = false;
+        std::thread::sleep(REOPEN_BUSY + EVERY);
+        assert_eq!(s.snapshot().readings.len(), 2, "back");
+        assert_eq!(s.catalog().rev, rev);
+        // the chip is locked while it runs: temperature only, and why
+        chip.0.lock().unwrap().vendor = [0xFF, 0xFF];
+        std::thread::sleep(EVERY * 2);
+        let x = s.snapshot();
+        assert_eq!(x.readings.iter().map(|r| r.metric).collect::<Vec<_>>(), [Metric::Temp]);
+        let c = s.catalog();
+        assert!(c.sources[0].working && !c.sources[1].working && c.rev != rev && c.rev == x.catalog);
+        // and it is left alone until it is time to look again
+        let writes = chip.0.lock().unwrap().writes;
+        std::thread::sleep(REOPEN_BUSY + EVERY * 2);
+        assert_eq!(s.snapshot().readings.len(), 1);
+        assert_eq!(chip.0.lock().unwrap().writes, writes);
     }
 }
