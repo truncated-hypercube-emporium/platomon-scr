@@ -8,6 +8,9 @@
 //!
 //! It samples only while someone asks, and exits after `--idle` seconds
 //! (60; 0 = never) without a request. `--once` prints one sample and exits.
+//!
+//! The CPU's temperature and voltage come from the sensor service, if that
+//! is installed (`service.rs`).
 
 #[cfg(not(windows))]
 fn main() {
@@ -24,6 +27,9 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod service;
+
+#[cfg(windows)]
 mod daemon {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
@@ -32,6 +38,8 @@ mod daemon {
     use platomon_driver::{MIN_INTERVAL, RawMetrics, Sampler, wire::to_wire};
     use platomon_proto::pipe::{Listener, default_name, serve};
     use platomon_proto::{Catalog, Provider, Snapshot, Source};
+
+    use crate::service::CpuSensors;
 
     /// Sampling goes on this long after the last request.
     const LINGER: Duration = Duration::from_secs(5);
@@ -131,6 +139,7 @@ mod daemon {
         shared.lock().sources =
             vec![note(format!("GPU load: {}", sampler.gpu_backend())), note(format!("sensors: {}", sampler.sensor_sources()))];
         let mut last = Instant::now();
+        let mut cpu = CpuSensors::default();
         loop {
             let mut s = shared.lock();
             while !s.wanted() {
@@ -147,14 +156,15 @@ mod daemon {
             std::thread::sleep(interval.saturating_sub(last.elapsed()));
             // (from start to start: a sample takes a while itself)
             let start = Instant::now();
-            let m = sampler.sample(start.duration_since(last).as_secs_f64());
+            let mut m = sampler.sample(start.duration_since(last).as_secs_f64());
             last = start;
+            cpu.add_to(&mut m.sensors);
             let sources = sampler.sensor_sources();
             let mut s = shared.lock();
-            if let Some(x) = s.sources.last_mut() {
-                // (a hardware monitor can come and go)
-                x.name = format!("sensors: {sources}");
-            }
+            // (a hardware monitor, and the service, can come and go)
+            s.sources.truncate(1);
+            s.sources.push(note(format!("sensors: {sources}")));
+            s.sources.push(cpu.source());
             s.put(&RawMetrics { cpu_self: None, ..m });
             drop(s);
             shared.news.notify_all();
@@ -165,8 +175,20 @@ mod daemon {
         let mut s = Sampler::new().ok_or("can't read this machine")?;
         s.sample(0.25);
         std::thread::sleep(Duration::from_secs(1));
-        let (c, readings) = to_wire(&s.sample(1.0));
+        let mut m = s.sample(1.0);
+        // (the service may have to start first)
+        let mut cpu = CpuSensors::default();
+        for _ in 0..20 {
+            cpu.retry_now();
+            if cpu.add_to(&mut m.sensors) || cpu.missing() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let (c, readings) = to_wire(&m);
         println!("GPU load: {}; sensors: {}", s.gpu_backend(), s.sensor_sources());
+        let x = cpu.source();
+        println!("{}: {}", x.name, if x.working { "working" } else { &x.note });
         for d in &c.devices {
             let values: Vec<String> =
                 readings.iter().filter(|r| r.device == d.id).map(|r| format!("{} {:.3}", r.metric.id(), r.value)).collect();

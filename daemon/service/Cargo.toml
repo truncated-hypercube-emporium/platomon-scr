@@ -1,0 +1,10 @@
+[package]
+name = "platomon-service"
+version = "0.1.0"
+edition = "2024"
+description = "platomon's sensor service: the CPU's temperature and voltage through PawnIO"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+platomon-proto = { path = "../proto" }

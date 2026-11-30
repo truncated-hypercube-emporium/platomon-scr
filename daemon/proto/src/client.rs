@@ -21,16 +21,30 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect to the daemon called `name`; every answer within `limit`.
+    /// Connect to this user's daemon called `name`; every answer within
+    /// `limit`.
     pub fn connect(name: &str, limit: Duration) -> io::Result<Self> {
+        Self::connect_to(name, limit, false)
+    }
+
+    /// Connect to a service called `name`: only one the system runs.
+    pub fn connect_system(name: &str, limit: Duration) -> io::Result<Self> {
+        Self::connect_to(name, limit, true)
+    }
+
+    fn connect_to(name: &str, limit: Duration, system: bool) -> io::Result<Self> {
         if !crate::valid_name(name) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a daemon's name"));
         }
         #[cfg(windows)]
-        return Self::over(Box::new(crate::pipe::connect(name, limit)?), limit);
+        {
+            use crate::pipe::{Owner, connect};
+            let owner = if system { Owner::System } else { Owner::Me };
+            Self::over(Box::new(connect(name, limit, owner)?), limit)
+        }
         #[cfg(not(windows))]
         {
-            let _ = limit;
+            let _ = (limit, system);
             Err(io::Error::new(io::ErrorKind::Unsupported, "no daemon on this system yet"))
         }
     }

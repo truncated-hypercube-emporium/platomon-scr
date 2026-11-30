@@ -18,6 +18,8 @@ use std::io::{self, Read, Write};
 pub const VERSION: u16 = 1;
 /// The daemon's usual name.
 pub const DEFAULT_NAME: &str = "platomon-metrics";
+/// The sensor service's name, as a service and as a pipe.
+pub const SERVICE_NAME: &str = "platomon-sensors";
 /// Largest request and answer, bytes.
 pub const MAX_REQUEST: usize = 4 * 1024;
 pub const MAX_ANSWER: usize = 256 * 1024;

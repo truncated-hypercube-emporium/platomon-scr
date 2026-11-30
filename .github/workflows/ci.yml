@@ -49,8 +49,8 @@ jobs:
           cargo clippy --all-targets ${{ env.FLAGS }} --features screensaver -- -D warnings
       - name: Daemon protocol and fake daemon
         run: |
-          cargo test -p platomon-proto -p platomon-driver -p platomon-fake-daemon -p platomond
-          cargo clippy --all-targets -p platomon-proto -p platomon-driver -p platomon-fake-daemon -p platomond -- -D warnings
+          cargo test -p platomon-proto -p platomon-driver -p platomon-fake-daemon -p platomond -p platomon-service
+          cargo clippy --all-targets -p platomon-proto -p platomon-driver -p platomon-fake-daemon -p platomond -p platomon-service -- -D warnings
       - name: Smoke test (no terminal needed)
         run: |
           cargo run --release ${{ env.FLAGS }} -- --print-config

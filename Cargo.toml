@@ -1,5 +1,5 @@
 [workspace]
-members = ["daemon/proto", "daemon/driver", "daemon/fake", "daemon/platomond"]
+members = ["daemon/proto", "daemon/driver", "daemon/fake", "daemon/platomond", "daemon/service"]
 exclude = ["tools/pawnio-spike"]
 
 [package]

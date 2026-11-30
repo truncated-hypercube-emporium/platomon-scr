@@ -1,4 +1,5 @@
-//! Windows: a named pipe, for this user (and the system) on this machine only.
+//! Windows: a named pipe on this machine only, for this user or (the sensor
+//! service's) for whoever is logged in. Whoever connects checks who owns it.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -12,7 +13,10 @@ use std::time::{Duration, Instant};
 use crate::client::Link;
 use crate::{MAX_ANSWER, MAX_REQUEST, Provider, answer, read_message, valid_name, write_message};
 
-const BUFFER: u32 = 64 * 1024;
+/// Room for the largest answer: a client that doesn't read what it asked for
+/// is let go, never waited for.
+const OUT_BUFFER: u32 = MAX_ANSWER as u32 + 4096;
+const IN_BUFFER: u32 = 16 * 1024;
 /// Most connections at once.
 pub const MAX_CLIENTS: u32 = 8;
 /// A client that asks nothing for this long is let go.
@@ -27,6 +31,31 @@ const ERROR_PIPE_BUSY: i32 = 231;
 const ERROR_PIPE_CONNECTED: i32 = 535;
 const TOKEN_QUERY: u32 = 0x8;
 const TOKEN_USER: u32 = 1;
+const PIPE_NOWAIT: u32 = 0x1;
+const SE_KERNEL_OBJECT: u32 = 6;
+const OWNER_SECURITY_INFORMATION: u32 = 1;
+/// The system's own SID.
+const SYSTEM: &str = "S-1-5-18";
+/// What a client needs: read and write data, read attributes and the owner,
+/// wait. (Not "append", which on a pipe means making more instances of it.)
+const CLIENT_ACCESS: u32 = 0x0012_0083;
+
+/// Who may connect to a listener, and who owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// This user (and the system) only.
+    User,
+    /// A service's: whoever is logged in at this machine may ask; only the
+    /// system may serve.
+    Service,
+}
+
+/// Who must own the pipe a client connects to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Me,
+    System,
+}
 
 #[repr(C)]
 struct SecurityAttributes {
@@ -45,12 +74,27 @@ unsafe extern "system" {
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn LocalFree(p: *mut c_void) -> *mut c_void;
+    fn SetNamedPipeHandleState(pipe: isize, mode: *const u32, collect: *const u32, timeout: *const u32) -> i32;
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> isize;
+    fn OpenServiceW(manager: isize, name: *const u16, access: u32) -> isize;
+    fn StartServiceW(service: isize, argc: u32, argv: *const *const u16) -> i32;
+    fn CloseServiceHandle(h: isize) -> i32;
     fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
     fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, need: *mut u32) -> i32;
+    fn GetSecurityInfo(
+        handle: isize,
+        kind: u32,
+        info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
     fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, out: *mut *mut c_void, size: *mut u32) -> i32;
 }
@@ -88,14 +132,75 @@ fn user_sid() -> io::Result<String> {
         if ok == 0 {
             return Err(e);
         }
+        sid_text(buf[0] as usize as *mut c_void)
+    }
+}
+
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_text(sid: *mut c_void) -> io::Result<String> {
+    // SAFETY: the caller's SID; a NUL-terminated string, freed once.
+    unsafe {
         let mut s: *mut u16 = std::ptr::null_mut();
-        if ConvertSidToStringSidW(buf[0] as usize as *mut c_void, &mut s) == 0 {
+        if ConvertSidToStringSidW(sid, &mut s) == 0 {
             return Err(io::Error::last_os_error());
         }
         let len = (0..).take_while(|&i| *s.add(i) != 0).count();
-        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(s, len));
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(s, len));
         LocalFree(s as *mut c_void);
-        Ok(sid)
+        Ok(text)
+    }
+}
+
+/// Who owns an open pipe, as a SID string.
+fn owner_of(f: &File) -> io::Result<String> {
+    let (mut owner, mut descriptor) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let null = std::ptr::null_mut();
+    // SAFETY: our open handle and valid out pointers; the owner points into
+    // the descriptor, freed after it is read.
+    unsafe {
+        let e = GetSecurityInfo(
+            f.as_raw_handle() as isize,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null,
+            null,
+            null,
+            &mut descriptor,
+        );
+        if e != 0 {
+            return Err(io::Error::from_raw_os_error(e as i32));
+        }
+        let sid = if owner.is_null() { Ok(String::new()) } else { sid_text(owner) };
+        LocalFree(descriptor);
+        sid
+    }
+}
+
+/// Ask Windows to start a service (fine if it runs already).
+pub fn start_service(name: &str) -> io::Result<()> {
+    const CONNECT: u32 = 0x1;
+    const START: u32 = 0x10;
+    const ALREADY_RUNNING: i32 = 1056;
+    // SAFETY: NUL-terminated names; handles from the calls before, each
+    // closed once.
+    unsafe {
+        let m = OpenSCManagerW(std::ptr::null(), std::ptr::null(), CONNECT);
+        if m == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let s = OpenServiceW(m, wide(name).as_ptr(), START);
+        let mut done = if s == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
+        if s != 0 {
+            if StartServiceW(s, 0, std::ptr::null()) == 0 {
+                let e = io::Error::last_os_error();
+                done = if e.raw_os_error() == Some(ALREADY_RUNNING) { Ok(()) } else { Err(e) };
+            }
+            CloseServiceHandle(s);
+        }
+        CloseServiceHandle(m);
+        done
     }
 }
 
@@ -151,13 +256,20 @@ impl Write for Conn {
     }
 }
 
-/// Open the daemon's pipe. (It may learn who is asking, not act as them.)
-pub fn connect(name: &str, limit: Duration) -> io::Result<Conn> {
+/// Open the pipe called `name`, if `owner` owns it. (The other side may
+/// learn who is asking, not act as them.)
+pub fn connect(name: &str, limit: Duration, owner: Owner) -> io::Result<Conn> {
     let until = Instant::now() + limit;
     loop {
-        let f = std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path(name));
+        let f = std::fs::OpenOptions::new().access_mode(CLIENT_ACCESS).security_qos_flags(SECURITY_IDENTIFICATION).open(path(name));
         match f {
-            Ok(file) => return Ok(Conn { file, until }),
+            Ok(file) => {
+                let want = if owner == Owner::System { SYSTEM.to_string() } else { user_sid()? };
+                if owner_of(&file)? != want {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "someone else's pipe"));
+                }
+                return Ok(Conn { file, until });
+            }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e),
         }
@@ -185,11 +297,23 @@ impl Drop for Listener {
 impl Listener {
     /// Take the name. Fails if anyone has it already.
     pub fn bind(name: &str) -> io::Result<Self> {
+        Self::bind_for(name, Access::User)
+    }
+
+    pub fn bind_for(name: &str, access: Access) -> io::Result<Self> {
         if !valid_name(name) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a daemon's name"));
         }
-        // full access for the system and this user, nobody else
-        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{})", user_sid()?));
+        let sddl = match access {
+            // full access for the system and this user, nobody else
+            Access::User => {
+                let me = user_sid()?;
+                format!("O:{me}D:P(A;;GA;;;SY)(A;;GA;;;{me})")
+            }
+            // the system's own; those logged in may ask; not over a network
+            Access::Service => format!("O:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{CLIENT_ACCESS:#x};;;IU)"),
+        };
+        let sddl = wide(&sddl);
         let mut descriptor = std::ptr::null_mut();
         // SAFETY: a NUL-terminated string and valid out pointers.
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
@@ -210,8 +334,8 @@ impl Listener {
                 PIPE_ACCESS_DUPLEX | flags,
                 PIPE_REJECT_REMOTE_CLIENTS,
                 MAX_CLIENTS,
-                BUFFER,
-                BUFFER,
+                OUT_BUFFER,
+                IN_BUFFER,
                 0,
                 &sa,
             );
@@ -238,7 +362,15 @@ impl Listener {
         self.next = self.instance(0).ok();
         match met {
             Err(e) if e.raw_os_error() != Some(ERROR_PIPE_CONNECTED) => Err(e),
-            _ => Ok(Conn { file, until: Instant::now() + IDLE }),
+            _ => {
+                // reads look before they read; writes must not wait either
+                let mode = PIPE_NOWAIT;
+                // SAFETY: our connected pipe; a valid mode, nothing else.
+                let ok = unsafe {
+                    SetNamedPipeHandleState(file.as_raw_handle() as isize, &mode, std::ptr::null(), std::ptr::null())
+                };
+                if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(Conn { file, until: Instant::now() + IDLE }) }
+            }
         }
     }
 }
@@ -330,13 +462,47 @@ mod tests {
         let name = unique("bad");
         let stop = start(&name);
         for junk in [&b"\xff\xff\xff\xff"[..], b"\x03\0\0\0abc", b"\x10\0", b""] {
-            let mut c = connect(&name, LIMIT).unwrap();
+            let mut c = connect(&name, LIMIT, Owner::Me).unwrap();
             let _ = c.write_all(junk);
         }
         // one that connects and says nothing
-        let _quiet = connect(&name, LIMIT).unwrap();
+        let _quiet = connect(&name, LIMIT, Owner::Me).unwrap();
         let mut c = Client::connect(&name, Duration::from_secs(5)).unwrap();
         assert!(c.sample().is_ok());
+        stop.store(true, Ordering::Relaxed);
+        let _ = Client::connect(&name, LIMIT);
+    }
+
+    #[test]
+    fn a_client_that_never_reads_is_let_go() {
+        let name = unique("deaf");
+        let stop = start(&name);
+        let mut c = connect(&name, LIMIT, Owner::Me).unwrap();
+        let mut one = Vec::new();
+        write_message(&mut one, &crate::Request { v: crate::VERSION, id: 1, ask: crate::Ask::Catalog }, MAX_REQUEST).unwrap();
+        // more answers than the pipe holds: the daemon hangs up
+        let start = Instant::now();
+        let mut gone = false;
+        while !gone && start.elapsed() < Duration::from_secs(10) {
+            gone = c.write_all(&one).is_err();
+        }
+        assert!(gone, "still connected after {:?}", start.elapsed());
+        assert!(Client::connect(&name, LIMIT).unwrap().sample().is_ok(), "others are served");
+        stop.store(true, Ordering::Relaxed);
+        let _ = Client::connect(&name, LIMIT);
+    }
+
+    #[test]
+    fn someone_elses_pipe_is_refused() {
+        let name = unique("owner");
+        let stop = start(&name);
+        // ours is not the system's: a fake sensor service is seen through
+        let e = connect(&name, LIMIT, Owner::System).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(Client::connect_system(&name, LIMIT).is_err());
+        assert!(connect(&name, LIMIT, Owner::Me).is_ok());
+        // and only the system can make one that passes
+        assert!(Listener::bind_for(&unique("service"), Access::Service).is_err());
         stop.store(true, Ordering::Relaxed);
         let _ = Client::connect(&name, LIMIT);
     }

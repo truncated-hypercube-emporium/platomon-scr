@@ -859,6 +859,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "platomon-service"
+version = "0.1.0"
+dependencies = [
+ "platomon-proto",
+]
+
+[[package]]
 name = "platomond"
 version = "0.1.0"
 dependencies = [
