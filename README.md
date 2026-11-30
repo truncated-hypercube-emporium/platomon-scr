@@ -859,15 +859,25 @@ half the screen's size, rendered at half resolution with the full-screen run's t
 inside the window closes it. With *Fullscreen* ticked it covers the whole screen at full
 resolution instead; it ignores the mouse and closes on any key. While it runs, every edit shows
 live, including those made in the secondary dialogs (*Metrics…*, *Layout…*, *Tuning…* and the
-rest) while they are still open; *Cancel* there puts the preview back. The dialog writes them to
-`preview.ini` beside the settings file, and the preview reads that five times a second, keeping
-its random look. The preview never starts over: the solids carry on turning from where they were
+rest) while they are still open; *Cancel* there puts the preview back. The dialog starts it with
+the settings as arguments and sends it each edit over its standard input; it keeps its random look. The preview never starts over: the solids carry on turning from where they were
 and glide to new places, sizes, shapes, curvatures and truncations; solids added grow in; a solid
 changing shape shrinks away and grows back as the new one; the camera, its light, the floor's
 motion, the dynamic lights and the metrics' smoothed readings all carry on. Edits to the CPU
 budget, overdrive, rendering resolution and frame-rate cap re-size the text in the same window.
 Only ticking or unticking *Fullscreen* makes the button read *Restart*, which starts a new preview.
-Closing the dialog closes the preview. Run it directly with `platomon.scr /w` or `/w full`.
+Closing the dialog closes the preview.
+
+Run one directly with `platomon.scr /w` or `/w full`, showing the saved settings, or with
+`--set KEY=VALUE` (as often as needed; the keys are those of the `[screensaver]` table, with `on`
+and `off`, and `solid1` to `solid12` for the solids) showing those, the rest at their defaults.
+With `--live` it also reads edits from its standard input, `KEY=VALUE` lines ended by an empty one,
+and closes when that does:
+
+    platomon-scr.exe /w --set random=off --set layout=solar --set "solid1=cube|cpu|cpu"
+
+(`platomon-scr.exe` is the same program as `platomon.scr`. Started by name, a `.scr` can ignore its
+arguments: Windows' file association for it always runs the screensaver itself, `/S`.)
 
 **Configuration log.** Each OK or *Apply* (which saves without closing) adds an entry to the log on
 the right, titled with a random English word and the time, holding the settings and the arguments

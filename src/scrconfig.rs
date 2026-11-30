@@ -161,13 +161,6 @@ pub fn prefs_path() -> PathBuf {
     ini_path().with_file_name("configuration.log")
 }
 
-/// `preview.ini` beside the settings file: the dialog's current settings
-/// while a preview runs ([`screensaver::preview_text`]); the preview reads
-/// it a few times a second.
-pub fn preview_path() -> PathBuf {
-    ini_path().with_file_name("preview.ini")
-}
-
 fn read_text(p: &std::path::Path) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
@@ -1081,8 +1074,27 @@ struct Preview {
     child: std::process::Child,
     /// The full-screen choice it started with.
     fullscreen: bool,
-    /// What the preview file holds now.
+    /// The settings it has, and the way to send it more.
     sent: String,
+    edits: std::sync::mpsc::Sender<String>,
+}
+
+/// Send a preview its edits, from a thread of its own: one that doesn't
+/// listen must not hold up the dialog. Of several waiting, the latest goes.
+fn edit_sender(mut to: std::process::ChildStdin) -> std::sync::mpsc::Sender<String> {
+    use std::io::Write;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        while let Ok(mut text) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                text = newer;
+            }
+            if to.write_all(format!("{text}\n").as_bytes()).and_then(|_| to.flush()).is_err() {
+                return;
+            }
+        }
+    });
+    tx
 }
 
 /// What the Preview button should read: `Restart` once the full-screen
@@ -1138,17 +1150,21 @@ unsafe fn start_preview(h: HWND) {
     let fullscreen = unsafe { IsDlgButtonChecked(h, ID_FULLSCREEN) } == 1;
     stop_preview();
     let text = screensaver::preview_text(&s);
-    let started = write_text(&preview_path(), &text).and_then(|_| preview_program()).and_then(|exe| {
+    let started = preview_program().and_then(|exe| {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("/w");
         if fullscreen {
             cmd.arg("full");
         }
-        cmd.spawn().map_err(|e| format!("cannot start the preview: {e}"))
+        cmd.arg("--live").args(screensaver::launch_args(&s));
+        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start the preview: {e}"))?;
+        let edits = edit_sender(child.stdin.take().ok_or("cannot reach the preview")?);
+        Ok((child, edits))
     });
     match started {
-        Ok(child) => {
-            UI.with(|u| u.borrow_mut().preview = Some(Preview { child, fullscreen, sent: text }));
+        Ok((child, edits)) => {
+            UI.with(|u| u.borrow_mut().preview = Some(Preview { child, fullscreen, sent: text, edits }));
             status(
                 h,
                 if fullscreen {
@@ -1178,7 +1194,7 @@ unsafe fn sync_preview(h: HWND) {
         let Some(p) = u.preview.as_mut() else { return preview_button_text(None, fullscreen) };
         if let Some(e) = &edited {
             let text = screensaver::preview_text(e);
-            if text != p.sent && write_text(&preview_path(), &text).is_ok() {
+            if text != p.sent && p.edits.send(text.clone()).is_ok() {
                 p.sent = text;
             }
         }
@@ -1665,7 +1681,6 @@ pub unsafe extern "system" fn ScreenSaverConfigureDialog(h: HWND, msg: u32, w: u
             WM_DESTROY => {
                 KillTimer(h, PREVIEW_TIMER);
                 stop_preview();
-                let _ = std::fs::remove_file(preview_path());
                 0
             }
             WM_HSCROLL => {
@@ -3345,7 +3360,6 @@ mod tests {
         assert_eq!(preview_button_text(Some(false), false), "&Preview", "every setting shows live, the text size too");
         assert_eq!(preview_button_text(Some(false), true), "&Restart", "full-screen choice changed");
         assert_eq!(preview_button_text(Some(true), true), "&Preview");
-        assert!(preview_path().ends_with(r"platomon\preview.ini"));
     }
 
     #[test]

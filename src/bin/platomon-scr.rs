@@ -4,8 +4,8 @@
 //! the settings dialog) or `/c` (configure; also no arguments). The settings
 //! dialog's own Preview button runs `NAME.scr /w` (a window at half the
 //! display's size, closed by a click) or `/w full` (full screen, closed by a
-//! key; the mouse is ignored); either follows the dialog's edits live
-//! through `preview.ini` beside the settings file. On `/s` this
+//! key; the mouse is ignored), with its settings as arguments (`--set
+//! KEY=VALUE`) and, with `--live`, its edits over standard input. On `/s` this
 //! reads the primary display's resolution and refresh rate, picks a random
 //! but cheap configuration, measures render speed to choose the text size,
 //! and draws platomon into its own borderless window covering the whole
@@ -34,6 +34,7 @@ fn main() {
 mod win {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use platomon::aspect;
@@ -303,9 +304,6 @@ mod win {
             }
         }
     }
-
-    /// How often a preview looks for new settings from the dialog.
-    const PREVIEW_POLL: Duration = Duration::from_millis(200);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -972,30 +970,29 @@ mod win {
 
     // ------------------------------------------------------------ run
 
-    /// A preview's link to the settings dialog: the last text read from the
-    /// dialog's preview file.
-    struct Watch {
-        text: String,
-        next: Instant,
-    }
+    /// A preview's link to the settings dialog: the settings it last sent
+    /// over standard input, until they are taken up.
+    struct Watch(Arc<Mutex<Option<ScrSettings>>>);
 
     impl Watch {
-        /// The dialog's settings, when they changed since the last look.
+        /// Listen to the dialog; the preview closes when it goes away.
+        fn start() -> Self {
+            let latest: Arc<Mutex<Option<ScrSettings>>> = Arc::default();
+            let l = latest.clone();
+            std::thread::spawn(move || {
+                screensaver::read_edits(std::io::stdin().lock(), |s| {
+                    *l.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+                });
+                QUIT.store(true, Ordering::SeqCst);
+            });
+            Self(latest)
+        }
+
+        /// The dialog's settings, when it sent new ones since the last look.
         fn poll(&mut self) -> Option<ScrSettings> {
-            let now = Instant::now();
-            if now < self.next {
-                return None;
-            }
-            self.next = now + PREVIEW_POLL;
-            let text = std::fs::read_to_string(scrconfig::preview_path()).ok()?;
-            if text.is_empty() || text == self.text {
-                return None;
-            }
-            self.text = text;
-            Some(screensaver::preview_settings(&self.text))
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
         }
     }
-
     /// What a preview's reload keeps, so the picture carries on from where
     /// it was (and glides to the new settings) instead of starting over:
     /// the scene, the solids' inputs and metrics, the metrics collector
@@ -1622,33 +1619,32 @@ mod win {
         run(plan, &d, &d, seed, Kind::Show, None)
     }
 
-    /// The settings dialog's preview: the dialog's current settings (from
-    /// its preview file, else the saved ones), followed live. The text size
+    /// The settings dialog's preview: the settings it was started with (else
+    /// the saved ones), and the dialog's edits as they come. The text size
     /// is the full-screen run's: in a window half the display's size that
     /// is half the render resolution per axis.
-    fn preview(fullscreen: bool) -> Result<(), String> {
+    fn preview(args: &[String]) -> Result<(), String> {
+        let launch = screensaver::parse_launch(args)?;
+        let watch = launch.live.then(Watch::start);
         let d = display();
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_nanos() as u64);
-        let text = std::fs::read_to_string(scrconfig::preview_path()).unwrap_or_default();
-        let settings = if text.is_empty() { scrconfig::load() } else { screensaver::preview_settings(&text) };
+        let settings = launch.settings.unwrap_or_else(|| if launch.live { ScrSettings::default() } else { scrconfig::load() });
         let plan = screensaver::plan(&d, seed, &settings)?;
-        let watch = Watch { text, next: Instant::now() + PREVIEW_POLL };
-        if fullscreen {
-            run(plan, &d, &d, seed, Kind::Full, Some(watch))
+        if launch.full {
+            run(plan, &d, &d, seed, Kind::Full, watch)
         } else {
             let half = Display { width: (d.width / 2).max(320), height: (d.height / 2).max(200), refresh: d.refresh };
-            run(plan, &d, &half, seed, Kind::Window, Some(watch))
+            run(plan, &d, &half, seed, Kind::Window, watch)
         }
     }
-
     #[derive(Debug, PartialEq)]
     enum Mode {
         Show,
         Preview,
-        /// The settings dialog's preview: windowed, or full screen (`true`).
-        Window(bool),
+        /// The settings dialog's preview, with its arguments.
+        Window(Vec<String>),
         /// Settings dialog, owned by this window (0 = the foreground window).
         Configure(isize),
     }
@@ -1669,7 +1665,7 @@ mod win {
         match a.chars().next() {
             Some('s') => Mode::Show,
             Some('p') | Some('l') => Mode::Preview,
-            Some('w') => Mode::Window(a.contains("full") || args.get(1).is_some_and(|v| v.eq_ignore_ascii_case("full"))),
+            Some('w') => Mode::Window(args[1..].to_vec()),
             _ => Mode::Configure(hwnd()),
         }
     }
@@ -1682,8 +1678,8 @@ mod win {
                 }
             }
             Mode::Preview => {} // no miniature preview
-            Mode::Window(fullscreen) => {
-                if let Err(e) = preview(fullscreen) {
+            Mode::Window(args) => {
+                if let Err(e) = preview(&args) {
                     message(&format!("Could not start the preview:\n\n{e}"), true);
                 }
             }

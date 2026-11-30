@@ -313,7 +313,8 @@ pub fn text_size_changed(running: &ScrSettings, edited: &ScrSettings) -> bool {
         != (edited.budget_pct, edited.overdrive, edited.density, edited.density_manual, edited.fps_cap)
 }
 
-/// Settings as the preview file holds them: one `key=value` per line.
+/// Settings as a running preview is sent them: one `key=value` per line
+/// (what isn't there is at its default).
 pub fn preview_text(s: &ScrSettings) -> String {
     s.to_pairs().into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}={v}\n")).collect()
 }
@@ -322,6 +323,88 @@ pub fn preview_text(s: &ScrSettings) -> String {
 pub fn preview_settings(text: &str) -> ScrSettings {
     let pairs: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())).collect();
     ScrSettings::from_lookup(|k| pairs.iter().find(|(pk, _)| *pk == k).map(|(_, v)| v.to_string()))
+}
+
+/// Settings as a preview's arguments: `--set KEY=VALUE` for each one that
+/// isn't at its default.
+pub fn launch_args(s: &ScrSettings) -> Vec<String> {
+    let plain = ScrSettings::default();
+    let pairs = plain.to_pairs();
+    // (the solids together: one left out would move the others up)
+    let solids = s.solids != plain.solids;
+    let pairs = s
+        .to_pairs()
+        .into_iter()
+        .filter(|p| !p.1.is_empty() && (!pairs.contains(p) || (solids && SOLID_KEYS.contains(&p.0))))
+        .collect::<Vec<_>>()
+        .into_iter();
+    pairs.flat_map(|(k, v)| ["--set".to_string(), format!("{k}={v}")]).collect()
+}
+
+/// What a preview was started with: `[full] [--live] [--set KEY=VALUE]...`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Launch {
+    /// Full screen instead of in a window.
+    pub full: bool,
+    /// Further settings come over standard input ([`read_edits`]), and the
+    /// preview closes when it does.
+    pub live: bool,
+    /// The settings given (the rest at their defaults); `None`: none were,
+    /// so the saved ones apply.
+    pub settings: Option<ScrSettings>,
+}
+
+/// A preview's arguments (after `/w`).
+pub fn parse_launch(args: &[String]) -> Result<Launch, String> {
+    let known: Vec<&str> = ScrSettings::default().to_pairs().into_iter().map(|p| p.0).collect();
+    let (mut l, mut pairs) = (Launch::default(), Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.trim_start_matches(['/', '-']).to_ascii_lowercase().as_str() {
+            "full" => l.full = true,
+            "live" => l.live = true,
+            "set" => {
+                let (k, v) = it.next().and_then(|v| v.split_once('=')).ok_or("--set needs KEY=VALUE")?;
+                if !known.contains(&k) {
+                    return Err(format!("there is no setting called '{k}'"));
+                }
+                pairs.push((k, v));
+            }
+            _ => return Err(format!("unknown argument '{a}' (full, --live, --set KEY=VALUE)")),
+        }
+    }
+    if !pairs.is_empty() {
+        // (the last one given wins)
+        l.settings = Some(ScrSettings::from_lookup(|k| pairs.iter().rev().find(|p| p.0 == k).map(|p| p.1.to_string())));
+    }
+    Ok(l)
+}
+
+/// The most one edit may be, bytes.
+const EDIT_MAX: u64 = 64 * 1024;
+
+/// Read edits until the other side closes: [`preview_text`] after
+/// [`preview_text`], each ended by an empty line. One cut short is dropped.
+pub fn read_edits(mut from: impl std::io::BufRead, mut edit: impl FnMut(ScrSettings)) {
+    use std::io::{BufRead, Read};
+    let (mut text, mut line) = (String::new(), Vec::new());
+    loop {
+        line.clear();
+        match from.by_ref().take(EDIT_MAX).read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 && line.last() == Some(&b'\n') => {}
+            _ => return,
+        }
+        let l = String::from_utf8_lossy(&line);
+        if !l.trim().is_empty() {
+            text += &l;
+            if text.len() as u64 > EDIT_MAX {
+                return;
+            }
+        } else if !text.is_empty() {
+            edit(preview_settings(&text));
+            text.clear();
+        }
+    }
 }
 
 /// The run's config for `s`: [`plan`] without the speed test and text size
@@ -1839,6 +1922,58 @@ mod tests {
         let d = Display { width: 1920, height: 1080, refresh: 60 };
         let p = plan(&d, 9, &s).unwrap();
         assert_eq!(plan_config(&d, 9, &s).to_toml(), p.config.to_toml());
+    }
+
+    #[test]
+    fn previews_are_started_with_arguments_and_edited_over_input() {
+        let s = ScrSettings {
+            random: false,
+            layout: Layout::Solar,
+            color: "off".into(),
+            ramp: " .\"= #%@".into(),
+            custom_ramp: true,
+            solids: ["cube|disk-dev:C:\\|cpu", "auto|nic:Wi-Fi 2|ram"].iter().map(|b| Binding::parse(b).unwrap()).collect(),
+            tuning: vec![("orbit_period", 45.0)],
+            ..ScrSettings::default()
+        };
+        let mut args = vec!["full".to_string(), "--live".into()];
+        args.extend(launch_args(&s));
+        let l = parse_launch(&args).unwrap();
+        assert_eq!((l.full, l.live), (true, true));
+        assert_eq!(l.settings, Some(s.clone()));
+        assert!(args.iter().map(|a| a.len() + 3).sum::<usize>() < 4000, "far within Windows' 32767");
+        // a few solids, some of them where the defaults have them
+        for n in 1..=5 {
+            let mut solids = default_solids()[..n].to_vec();
+            solids.rotate_left(n / 2);
+            let s = ScrSettings { solids, ..ScrSettings::default() };
+            assert_eq!(parse_launch(&launch_args(&s)).unwrap().settings.unwrap_or_default(), s, "{n}");
+        }
+        // nothing given: the saved settings; all at their defaults: no arguments
+        assert_eq!(parse_launch(&[]).unwrap(), Launch::default());
+        assert!(launch_args(&ScrSettings::default()).is_empty());
+        let a = |v: &[&str]| parse_launch(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&["/full"]).unwrap(), Launch { full: true, ..Launch::default() });
+        assert_eq!(a(&["--set", "layout=line", "--set", "layout=stack"]).unwrap().settings.unwrap().layout, Layout::Stack);
+        for bad in [&["--set"][..], &["--set", "layout"], &["--set", "nonsense=1"], &["--frobnicate"]] {
+            assert!(a(bad).is_err(), "{bad:?}");
+        }
+
+        // over input: every edit, in order, whole ones only
+        let other = ScrSettings { layout: Layout::Line, ..s.clone() };
+        let text = format!("{}\n\r\n{}\n\n{}", preview_text(&s), preview_text(&other), preview_text(&s));
+        let mut got = Vec::new();
+        read_edits(text.as_bytes(), |e| got.push(e));
+        assert_eq!(got, [s.clone(), other], "the last was cut short");
+        // junk, or without end: defaults, or given up on
+        let mut n = 0;
+        read_edits(&b"\xff\xfe=\x00\nlayout\n\n"[..], |e| {
+            n += 1;
+            assert_eq!(e, ScrSettings::default());
+        });
+        assert_eq!(n, 1);
+        read_edits(std::io::BufReader::new(std::io::repeat(b'x')), |_| panic!("no end"));
+        read_edits("a=b\n".repeat(100_000).as_bytes(), |_| panic!("too long"));
     }
 
     const WQHD: Display = Display { width: 2560, height: 1440, refresh: 144 };
