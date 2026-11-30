@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use platomon::collector::{gpu::GpuSampler, sensors::SensorSampler, system::SystemSampler};
+use platomon_driver::{gpu::GpuSampler, sensors::SensorSampler, system::SystemSampler};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PROBE_LIMIT: Duration = Duration::from_secs(60);

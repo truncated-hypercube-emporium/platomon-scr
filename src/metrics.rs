@@ -5,7 +5,7 @@
 //! [`MetricsState::tick`] every frame so the solids move smoothly in between.
 
 use crate::collector::{IoSample, RawMetrics};
-pub use platomon_driver::self_cpu_system_basis;
+pub use platomon_proto::metrics::self_cpu_system_basis;
 use crate::config::{Config, Weights};
 use crate::scene::sdf::SolidKind;
 
@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn sensors_and_cores_normalise() {
-        use crate::collector::sensors::SensorSample;
+        use crate::collector::SensorSample;
         assert_eq!(temp_level(30.0), 0.0);
         assert_eq!(temp_level(95.0), 1.0);
         assert!(approx(temp_level(62.5), 0.5));

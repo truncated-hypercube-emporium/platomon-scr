@@ -47,12 +47,13 @@ jobs:
         run: |
           cargo clippy --all-targets ${{ env.FLAGS }} -- -D warnings
           cargo clippy --all-targets ${{ env.FLAGS }} --features screensaver -- -D warnings
-      - name: Daemon protocol and fake daemon
+      - name: Daemon, service and protocol
         run: |
           cargo test -p platomon-proto -p platomon-driver -p platomon-fake-daemon -p platomond -p platomon-service
           cargo clippy --all-targets -p platomon-proto -p platomon-driver -p platomon-fake-daemon -p platomond -p platomon-service -- -D warnings
       - name: Smoke test (no terminal needed)
         run: |
+          cargo build --release -p platomond
           cargo run --release ${{ env.FLAGS }} -- --print-config
           cargo run --release ${{ env.FLAGS }} -- --config config.example.toml --snapshot 80x24
           cargo run --release ${{ env.FLAGS }} -- --list solids
@@ -73,6 +74,7 @@ jobs:
         run: |
           cargo build --release ${{ env.FLAGS }}
           cargo build --release ${{ env.FLAGS }} --features screensaver --bin platomon-scr --bin platomon-config
+          cargo build --release -p platomond -p platomon-service
           cp target/release/platomon-scr.exe target/release/platomon.scr
       - uses: actions/upload-artifact@v4
         if: matrix.features == 'default'
@@ -82,6 +84,8 @@ jobs:
             target/release/platomon.exe
             target/release/platomon.scr
             target/release/platomon-config.exe
+            target/release/platomond.exe
+            target/release/platomon-service.exe
 
   bench:
     name: bench (windows, compile + quick run)

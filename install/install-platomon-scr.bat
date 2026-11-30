@@ -1,8 +1,8 @@
 @echo off
 setlocal EnableExtensions
-rem Moves platomon.scr and platomon-config.exe (from this script's folder)
-rem into %SystemRoot%\System32 so platomon shows up in Screen Saver Settings,
-rem then adds Windows Defender exclusions for both installed files.
+rem Moves platomon.scr, platomon-config.exe and platomond.exe (from this
+rem script's folder) into %SystemRoot%\System32 so platomon shows up in Screen Saver Settings,
+rem then adds Windows Defender exclusions for the first two.
 
 set "SRC=%~dp0"
 set "DEST=%SystemRoot%\System32"
@@ -18,7 +18,7 @@ if errorlevel 1 (
 )
 
 set "FAIL=0"
-for %%F in (platomon.scr platomon-config.exe) do (
+for %%F in (platomon.scr platomon-config.exe platomond.exe) do (
     if exist "%SRC%%%F" (
         move /Y "%SRC%%%F" "%DEST%\" >nul && (
             echo Moved %%F to %SystemRoot%\System32

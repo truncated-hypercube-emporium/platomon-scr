@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = ["nvidia"]
+# (on Windows the metrics daemon has this feature of its own)
 nvidia = ["platomon-driver/nvidia"]
 # Windows screensaver (platomon.scr). Build it with scripts/build-scr.ps1.
 screensaver = []
@@ -39,12 +40,14 @@ crossterm = "0.29.0"
 dirs = "7.0.0"
 fastrand = "2.5.0"
 glam = "0.34.3"
-platomon-driver = { path = "daemon/driver" }
 platomon-proto = { path = "daemon/proto" }
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
-sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 toml = "1.2.1"
+
+# (systems without a metrics daemon yet: platomon samples in its own process)
+[target.'cfg(not(windows))'.dependencies]
+platomon-driver = { path = "daemon/driver" }
 
 [dev-dependencies]
 criterion = "0.8.2"

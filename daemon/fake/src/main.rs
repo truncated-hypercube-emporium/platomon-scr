@@ -31,8 +31,8 @@ mod fake {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant, SystemTime};
 
-    use platomon_proto::pipe::{Listener, serve};
-    use platomon_proto::{Catalog, DEFAULT_NAME, Device, Kind, Metric, Provider, Reading, Snapshot, Source};
+    use platomon_proto::pipe::{Listener, default_name, serve};
+    use platomon_proto::{Catalog, Device, Kind, Metric, Provider, Reading, Snapshot, Source};
 
     /// Samples a second.
     const HZ: f64 = 4.0;
@@ -134,7 +134,7 @@ mod fake {
     }
 
     pub fn run(args: Vec<String>) -> Result<(), String> {
-        let (mut name, mut play, mut fail) = (DEFAULT_NAME.to_string(), None, String::new());
+        let (mut name, mut play, mut fail) = (default_name(), None, String::new());
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             let mut value = || it.next().ok_or(format!("{a} needs a value"));

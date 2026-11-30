@@ -1347,6 +1347,7 @@ mod win {
                 ($pixels:expr) => {{
                     if cfg.show_stats {
                         let extra = if governor.level() > 0 { format!(" | q-{}", governor.level()) } else { String::new() };
+                        let extra = extra + collector.warning();
                         let line = ui::stats_line_fit(&metrics.readings(), fps.achieved_fps(), fps.target_fps(), &extra, screen.cols);
                         let mut chars: Vec<char> = line.chars().collect();
                         chars.resize(screen.cols, ' ');
@@ -1355,6 +1356,7 @@ mod win {
                     if debug_on {
                         let mut p = DebugPanel::new();
                         debug::program_rows(&mut p, started, full_frames);
+                        p.row("metrics", collector.source().unwrap_or_else(|e| e));
                         p.section("frame")
                             .row("run", match kind { Kind::Show => "screensaver, full screen", Kind::Window => "preview, in a window", Kind::Full => "preview, full screen" })
                             .row(

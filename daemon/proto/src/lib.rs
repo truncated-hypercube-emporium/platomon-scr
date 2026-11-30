@@ -8,8 +8,10 @@
 //! [`Metric::Unknown`].
 
 pub mod client;
+pub mod metrics;
 #[cfg(windows)]
 pub mod pipe;
+pub mod wire;
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};

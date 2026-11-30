@@ -9,7 +9,7 @@ use platomon::ascii::{self, Ramp, StatsLine};
 use platomon::aspect::{self, AspectMode, PRESETS};
 use platomon::clock::{self, FrameClock, SPIN_MARGIN};
 use platomon::color::{self, ColorBy, ColorMap, Gradient};
-use platomon::collector::{Collector, gpu::GpuSampler, system::SystemSampler};
+use platomon::collector::{Collector, wire::from_wire};
 use platomon::config::{Config, SlotSpec, split_assignment};
 use platomon::debug::{self, Avg, DebugPanel};
 use platomon::drive::Drives;
@@ -662,33 +662,25 @@ fn list(what: ListWhat) {
             println!("\nAlso: fill (default) or any W:H, e.g. --aspect 21:9");
         }
         ListWhat::Sensors => {
-            let mut sys = SystemSampler::new();
-            sys.sample(0.25); // prime counters
-            std::thread::sleep(Duration::from_millis(1000));
-            let m = sys.sample(1.0);
-            let mut gpu = GpuSampler::new();
-            let g = gpu.sample();
-            println!("GPU backend: {} ({})", gpu.backend_name(), g.map_or("n/a".into(), |g| format!("{:.0}%", g.util)));
-            println!("CPU: {}", m.cpu_total.map_or("n/a".into(), |c| format!("{c:.0}%")));
+            let (daemon, catalog, sample) = platomon::collector::probe().unwrap_or_else(|e| fail(format!("no metrics: {e}")));
+            let m = from_wire(&catalog, &sample.readings);
+            println!("From: {daemon}");
+            for s in &catalog.sources {
+                println!("  {}{}", s.name, if s.working { String::new() } else { format!(": {}", s.note) });
+            }
+            println!("\nCPU: {}", m.cpu_total.map_or("n/a".into(), |c| format!("{c:.0}%")));
             let cores: Vec<String> = m.cpu_cores.iter().map(|c| format!("{c:.0}")).collect();
             println!("Cores (use with cpu:N, or --split-cpu): {} [{}%]", cores.len(), cores.join(" "));
-            let mut sensors = platomon::collector::sensors::SensorSampler::new();
-            sensors.sample();
-            std::thread::sleep(Duration::from_millis(300));
-            let s = sensors.sample();
+            println!("GPU: {}", m.gpu_util.map_or("n/a".into(), |g| format!("{g:.0}%")));
+            let s = &m.sensors;
             let val = |v: Option<f32>, unit: &str, digits: usize| v.map_or("n/a".into(), |v| format!("{v:.digits$} {unit}"));
-            let g = g.unwrap_or(platomon::collector::gpu::GpuSample { util: 0.0, mem_util: None, temp: None, clock: None, clock_max: None });
-            println!("\nSensors ({}; GPU: {}):", sensors.sources(), gpu.backend_name());
-            println!("  cpu-temp {:>10}   gpu-temp {:>10}", val(s.cpu_temp, "\u{b0}C", 0), val(g.temp.or(s.gpu_temp), "\u{b0}C", 0));
-            println!(
-                "  cpu-freq {:>10}   gpu-freq {:>10}",
-                val(s.cpu_clock.or(m.sensors.cpu_clock), "MHz", 0),
-                val(g.clock.or(s.gpu_clock), "MHz", 0)
-            );
+            println!("\nSensors:");
+            println!("  cpu-temp {:>10}   gpu-temp {:>10}", val(s.cpu_temp, "\u{b0}C", 0), val(s.gpu_temp, "\u{b0}C", 0));
+            println!("  cpu-freq {:>10}   gpu-freq {:>10}", val(s.cpu_clock, "MHz", 0), val(s.gpu_clock, "MHz", 0));
             println!("  cpu-volt {:>10}   gpu-volt {:>10}", val(s.cpu_volt, "V", 3), val(s.gpu_volt, "V", 3));
             if cfg!(windows) && (s.cpu_volt.is_none() || s.cpu_temp.is_none()) {
-                println!("  (on Windows the CPU's voltage, and its temperature where there is no ACPI thermal zone,");
-                println!("   come from LibreHardwareMonitor or OpenHardwareMonitor while it runs)");
+                println!("  (on Windows the CPU's temperature and voltage come from platomon-service, or from");
+                println!("   LibreHardwareMonitor or OpenHardwareMonitor while it runs)");
             }
             println!("\nDisks (use with disk-dev:NAME):");
             if m.disks.is_empty() {
@@ -1151,6 +1143,7 @@ fn run(
         let tc = Instant::now();
         let stats_text = show_stats.then(|| {
             let extra = if governor.level() > 0 { format!(" | q-{}", governor.level()) } else { String::new() };
+            let extra = extra + collector.warning();
             ui::stats_line_fit(&metrics.readings(), fps.achieved_fps(), fps.target_fps(), &extra, cols as usize)
         });
         let stats = stats_text.as_deref().map(|text| StatsLine { text, row: area_h, width: cols as usize });
@@ -1188,6 +1181,7 @@ fn run(
             if show_debug {
                 let mut p = DebugPanel::new();
                 debug::program_rows(&mut p, started, frames);
+                p.row("metrics", collector.source().unwrap_or_else(|e| e));
                 p.section("frame")
                     .row(
                         "fps",

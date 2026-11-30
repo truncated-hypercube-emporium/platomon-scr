@@ -1,81 +1,90 @@
-//! Background collector thread. Polls the system at `poll_hz` and publishes
-//! the latest immutable [`RawMetrics`] snapshot. The readings are this
-//! machine's own, or (experimental) a metrics daemon's ([`remote`]).
+//! Background collector thread. Asks the metrics daemon at `poll_hz` (or, on
+//! systems without one yet, samples this machine itself) and publishes the
+//! latest immutable [`RawMetrics`] snapshot.
 
+#[cfg(not(windows))]
+mod local;
+#[cfg(windows)]
 mod remote;
 
-pub use platomon_driver::{IoSample, RawMetrics, gpu, sensors, system, wire};
-use platomon_driver::{MIN_INTERVAL, Sampler};
+pub use platomon_proto::metrics::{IoSample, RawMetrics, SensorSample};
+pub use platomon_proto::wire;
+use platomon_proto::{Catalog, Snapshot};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type Shared = Arc<Mutex<Option<RawMetrics>>>;
 type Stop = Arc<AtomicBool>;
-type Backend = Arc<Mutex<&'static str>>;
 
-/// Environment variable naming the metrics daemon to sample from, or
-/// [`DAEMON_AUTO`].
+/// Where the metrics come from, or why there are none.
+type Source = Arc<Mutex<Result<String, String>>>;
+
+/// Environment variable naming a metrics daemon to ask instead of the
+/// user's own.
 pub const DAEMON_VAR: &str = "PLATOMON_DAEMON";
-/// The user's own daemon, started (from platomon's folder) when needed.
-pub const DAEMON_AUTO: &str = "auto";
+
+/// Asking more often than this gives no new CPU readings.
+const MIN_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct Collector {
     shared: Shared,
-    stop: Arc<AtomicBool>,
+    stop: Stop,
     handle: Option<JoinHandle<()>>,
-    gpu_backend: Arc<Mutex<&'static str>>,
+    source: Source,
 }
 
 impl Collector {
-    /// Sample this machine, or the daemon [`DAEMON_VAR`] names.
+    /// Ask the user's own daemon, started (from platomon's folder) when
+    /// needed, or the one [`DAEMON_VAR`] names.
     pub fn spawn(poll_hz: f32) -> Self {
-        match std::env::var(DAEMON_VAR) {
-            #[cfg(windows)]
-            Ok(name) if name == DAEMON_AUTO => {
+        #[cfg(windows)]
+        return match named() {
+            Some(name) => Self::spawn_remote(&name, poll_hz),
+            None => {
                 let name = platomon_proto::pipe::default_name();
-                Self::start(poll_hz, move |s, stop, backend, interval| remote::run(s, stop, backend, interval, name, true))
+                Self::start(poll_hz, move |s, stop, source, interval| remote::run(s, stop, source, interval, name, true))
             }
-            Ok(name) if platomon_proto::valid_name(&name) => Self::spawn_remote(&name, poll_hz),
-            _ => Self::spawn_local(poll_hz),
-        }
+        };
+        #[cfg(not(windows))]
+        Self::start(poll_hz, local::run)
     }
 
-    /// Sample this machine.
-    pub fn spawn_local(poll_hz: f32) -> Self {
-        Self::start(poll_hz, run)
-    }
-
-    /// Sample the metrics daemon called `name`.
+    /// Ask the metrics daemon called `name`, if it is there.
+    #[cfg(windows)]
     pub fn spawn_remote(name: &str, poll_hz: f32) -> Self {
         let name = name.to_string();
-        Self::start(poll_hz, move |s, stop, backend, interval| remote::run(s, stop, backend, interval, name, false))
+        Self::start(poll_hz, move |s, stop, source, interval| remote::run(s, stop, source, interval, name, false))
     }
 
-    fn start(poll_hz: f32, run: impl FnOnce(Shared, Stop, Backend, Duration) + Send + 'static) -> Self {
-        let shared: Shared = Arc::new(Mutex::new(None));
-        let stop = Arc::new(AtomicBool::new(false));
-        let gpu_backend = Arc::new(Mutex::new("probing"));
-        let interval = Duration::from_secs_f32(1.0 / poll_hz.clamp(0.5, 20.0))
-            .max(MIN_INTERVAL);
+    fn start(poll_hz: f32, run: impl FnOnce(Shared, Stop, Source, Duration) + Send + 'static) -> Self {
+        let shared: Shared = Arc::default();
+        let stop: Stop = Arc::default();
+        let source: Source = Arc::new(Mutex::new(Ok("starting".into())));
+        let interval = Duration::from_secs_f32(1.0 / poll_hz.clamp(0.5, 20.0)).max(MIN_INTERVAL);
 
-        let (s, st, gb) = (shared.clone(), stop.clone(), gpu_backend.clone());
-        let handle = thread::Builder::new()
-            .name("platomon-collector".into())
-            .spawn(move || run(s, st, gb, interval))
-            .ok();
+        let (s, st, so) = (shared.clone(), stop.clone(), source.clone());
+        let handle =
+            thread::Builder::new().name("platomon-collector".into()).spawn(move || run(s, st, so, interval)).ok();
 
-        Self { shared, stop, handle, gpu_backend }
+        Self { shared, stop, handle, source }
     }
+
     /// Latest snapshot, if any has been published yet.
     pub fn latest(&self) -> Option<RawMetrics> {
         self.shared.lock().ok().and_then(|g| g.clone())
     }
 
-    pub fn gpu_backend(&self) -> &'static str {
-        self.gpu_backend.lock().map(|g| *g).unwrap_or("?")
+    /// Where the metrics come from, or why there are none.
+    pub fn source(&self) -> Result<String, String> {
+        self.source.lock().map_or_else(|_| Err("the collector stopped".into()), |s| s.clone())
+    }
+
+    /// For the stats bar: that there are no metrics (`""`: there are).
+    pub fn warning(&self) -> &'static str {
+        if self.source().is_err() { " | no metrics daemon" } else { "" }
     }
 }
 
@@ -89,31 +98,19 @@ impl Drop for Collector {
     }
 }
 
-fn run(shared: Shared, stop: Stop, gpu_backend: Backend, interval: Duration) {
-    let Some(mut sampler) = Sampler::new() else { return };
-    if let Ok(mut g) = gpu_backend.lock() {
-        *g = sampler.gpu_backend();
-    }
+#[cfg(windows)]
+fn named() -> Option<String> {
+    std::env::var(DAEMON_VAR).ok().filter(|n| platomon_proto::valid_name(n))
+}
 
-    let mut seq = 0u64;
-    let mut last = Instant::now();
-    thread::park_timeout(interval);
-
-    while !stop.load(Ordering::Relaxed) {
-        let start = Instant::now();
-        let elapsed = start.duration_since(last).as_secs_f64();
-        last = start;
-
-        let mut m = sampler.sample(elapsed);
-        seq += 1;
-        m.seq = seq;
-        if let Ok(mut g) = shared.lock() {
-            *g = Some(m);
-        }
-
-        let spent = start.elapsed();
-        if spent < interval {
-            thread::park_timeout(interval - spent);
-        }
-    }
+/// One look at everything there is, for `--list sensors`: the daemon's name,
+/// its devices and sources, and a sample.
+pub fn probe() -> Result<(String, Catalog, Snapshot), String> {
+    #[cfg(windows)]
+    return match named() {
+        Some(name) => remote::probe(&name, false),
+        None => remote::probe(&platomon_proto::pipe::default_name(), true),
+    };
+    #[cfg(not(windows))]
+    local::probe()
 }

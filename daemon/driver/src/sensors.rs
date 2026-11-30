@@ -14,42 +14,7 @@
 //! The GPU's own backend (NVML) fills in what is missing here. Anything
 //! unavailable is `None`; nothing here may panic the collector.
 
-/// One reading of every sensor.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SensorSample {
-    /// °C
-    pub cpu_temp: Option<f32>,
-    /// MHz
-    pub cpu_clock: Option<f32>,
-    /// The CPU's nominal clock, MHz (boost goes past it).
-    pub cpu_clock_base: Option<f32>,
-    /// Core voltage, V.
-    pub cpu_volt: Option<f32>,
-    /// °C
-    pub gpu_temp: Option<f32>,
-    /// Core clock, MHz.
-    pub gpu_clock: Option<f32>,
-    /// The highest core clock the GPU reports it can reach, MHz.
-    pub gpu_clock_max: Option<f32>,
-    /// Core voltage, V.
-    pub gpu_volt: Option<f32>,
-}
-
-impl SensorSample {
-    /// Fill every field `self` lacks from `other`.
-    pub fn or(self, other: SensorSample) -> SensorSample {
-        SensorSample {
-            cpu_temp: self.cpu_temp.or(other.cpu_temp),
-            cpu_clock: self.cpu_clock.or(other.cpu_clock),
-            cpu_clock_base: self.cpu_clock_base.or(other.cpu_clock_base),
-            cpu_volt: self.cpu_volt.or(other.cpu_volt),
-            gpu_temp: self.gpu_temp.or(other.gpu_temp),
-            gpu_clock: self.gpu_clock.or(other.gpu_clock),
-            gpu_clock_max: self.gpu_clock_max.or(other.gpu_clock_max),
-            gpu_volt: self.gpu_volt.or(other.gpu_volt),
-        }
-    }
-}
+pub use platomon_proto::metrics::SensorSample;
 
 fn temp_ok(c: f32) -> Option<f32> {
     (c.is_finite() && (-20.0..150.0).contains(&c)).then_some(c)

@@ -1,80 +1,20 @@
 //! platomon's readings of this machine: CPU, memory, disks, network, GPU and
 //! sensors, from whatever the operating system and the GPU's driver give a
-//! normal user. The metrics daemon answers from it; until it is the only
-//! source, platomon can sample in its own process too.
+//! normal user. The metrics daemon answers from it; on systems that have no
+//! daemon yet, platomon samples with it in its own process.
 
 pub mod gpu;
 pub mod sensors;
 pub mod system;
-pub mod wire;
+
+pub use platomon_proto::metrics::{IoSample, RawMetrics, self_cpu_system_basis};
+pub use platomon_proto::wire;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 /// Sampling more often than this gives no new CPU readings.
 pub const MIN_INTERVAL: Duration = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
-/// Throughput of one disk or network adapter, bytes/s.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct IoSample {
-    /// Adapter name, or disk name.
-    pub name: String,
-    /// Alternative name accepted for selection (a disk's mount point).
-    pub alt: Option<String>,
-    /// read / rx
-    pub a_bps: f64,
-    /// write / tx
-    pub b_bps: f64,
-}
-
-impl IoSample {
-    /// Case-insensitive match on name or alt, ignoring trailing path separators.
-    pub fn matches(&self, want: &str) -> bool {
-        let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
-        let w = norm(want);
-        !w.is_empty() && (norm(&self.name) == w || self.alt.as_deref().is_some_and(|a| norm(a) == w))
-    }
-}
-
-/// One raw sample. `None` means "this platform / machine can't provide it".
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RawMetrics {
-    /// Increments with every published sample.
-    pub seq: u64,
-    /// Seconds since the previous sample.
-    pub elapsed: f64,
-    /// System-wide CPU utilisation, 0..=100.
-    pub cpu_total: Option<f32>,
-    /// This process's CPU utilisation on the same system-wide 0..=100 basis.
-    pub cpu_self: Option<f32>,
-    pub mem_used: Option<u64>,
-    pub mem_total: Option<u64>,
-    pub disk_read_bps: Option<f64>,
-    pub disk_write_bps: Option<f64>,
-    pub net_rx_bps: Option<f64>,
-    pub net_tx_bps: Option<f64>,
-    /// 0..=100
-    pub gpu_util: Option<f32>,
-    /// 0..=100
-    pub gpu_mem_util: Option<f32>,
-    /// Each logical core's utilisation, 0..=100 (empty when unavailable).
-    pub cpu_cores: Vec<f32>,
-    /// Temperatures, clocks and voltages.
-    pub sensors: sensors::SensorSample,
-    /// Per disk (empty when unavailable).
-    pub disks: Vec<IoSample>,
-    /// Per network adapter, loopback excluded (empty when unavailable).
-    pub nics: Vec<IoSample>,
-}
-
-/// sysinfo reports a process's CPU as % of one core; convert to the
-/// system-wide 0..=100 basis used by global CPU usage.
-pub fn self_cpu_system_basis(process_pct: f32, ncpus: usize) -> f32 {
-    if !process_pct.is_finite() {
-        return 0.0;
-    }
-    (process_pct / ncpus.max(1) as f32).clamp(0.0, 100.0)
-}
-
 /// Every source, sampled together.
 pub struct Sampler {
     sys: system::SystemSampler,

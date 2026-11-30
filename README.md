@@ -430,11 +430,12 @@ voltages depend on what the machine reports:
 | GPU temperature, clock | NVIDIA: NVML. AMD: the driver's ADL (Overdrive 8 on Navi and later, 5/6 on older GCN such as the HD 7000s). Else the hardware monitor | `amdgpu` hwmon |
 | GPU voltage | AMD: ADL. Else the hardware monitor (NVIDIA reports none) | `amdgpu` hwmon |
 
-**Metrics daemon (experimental, Windows).** platomon can read its metrics from a separate process
-over a local pipe instead: `platomond`, which samples as your user, only while asked, and exits a
-minute after the last request. Set `PLATOMON_DAEMON=auto` before starting platomon to have it start
-the `platomond.exe` in its own folder when needed, or set it to the name of a daemon that is
-running. `platomond --once` prints one sample. While there is no daemon every reading is `n/a`.
+**Metrics daemon (Windows).** platomon reads its metrics from a separate process over a local pipe:
+`platomond`, which samples as your user, only while asked, and exits a minute after the last
+request. platomon starts the `platomond.exe` in its own folder when needed, so keep the two
+together; without it every reading is `n/a` and the stats bar says *no metrics daemon*.
+`platomond --once` prints one sample. Set `PLATOMON_DAEMON` to ask another daemon by name.
+(On other systems platomon still samples in its own process.)
 
 The CPU's own temperature and its core voltage need the sensor service, `platomon-service` (Intel
 CPUs so far). It reads them through the [PawnIO](https://pawnio.eu) driver, which opens only for
@@ -453,8 +454,7 @@ locked one alone. `platomon-service status` shows what it reads; `platomon-servi
 removes it.
 
 The readings are in `daemon/driver`, the protocol in `daemon/proto`. `daemon/fake` plays waves or a
-recording for testing (`platomon-fake-daemon --name NAME`), and the `compare_daemon` example shows
-a daemon beside the built-in collector.
+recording for testing (`platomon-fake-daemon --name NAME`).
 
 `platomon --list sensors` prints what this machine gives. When a metric is unavailable on a
 particular machine, its solid sits at minimum scale with idle spin and the stats bar shows `n/a`.
@@ -665,17 +665,19 @@ At that resolution expect the adaptive quality to drop to `q-1`/`q-2` and tens o
 
 ## Windows screensaver
 
-**Download:** `platomon.scr` and `platomon-config.exe` are attached to the
+**Download:** `platomon.scr` and `platomon-config.exe` of version 1.4 (from before the metrics
+daemon) are attached to the
 [v1.4 release](https://github.com/truncated-hypercube-emporium/platomon-scr/releases/tag/v1.4)
 (64-bit Windows 10/11, no installer, no dependencies). To build them yourself,
-`scripts\build-scr.ps1` writes both to `dist\`.
+`scripts\build-scr.ps1` writes them, `platomond.exe` and `platomon-service.exe` to `dist\`.
 
-To install, copy both files to `C:\Windows\System32` (administrator rights needed), or right-click
-`platomon.scr` › Install, then choose **platomon** in Settings › Personalization › Lock screen ›
+To install, copy `platomon.scr`, `platomon-config.exe` and `platomond.exe` to
+`C:\Windows\System32` (administrator rights needed), or keep them together in a folder of their own
+and right-click `platomon.scr` › Install, then choose **platomon** in Settings › Personalization › Lock screen ›
 Screen saver. `platomon-config.exe` opens the same settings dialog as the Settings… button there.
-The `install` folder has both files and `install-platomon-scr.bat`, which moves them there (asking for
-administrator rights) and then adds Windows Defender exclusions for both installed files (remove them
-later in Windows Security › Virus & threat protection › Exclusions).
+The `install` folder has the three files and `install-platomon-scr.bat`, which moves them there
+(asking for administrator rights) and then adds Windows Defender exclusions for the screensaver and
+the settings utility, not the daemon (remove them later in Windows Security › Virus & threat protection › Exclusions).
 
 **New in 1.4:**
 

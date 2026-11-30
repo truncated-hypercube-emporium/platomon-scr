@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use platomon_proto::{Catalog, Device, Kind, Metric, Reading};
+use crate::{Catalog, Device, Kind, Metric, Reading};
 
-use super::{IoSample, RawMetrics};
+use crate::metrics::{IoSample, RawMetrics};
 
 /// More logical processors, disks or adapters than this are not believed.
 const MAX_DEVICES: usize = 1024;
@@ -145,7 +145,7 @@ pub fn from_wire(c: &Catalog, readings: &[Reading]) -> RawMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sensors::SensorSample;
+    use crate::metrics::SensorSample;
 
     fn full() -> RawMetrics {
         let io = |name: &str, alt: Option<&str>, a, b| IoSample { name: name.into(), alt: alt.map(Into::into), a_bps: a, b_bps: b };

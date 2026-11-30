@@ -1,6 +1,5 @@
-//! Sampling from a metrics daemon (`PLATOMON_DAEMON` names it) instead of
-//! from this machine's own counters. What the daemon can't answer is not
-//! available; while there is no daemon, nothing is.
+//! Sampling from the metrics daemon. What it can't answer is not available;
+//! while there is no daemon, nothing is.
 
 use std::io;
 use std::sync::atomic::Ordering;
@@ -8,12 +7,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use platomon_proto::client::Client;
+use platomon_proto::metrics::self_cpu_system_basis;
 use platomon_proto::{Catalog, Snapshot};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use super::wire::from_wire;
-use super::{Backend, RawMetrics, Shared, Stop};
-use crate::metrics::self_cpu_system_basis;
+use super::{RawMetrics, Shared, Source, Stop};
 
 /// Every answer within this (platomon waits no longer to close, either).
 const LIMIT: Duration = Duration::from_millis(500);
@@ -27,15 +25,22 @@ const RELAUNCH: Duration = Duration::from_secs(10);
 
 /// Start the user's daemon: the one in platomon's own folder, no other. It
 /// outlives platomon and exits by itself when nobody asks any more.
-#[cfg(windows)]
-fn start_daemon(name: &str) -> bool {
+fn start_daemon(name: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Some(exe) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("platomond.exe"))).filter(|e| e.is_file()) else {
-        return false;
-    };
+    const INHERIT: u32 = 1;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("platomond.exe");
+    if !exe.is_file() {
+        return Err("platomond.exe is missing (it belongs beside this program)".into());
+    }
     let dir = exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    // whoever reads our output must not wait for the daemon to end too
+    for which in [-10i32, -11, -12] {
+        // SAFETY: our own standard handles, if any; only whether children
+        // get them changes.
+        unsafe { SetHandleInformation(GetStdHandle(which as u32), INHERIT, 0) };
+    }
     Command::new(exe)
         .args(["--name", name])
         .current_dir(dir)
@@ -44,36 +49,65 @@ fn start_daemon(name: &str) -> bool {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .is_ok()
+        .map(drop)
+        .map_err(|e| format!("can't start platomond.exe: {e}"))
+}
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
 }
 
-#[cfg(not(windows))]
-fn start_daemon(_: &str) -> bool {
-    false
+impl FileTime {
+    /// In units of 100 ns.
+    fn ticks(&self) -> u64 {
+        u64::from(self.high) << 32 | u64::from(self.low)
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetProcessTimes(h: isize, made: *mut FileTime, ended: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    fn GetStdHandle(which: u32) -> isize;
+    fn SetHandleInformation(h: isize, mask: u32, flags: u32) -> i32;
 }
 
 /// This process's own CPU use (the daemon can't tell which one asks).
 struct SelfCpu {
-    sys: Option<System>,
-    pid: Option<Pid>,
     ncpus: usize,
+    last: Option<(Instant, u64)>,
 }
 
 impl SelfCpu {
     fn new() -> Self {
-        let mut me = Self {
-            sys: System::new().ok(),
-            pid: sysinfo::get_current_pid().ok(),
-            ncpus: thread::available_parallelism().map_or(1, |n| n.get()),
-        };
+        let mut me = Self { ncpus: thread::available_parallelism().map_or(1, |n| n.get()), last: None };
         me.sample();
         me
     }
 
+    /// Its share of the whole CPU since the last sample, 0..=100.
     fn sample(&mut self) -> Option<f32> {
-        let (sys, pid) = (self.sys.as_mut()?, self.pid?);
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing().with_cpu());
-        sys.process(pid).map(|p| self_cpu_system_basis(p.cpu_usage(), self.ncpus))
+        let (mut made, mut ended, mut kernel, mut user) = Default::default();
+        // SAFETY: our own process; valid out pointers.
+        if unsafe { GetProcessTimes(GetCurrentProcess(), &mut made, &mut ended, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let now = (Instant::now(), kernel.ticks() + user.ticks());
+        let before = self.last.replace(now)?;
+        let elapsed = (now.0 - before.0).as_secs_f64();
+        let used = now.1.saturating_sub(before.1) as f64 * 1e-7;
+        (elapsed > 1e-3).then(|| self_cpu_system_basis((100.0 * used / elapsed) as f32, self.ncpus))
+    }
+}
+/// Why the daemon can't be asked, for people.
+fn trouble(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::NotFound => "the metrics daemon is not running".into(),
+        io::ErrorKind::TimedOut => "the metrics daemon doesn't answer".into(),
+        io::ErrorKind::UnexpectedEof => "the metrics daemon ended".into(),
+        _ => format!("the metrics daemon: {e}"),
     }
 }
 
@@ -98,7 +132,35 @@ impl Link {
     }
 }
 
-pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Duration, name: String, launch: bool) {
+/// [`super::probe`]: wait until the daemon has sampled, and its sensors are
+/// up (or it says why not).
+pub(super) fn probe(name: &str, launch: bool) -> Result<(String, Catalog, Snapshot), String> {
+    let until = Instant::now() + Duration::from_secs(8);
+    let mut started = false;
+    let mut link = loop {
+        match Link::open(name) {
+            Ok(l) => break l,
+            Err(e) if launch && !started && e.kind() == io::ErrorKind::NotFound => {
+                start_daemon(name)?;
+                started = true;
+            }
+            Err(e) if !started || Instant::now() >= until => return Err(trouble(&e)),
+            Err(_) => thread::sleep(Duration::from_millis(200)),
+        }
+    };
+    let settled = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = link.client.sample().map_err(|e| trouble(&e))?;
+        let c = link.client.catalog().map_err(|e| trouble(&e))?;
+        let pending = c.sources.is_empty() || c.sources.iter().any(|x| !x.working && (x.note.contains("starting") || x.note.contains("not asked")));
+        if (s.seq >= 3 && !s.readings.is_empty() && !pending) || Instant::now() >= settled {
+            return Ok((link.client.daemon, c, s));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub(super) fn run(shared: Shared, stop: Stop, source: Source, interval: Duration, name: String, launch: bool) {
     let mut own = SelfCpu::new();
     let mut link: Option<Link> = None;
     let mut retry = Instant::now();
@@ -113,6 +175,7 @@ pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Durati
         let start = Instant::now();
         if link.is_none() && start >= retry {
             let opened = Link::open(&name);
+            let mut trouble = opened.as_ref().err().map(trouble);
             retry = Instant::now() + RETRY;
             // no daemon there: start one, and look again soon
             if launch
@@ -120,13 +183,26 @@ pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Durati
                 && launched.is_none_or(|t| t.elapsed() >= RELAUNCH)
             {
                 launched = Some(Instant::now());
-                if start_daemon(&name) {
-                    retry = Instant::now() + Duration::from_millis(300);
+                match start_daemon(&name) {
+                    Ok(()) => {
+                        retry = Instant::now() + Duration::from_millis(300);
+                        trouble = None;
+                    }
+                    Err(e) => trouble = Some(e),
                 }
             }
+            // (why it is missing stays the reason while it is)
+            let missing = launch && launched.is_some() && std::env::current_exe().is_ok_and(|e| !e.with_file_name("platomond.exe").is_file());
+            if missing && opened.is_err() {
+                trouble = Some("platomond.exe is missing (it belongs beside this program)".into());
+            }
             link = opened.ok();
-            if let Ok(mut b) = backend.lock() {
-                *b = if link.is_some() { "daemon" } else { "no daemon" };
+            if let Ok(mut s) = source.lock() {
+                *s = match (&link, trouble) {
+                    (Some(l), _) => Ok(l.client.daemon.clone()),
+                    (None, None) => Ok("starting the metrics daemon".into()),
+                    (None, Some(e)) => Err(e),
+                };
             }
         }
         let got = link.as_mut().map(|l| l.sample().map(|s| (l.client.instance, s)));
@@ -146,9 +222,12 @@ pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Durati
             }
             Some(Ok(_)) => {}
             // out of step or gone: start over, soon
-            Some(Err(_)) => {
+            Some(Err(e)) => {
                 link = None;
                 retry = Instant::now() + RETRY;
+                if let Ok(mut s) = source.lock() {
+                    *s = Err(trouble(&e));
+                }
             }
             None => {}
         }
@@ -170,7 +249,7 @@ pub(super) fn run(shared: Shared, stop: Stop, backend: Backend, interval: Durati
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::super::{Collector, wire::to_wire};
     use super::*;
@@ -218,6 +297,8 @@ mod tests {
         // no daemon: nothing available, but samples keep the solids informed
         wait("an empty sample", Duration::from_secs(5), || c.latest().is_some());
         assert_eq!(c.latest().unwrap().cpu_total, None);
+        assert_eq!(c.source(), Err("the metrics daemon is not running".to_string()));
+        assert!(!c.warning().is_empty());
 
         // one comes
         let raw = RawMetrics { cpu_total: Some(42.0), gpu_util: Some(7.0), ..RawMetrics::default() };
@@ -226,7 +307,8 @@ mod tests {
         let (p2, stop) = (p.clone(), Arc::new(AtomicBool::new(false)));
         thread::spawn(move || serve(l, p2, stop));
         wait("the daemon's reading", Duration::from_secs(6), || c.latest().unwrap().cpu_total == Some(42.0));
-        assert_eq!(c.gpu_backend(), "daemon");
+        assert_eq!(c.source(), Ok("test".to_string()));
+        assert_eq!(c.warning(), "");
         let m = c.latest().unwrap();
         assert!(m.cpu_self.is_some() && m.gpu_util == Some(7.0));
         wait("more samples", Duration::from_secs(3), || c.latest().unwrap().seq > m.seq + 2);
@@ -240,6 +322,26 @@ mod tests {
         let start = Instant::now();
         drop(c);
         assert!(start.elapsed() < Duration::from_secs(2), "closes promptly");
+    }
+
+    #[test]
+    fn its_own_cpu_use_is_a_share_of_the_whole() {
+        let mut own = SelfCpu::new();
+        let start = Instant::now();
+        let mut x = 1.0f64;
+        while start.elapsed() < Duration::from_millis(300) {
+            x = std::hint::black_box(x * 1.000_001);
+        }
+        let used = own.sample().unwrap();
+        // (one thread busy at least; other tests may run beside it)
+        let one = 100.0 / own.ncpus as f32;
+        assert!(used > 0.4 * one && used <= 100.0, "{used}% of {} CPUs", own.ncpus);
+    }
+
+    #[test]
+    fn a_daemon_that_isnt_there_says_so() {
+        let e = probe(&format!("platomon-test-absent-{}", std::process::id()), false);
+        assert_eq!(e.err().unwrap(), "the metrics daemon is not running");
     }
 
     #[test]
