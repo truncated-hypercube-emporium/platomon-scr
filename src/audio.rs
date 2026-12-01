@@ -546,6 +546,11 @@ mod win {
                     if get(self.capture.0, &mut data, &mut frames, &mut flags, std::ptr::null_mut(), std::ptr::null_mut()) < 0 {
                         return Err(());
                     }
+                    if frames == 0 {
+                        // (nothing after all, AUDCLNT_S_BUFFER_EMPTY: nothing
+                        // to release, and asking again at once could go on)
+                        return Ok(());
+                    }
                     let (n, ch) = (frames as usize, self.channels);
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
                         (0..n).for_each(|_| push(0.0));

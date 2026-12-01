@@ -26,6 +26,17 @@ type Source = Arc<Mutex<Result<String, String>>>;
 /// user's own.
 pub const DAEMON_VAR: &str = "PLATOMON_DAEMON";
 
+#[cfg(windows)]
+static ENDS_WITH_US: AtomicBool = AtomicBool::new(false);
+
+/// A daemon started from now on ends with this process. For a screensaver:
+/// Windows waits for the processes it started too before it gives the desktop
+/// back.
+#[cfg(windows)]
+pub fn end_daemon_with_us() {
+    ENDS_WITH_US.store(true, Ordering::Relaxed);
+}
+
 /// Asking more often than this gives no new CPU readings.
 const MIN_INTERVAL: Duration = Duration::from_millis(200);
 

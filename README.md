@@ -442,7 +442,8 @@ like that its reading becomes `n/a` until it is used again.
 
 **Metrics daemon (Windows).** platomon reads its metrics from a separate process over a local pipe:
 `platomond`, which samples as your user, only while asked, and exits a minute after the last
-request. platomon starts the `platomond.exe` in its own folder when needed, so keep the two
+request (one the screensaver started ends with it: Windows waits for it before giving the desktop
+back). platomon starts the `platomond.exe` in its own folder when needed, so keep the two
 together; without it every reading is `n/a` and the stats bar says *no metrics daemon*.
 `platomond --once` prints one sample. Set `PLATOMON_DAEMON` to ask another daemon by name.
 (On other systems platomon still samples in its own process.)
@@ -995,6 +996,11 @@ Text is drawn from glyph images rendered once with GDI (ClearType) and tinted pe
 straight into the back buffer, skipping cells that did not change; only the changed rows are copied
 to the screen. Frame counts and per-stage timings of the last run are written to
 `%LOCALAPPDATA%\platomon\screensaver\last-run-frames.txt`.
+
+The window belongs to a thread of its own that draws nothing, so it answers however long a frame
+takes (on a busy machine, or with a stuck graphics or sound driver) and goes away at once on a key,
+click or mouse movement. If the rest hasn't ended 3 seconds later the process is ended, and
+`last-stuck.txt` beside that file says what it was doing.
 
 **Colour palettes.** Colour uses a fixed palette of 16 (default), 32, 64 or 128 colours sampled
 from the gradient (*Palette size*, always applied). Besides brightness and load, the solids can be

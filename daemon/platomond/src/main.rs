@@ -2,12 +2,13 @@
 //! rights):
 //!
 //! ```text
-//! platomond [--name NAME] [--hz RATE] [--idle SECONDS]
+//! platomond [--name NAME] [--hz RATE] [--idle SECONDS] [--with PID]
 //! platomond --once
 //! ```
 //!
 //! It samples only while someone asks, and exits after `--idle` seconds
-//! (60; 0 = never) without a request. `--once` prints one sample and exits.
+//! (60; 0 = never) without a request, or with process `PID`. `--once` prints
+//! one sample and exits.
 //!
 //! The CPU's temperature and voltage come from the sensor service, if that
 //! is installed (`service.rs`).
@@ -209,8 +210,30 @@ mod daemon {
         Ok(())
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+        fn CloseHandle(h: isize) -> i32;
+        fn GetCurrentProcess() -> isize;
+        fn TerminateProcess(h: isize, code: u32) -> i32;
+    }
+
+    /// Wait until process `pid` is gone (it may be already).
+    fn wait_for_end(pid: u32) {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        // SAFETY: a handle to wait on, closed once.
+        unsafe {
+            let h = OpenProcess(SYNCHRONIZE, 0, pid);
+            if h != 0 {
+                WaitForSingleObject(h, u32::MAX);
+                CloseHandle(h);
+            }
+        }
+    }
+
     pub fn main(args: Vec<String>) -> Result<(), String> {
-        let (mut name, mut hz, mut idle) = (default_name(), 4.0f32, 60u64);
+        let (mut name, mut hz, mut idle, mut with) = (default_name(), 4.0f32, 60u64, None::<u32>);
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -220,8 +243,18 @@ mod daemon {
                 "--name" => name = value()?,
                 "--hz" => hz = value().and_then(|v| v.parse().map_err(|_| bad(&v)))?,
                 "--idle" => idle = value().and_then(|v| v.parse().map_err(|_| bad(&v)))?,
-                _ => return Err(format!("unknown argument '{a}' (--once, --name, --hz, --idle)")),
+                "--with" => with = Some(value().and_then(|v| v.parse().map_err(|_| bad(&v)))?),
+                _ => return Err(format!("unknown argument '{a}' (--once, --name, --hz, --idle, --with)")),
             }
+        }
+        if let Some(pid) = with {
+            std::thread::spawn(move || {
+                wait_for_end(pid);
+                // (at once: whoever waits for us shouldn't wait for a
+                // driver's library to unload)
+                // SAFETY: our own process.
+                unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+            });
         }
         let hz = if hz.is_finite() { hz.clamp(0.5, 20.0) } else { 4.0 };
         let interval = Duration::from_secs_f32(1.0 / hz).max(MIN_INTERVAL);
@@ -272,6 +305,22 @@ mod daemon {
                 b.0[4..].to_vec()
             };
             answer(s, &bytes).body
+        }
+
+        #[test]
+        fn it_notices_a_process_ending() {
+            let mut child = std::process::Command::new("ping").args(["-n", "3", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let pid = child.id();
+            let start = Instant::now();
+            wait_for_end(pid);
+            let took = start.elapsed();
+            assert!(took > Duration::from_millis(500) && took < Duration::from_secs(10), "{took:?}");
+            child.wait().unwrap();
+            drop(child);
+            // long gone: no waiting
+            let start = Instant::now();
+            wait_for_end(u32::MAX - 3);
+            assert!(start.elapsed() < Duration::from_secs(1));
         }
 
         #[test]

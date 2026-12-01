@@ -24,7 +24,8 @@ const STALE: Duration = Duration::from_secs(5);
 const RELAUNCH: Duration = Duration::from_secs(10);
 
 /// Start the user's daemon: the one in platomon's own folder, no other. It
-/// outlives platomon and exits by itself when nobody asks any more.
+/// outlives platomon and exits by itself when nobody asks any more; but ends
+/// with a screensaver ([`super::end_daemon_with_us`]).
 fn start_daemon(name: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -41,8 +42,12 @@ fn start_daemon(name: &str) -> Result<(), String> {
         // get them changes.
         unsafe { SetHandleInformation(GetStdHandle(which as u32), INHERIT, 0) };
     }
-    Command::new(exe)
-        .args(["--name", name])
+    let mut daemon = Command::new(exe);
+    daemon.args(["--name", name]);
+    if super::ENDS_WITH_US.load(Ordering::Relaxed) {
+        daemon.args(["--with", &std::process::id().to_string()]);
+    }
+    daemon
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

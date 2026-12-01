@@ -161,6 +161,10 @@ mod win {
             param: *const std::ffi::c_void,
         ) -> HWND;
         fn DestroyWindow(h: HWND) -> i32;
+        fn ShowWindow(h: HWND, how: i32) -> i32;
+        fn PostMessageW(h: HWND, msg: u32, w: usize, l: isize) -> i32;
+        fn PostQuitMessage(code: i32);
+        fn MsgWaitForMultipleObjects(n: u32, handles: *const isize, all: i32, ms: u32, wake: u32) -> u32;
         fn DefWindowProcW(h: HWND, msg: u32, w: usize, l: isize) -> isize;
         fn PeekMessageW(msg: *mut MSG, h: HWND, min: u32, max: u32, remove: u32) -> i32;
         fn TranslateMessage(msg: *const MSG) -> i32;
@@ -227,6 +231,10 @@ mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> isize;
+        fn GetCurrentProcess() -> isize;
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        fn TerminateProcess(process: isize, code: u32) -> i32;
     }
 
     const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
@@ -263,7 +271,20 @@ mod win {
     const WM_RBUTTONDOWN: u32 = 0x0204;
     const WM_MBUTTONDOWN: u32 = 0x0207;
     const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_QUIT: u32 = 0x0012;
+    /// Ours: destroy the window (only the thread that made it can).
+    const WM_END: u32 = 0x8000;
+    const SW_HIDE: i32 = 0;
+    const QS_ALLINPUT: u32 = 0x04FF;
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
+    /// The window thread looks at the mouse at least this often.
+    const WATCH: Duration = Duration::from_millis(20);
+    /// Once told to end, the rest of the program has this long to finish
+    /// (the window is gone by then); after it the process is ended as it is.
+    const LEAVE: Duration = Duration::from_secs(3);
+    /// Of which this long to note down what it was stuck in.
+    const NOTE: Duration = Duration::from_millis(500);
     /// Default text colour (monochrome, and uncoloured cells): light grey.
     const FOREGROUND: u32 = 0xCC_CC_CC;
     /// Pointer travel (pixels) that ends the screensaver.
@@ -281,6 +302,24 @@ mod win {
     static DEBUG: AtomicBool = AtomicBool::new(false);
     /// The running [`Kind`], for the window procedure.
     static KIND: AtomicU8 = AtomicU8::new(0);
+    /// What the drawing thread is doing ([`STAGES`]), in case it is stuck.
+    static STAGE: AtomicU8 = AtomicU8::new(0);
+
+    /// What [`STAGE`] counts.
+    const STAGES: [&str; 7] =
+        ["starting", "between frames", "drawing a frame", "showing a frame", "closing the sound meter", "closing the metrics collector", "closing the renderer"];
+
+    fn stage(k: u8) {
+        STAGE.store(k, Ordering::Relaxed);
+    }
+
+    /// End the process here and now: nothing is waited for (what it had open
+    /// Windows closes).
+    fn leave() -> ! {
+        // SAFETY: our own process.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        std::process::abort();
+    }
 
     /// What this run is: the screensaver itself, or the settings dialog's
     /// preview in a window or full screen.
@@ -364,6 +403,14 @@ mod win {
                 0
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_CLOSE => quit(),
+            WM_END => {
+                // SAFETY: our own window, on its thread.
+                unsafe {
+                    DestroyWindow(h);
+                    PostQuitMessage(0);
+                }
+                0
+            }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if kind != Kind::Full => quit(),
             WM_MOUSEWHEEL if kind == Kind::Show => quit(),
             // the full-screen preview ignores the mouse
@@ -592,64 +639,18 @@ mod win {
         /// [`Kind::Window`]) a captioned window with a `d`-sized client
         /// area, centred on the primary display.
         fn new(d: &Display, font_px: i16, kind: Kind) -> Result<Self, String> {
-            // SAFETY: valid parameters for each call; strings outlive them;
-            // every handle created here is released in Drop.
+            let (w, h) = (d.width as i32, d.height as i32);
+            let hwnd = open_window(w, h, kind)?;
+            // SAFETY: valid parameters for each call; every handle created
+            // here is released in Drop.
             unsafe {
-                let instance = GetModuleHandleW(std::ptr::null());
-                let class = wide("platomon-screensaver");
-                let windowed = kind == Kind::Window;
-                let wc = WNDCLASSEXW {
-                    cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: 0,
-                    wnd_proc: wndproc,
-                    cls_extra: 0,
-                    wnd_extra: 0,
-                    instance,
-                    icon: 0,
-                    cursor: if windowed { LoadCursorW(0, IDC_ARROW as *const u16) } else { 0 },
-                    background: GetStockObject(BLACK_BRUSH),
-                    menu_name: std::ptr::null(),
-                    class_name: class.as_ptr(),
-                    icon_small: 0,
-                };
-                RegisterClassExW(&wc);
-                let (w, h) = (d.width as i32, d.height as i32);
-                let (ex, style, title, (x, y, ow, oh)) = if windowed {
-                    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
-                    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-                    AdjustWindowRectEx(&mut r, style, 0, 0);
-                    let (ow, oh) = (r.right - r.left, r.bottom - r.top);
-                    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-                    (0, style, "platomon preview (click to close)", (((sw - ow) / 2).max(0), ((sh - oh) / 2).max(0), ow, oh))
-                } else {
-                    (WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP | WS_VISIBLE, "platomon", (0, 0, w, h))
-                };
-                let hwnd = CreateWindowExW(
-                    ex,
-                    class.as_ptr(),
-                    wide(title).as_ptr(),
-                    style,
-                    x,
-                    y,
-                    ow,
-                    oh,
-                    0,
-                    0,
-                    instance,
-                    std::ptr::null(),
-                );
-                if hwnd == 0 {
-                    return Err("cannot create the screensaver window".into());
-                }
-                SetForegroundWindow(hwnd);
-
                 let dc = GetDC(hwnd);
                 let mem = CreateCompatibleDC(dc);
                 let (bitmap, bits) = dib(dc, w, h);
                 ReleaseDC(hwnd, dc);
                 if bits.is_null() {
                     DeleteDC(mem);
-                    DestroyWindow(hwnd);
+                    PostMessageW(hwnd, WM_END, 0, 0);
                     return Err("cannot create the screen buffer".into());
                 }
                 SelectObject(mem, bitmap);
@@ -937,17 +938,6 @@ mod win {
             self.spans.fill((usize::MAX, 0));
             self.all_dirty = false;
         }
-
-        fn pump(&self) {
-            // SAFETY: standard message loop on this thread's queue.
-            unsafe {
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-        }
     }
 
     impl Drop for Screen {
@@ -958,7 +948,132 @@ mod win {
                 DeleteObject(self.bitmap);
                 DeleteObject(self.font);
                 DeleteObject(self.panel_font);
-                DestroyWindow(self.hwnd);
+                PostMessageW(self.hwnd, WM_END, 0, 0);
+            }
+        }
+    }
+
+    /// Create the window (see [`Screen::new`]) on a thread of its own, which
+    /// only answers its messages and ends the run. It never waits for a frame
+    /// to be drawn, so however long one takes (on a busy machine Windows gives
+    /// a screensaver, which runs at idle priority, next to no time; a GPU or
+    /// sound driver can keep it waiting) the window answers, and goes away as
+    /// soon as it should. One that doesn't answer Windows greys out, and over
+    /// the whole screen nothing gets past it.
+    fn open_window(w: i32, h: i32, kind: Kind) -> Result<HWND, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let note = std::thread::Builder::new()
+            .name("platomon-note".into())
+            .spawn(|| {
+                std::thread::park();
+                let what = STAGES.get(STAGE.load(Ordering::Relaxed) as usize).unwrap_or(&"?");
+                let _ = std::fs::create_dir_all(data_dir());
+                let _ = std::fs::write(data_dir().join("last-stuck.txt"), format!("didn't end in time: {what}\n"));
+            })
+            .map_err(|e| e.to_string())?
+            .thread()
+            .clone();
+        std::thread::Builder::new()
+            .name("platomon-window".into())
+            .spawn(move || {
+                // SAFETY: this thread; it does next to nothing, so it can
+                // come first.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+                let hwnd = make_window(w, h, kind);
+                if tx.send(hwnd).is_ok() && hwnd != 0 {
+                    watch_window(hwnd, kind, &note);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        match rx.recv() {
+            Ok(hwnd) if hwnd != 0 => Ok(hwnd),
+            _ => Err("cannot create the screensaver window".into()),
+        }
+    }
+
+    fn make_window(w: i32, h: i32, kind: Kind) -> HWND {
+        // SAFETY: valid parameters for each call; strings outlive them.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide("platomon-screensaver");
+            let windowed = kind == Kind::Window;
+            let wc = WNDCLASSEXW {
+                cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                wnd_proc: wndproc,
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance,
+                icon: 0,
+                cursor: if windowed { LoadCursorW(0, IDC_ARROW as *const u16) } else { 0 },
+                background: GetStockObject(BLACK_BRUSH),
+                menu_name: std::ptr::null(),
+                class_name: class.as_ptr(),
+                icon_small: 0,
+            };
+            RegisterClassExW(&wc);
+            let (ex, style, title, (x, y, ow, oh)) = if windowed {
+                let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
+                let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+                AdjustWindowRectEx(&mut r, style, 0, 0);
+                let (ow, oh) = (r.right - r.left, r.bottom - r.top);
+                let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                (0, style, "platomon preview (click to close)", (((sw - ow) / 2).max(0), ((sh - oh) / 2).max(0), ow, oh))
+            } else {
+                (WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP | WS_VISIBLE, "platomon", (0, 0, w, h))
+            };
+            let hwnd =
+                CreateWindowExW(ex, class.as_ptr(), wide(title).as_ptr(), style, x, y, ow, oh, 0, 0, instance, std::ptr::null());
+            if hwnd != 0 {
+                SetForegroundWindow(hwnd);
+            }
+            hwnd
+        }
+    }
+
+    /// Answer `hwnd`'s messages until it is destroyed. When the run should
+    /// end, hide it at once; if the process is still there [`LEAVE`] later,
+    /// end that too (`note` first writes down what it was doing).
+    fn watch_window(hwnd: HWND, kind: Kind, note: &std::thread::Thread) {
+        let started = Instant::now();
+        let mut origin: Option<(i32, i32)> = None;
+        let mut ended: Option<Instant> = None;
+        let mut noted = false;
+        loop {
+            // SAFETY: standard message loop on this thread's queue.
+            unsafe {
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, WATCH.as_millis() as u32, QS_ALLINPUT);
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        return;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            // Only the screensaver itself ends on mouse movement.
+            if kind == Kind::Show
+                && let Some(p) = cursor()
+            {
+                if started.elapsed() < GRACE {
+                    origin = Some(p);
+                } else if origin.is_some_and(|o| (p.0 - o.0).abs() > MOVE_PX || (p.1 - o.1).abs() > MOVE_PX) {
+                    QUIT.store(true, Ordering::SeqCst);
+                }
+            }
+            match ended {
+                None if QUIT.load(Ordering::SeqCst) => {
+                    ended = Some(Instant::now());
+                    // SAFETY: our own window.
+                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                Some(t) if t.elapsed() >= LEAVE => leave(),
+                Some(t) if t.elapsed() >= LEAVE - NOTE && !noted => {
+                    noted = true;
+                    note.unpark();
+                }
+                _ => {}
             }
         }
     }
@@ -1034,8 +1149,6 @@ mod win {
         shift_reach: (i32, i32),
         shift_moves: u64,
         started: Instant,
-        /// Where the mouse was when it started to count.
-        origin: Option<(i32, i32)>,
     }
 
     impl Default for Tally {
@@ -1050,7 +1163,6 @@ mod win {
                 shift_reach: (0, 0),
                 shift_moves: 0,
                 started: Instant::now(),
-                origin: None,
             }
         }
     }
@@ -1080,7 +1192,11 @@ mod win {
         let mut change_at = plan.settings.dynamic.then(|| Instant::now() + dynamic.gap());
         loop {
             match run_with(&mut screen, &mut renderer, &plan, seed, kind, watch.as_mut(), change_at, carry.take())? {
-                Next::Quit => return Ok(()),
+                Next::Quit => {
+                    stage(6);
+                    drop(renderer);
+                    return Ok(());
+                }
                 Next::Change(c) => {
                     dynamic.change(&mut plan.config, &mut plan.settings);
                     change_at = Some(Instant::now() + dynamic.gap());
@@ -1198,7 +1314,7 @@ mod win {
         let mut render_avg = 0.0f32;
         let mut last_full: Option<Instant> = None;
         // Frame counts for last-run-frames.txt (written on exit).
-        let Tally { mut full_frames, mut halo_frames, mut halo_cells, mut gpu_frames, mut direct_frames, mut spent, mut shift_reach, mut shift_moves, started, mut origin } = tally;
+        let Tally { mut full_frames, mut halo_frames, mut halo_cells, mut gpu_frames, mut direct_frames, mut spent, mut shift_reach, mut shift_moves, started } = tally;
         let scene_kinds: Vec<_> = scene.solids.iter().map(|i| i.poly.kind()).collect();
         let report = |full: u64, halo: u64, cells: u64, secs: f32, spent: &[f64; 5], sound: Option<&SoundHalo>, shift: ((i32, i32), u64), gpu: (Option<String>, u64, u64)| {
             let ms = |s: f64, n: u64| s * 1e3 / n.max(1) as f64;
@@ -1262,7 +1378,7 @@ mod win {
         // everything this run hands on to the next
         macro_rules! carry {
             () => {{
-                let tally = Tally { full_frames, halo_frames, halo_cells, gpu_frames, direct_frames, spent, shift_reach, shift_moves, started, origin };
+                let tally = Tally { full_frames, halo_frames, halo_cells, gpu_frames, direct_frames, spent, shift_reach, shift_moves, started };
                 let sound = sound.map(|x| (sound_key, x));
                 let shift = (shift_key, shift);
                 Box::new(Carry { scene, drives, metrics, collector, poll_hz: cfg.poll_hz, governor, fps, shift, sound, tally })
@@ -1270,22 +1386,14 @@ mod win {
         }
 
         loop {
-            screen.pump();
-            // Only the screensaver itself ends on mouse movement.
-            let moved = kind == Kind::Show
-                && cursor().is_some_and(|p| {
-                    if started.elapsed() < GRACE {
-                        origin = Some(p);
-                        false
-                    } else {
-                        origin.is_some_and(|o| (p.0 - o.0).abs() > MOVE_PX || (p.1 - o.1).abs() > MOVE_PX)
-                    }
-                });
-            if moved || QUIT.load(Ordering::SeqCst) {
-                {
-                    let secs = started.elapsed().as_secs_f32();
-                    report(full_frames, halo_frames, halo_cells, secs, &spent, sound.as_ref().filter(|_| halo_on), (shift_reach, shift_moves), (renderer.gpu_name().map(str::to_string), gpu_frames, direct_frames));
-                }
+            stage(1);
+            if QUIT.load(Ordering::SeqCst) {
+                let secs = started.elapsed().as_secs_f32();
+                report(full_frames, halo_frames, halo_cells, secs, &spent, sound.as_ref().filter(|_| halo_on), (shift_reach, shift_moves), (renderer.gpu_name().map(str::to_string), gpu_frames, direct_frames));
+                stage(4);
+                drop(sound);
+                stage(5);
+                drop(collector);
                 return Ok(Next::Quit);
             }
             if let Some(s) = watch.as_mut().and_then(|w| w.poll()).filter(|s| *s != plan.settings) {
@@ -1466,6 +1574,7 @@ mod win {
                     }
                 }};
             }
+            stage(2);
             let t0 = Instant::now();
             #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
             let mut presented = false;
@@ -1536,6 +1645,7 @@ mod win {
             }
             t_draw.push(d_draw);
             panel_shown = debug_on;
+            stage(3);
             let tp = Instant::now();
             if !presented {
                 #[cfg(feature = "gpu")]
@@ -1682,6 +1792,7 @@ mod win {
     }
 
     fn show() -> Result<(), String> {
+        platomon::collector::end_daemon_with_us();
         let d = display();
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1752,12 +1863,14 @@ mod win {
                 if let Err(e) = show() {
                     message(&format!("Could not start:\n\n{e}"), true);
                 }
+                leave(); // (no driver's own clean-up can keep it here)
             }
             Mode::Preview => {} // no miniature preview
             Mode::Window(args) => {
                 if let Err(e) = preview(&args) {
                     message(&format!("Could not start the preview:\n\n{e}"), true);
                 }
+                leave();
             }
             Mode::Configure(owner) => {
                 // SAFETY: no arguments.
