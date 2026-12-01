@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::{Catalog, Device, Kind, Metric, Reading};
 
-use crate::metrics::{IoSample, RawMetrics};
+use crate::metrics::{GpuSample, IoSample, RawMetrics};
 
 /// More logical processors, disks or adapters than this are not believed.
 const MAX_DEVICES: usize = 1024;
@@ -53,29 +53,42 @@ pub fn to_wire(m: &RawMetrics) -> (Catalog, Vec<Reading>) {
         for d in list {
             // (disks can share a name; not a mount point too)
             let id = format!("{what}:{}{}", d.name, d.alt.as_ref().map_or(String::new(), |a| format!("@{a}")));
-            put(&id, kind, &d.name, d.alt.as_deref(), &[(Metric::RateIn, Some(d.a_bps)), (Metric::RateOut, Some(d.b_bps))]);
+            put(&id, kind, &d.name, d.alt.as_deref(), &[(Metric::RateIn, Some(d.a_bps)), (Metric::RateOut, Some(d.b_bps)), (Metric::Temp, f(d.temp))]);
         }
     }
-    put(
-        "gpu:0",
-        Kind::Gpu,
-        "GPU",
-        None,
-        &[
-            (Metric::Load, f(m.gpu_util)),
-            (Metric::MemLoad, f(m.gpu_mem_util)),
-            (Metric::Temp, f(s.gpu_temp)),
-            (Metric::Clock, f(s.gpu_clock)),
-            (Metric::ClockMax, f(s.gpu_clock_max)),
-            (Metric::Volt, f(s.gpu_volt)),
-        ],
-    );
+    let only = [GpuSample {
+        id: "gpu:0".into(),
+        name: "GPU".into(),
+        util: m.gpu_util,
+        mem_util: m.gpu_mem_util,
+        temp: s.gpu_temp,
+        clock: s.gpu_clock,
+        clock_max: s.gpu_clock_max,
+        volt: s.gpu_volt,
+    }];
+    for g in if m.gpus.is_empty() { &only[..] } else { &m.gpus } {
+        put(
+            &g.id,
+            Kind::Gpu,
+            &g.name,
+            None,
+            &[
+                (Metric::Load, f(g.util)),
+                (Metric::MemLoad, f(g.mem_util)),
+                (Metric::Temp, f(g.temp)),
+                (Metric::Clock, f(g.clock)),
+                (Metric::ClockMax, f(g.clock_max)),
+                (Metric::Volt, f(g.volt)),
+            ],
+        );
+    }
     (Catalog { rev: 0, devices, sources: vec![] }, readings)
 }
 
 /// A daemon's readings as a sample (`seq`, `elapsed` and `cpu_self` are the
 /// caller's). Readings of devices not in the catalog are left out. With
-/// several GPUs, the busiest one's readings, never a mix.
+/// several GPUs, the busiest one's readings, never a mix (and each one's in
+/// `gpus`).
 pub fn from_wire(c: &Catalog, readings: &[Reading]) -> RawMetrics {
     let mut of: HashMap<&str, HashMap<Metric, f64>> = HashMap::new();
     for r in readings.iter().filter(|r| r.metric.plausible(r.value)) {
@@ -115,6 +128,7 @@ pub fn from_wire(c: &Catalog, readings: &[Reading]) -> RawMetrics {
                 alt: d.alt.clone(),
                 a_bps: a.unwrap_or(0.0),
                 b_bps: b.unwrap_or(0.0),
+                temp: get32(d, Metric::Temp),
             })
         };
         kind(k).filter_map(one).collect()
@@ -129,17 +143,31 @@ pub fn from_wire(c: &Catalog, readings: &[Reading]) -> RawMetrics {
     };
     (m.disk_read_bps, m.disk_write_bps) = total(Kind::AllDisks, &m.disks).unzip();
     (m.net_rx_bps, m.net_tx_bps) = total(Kind::AllNets, &m.nics).unzip();
-    let load = |d: &Device| get(d, Metric::Load).unwrap_or(-1.0);
-    // (ties: the first)
-    if let Some(d) = kind(Kind::Gpu).reduce(|a, b| if load(b) > load(a) { b } else { a }) {
-        m.gpu_util = get32(d, Metric::Load);
-        m.gpu_mem_util = get32(d, Metric::MemLoad);
-        m.sensors.gpu_temp = get32(d, Metric::Temp);
-        m.sensors.gpu_clock = get32(d, Metric::Clock);
-        m.sensors.gpu_clock_max = get32(d, Metric::ClockMax);
-        m.sensors.gpu_volt = get32(d, Metric::Volt);
-    }
+    m.gpus = kind(Kind::Gpu)
+        .map(|d| GpuSample {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            util: get32(d, Metric::Load),
+            mem_util: get32(d, Metric::MemLoad),
+            temp: get32(d, Metric::Temp),
+            clock: get32(d, Metric::Clock),
+            clock_max: get32(d, Metric::ClockMax),
+            volt: get32(d, Metric::Volt),
+        })
+        .collect();
+    use_busiest(&mut m);
     m
+}
+
+/// Make the single GPU readings the busiest GPU's.
+pub fn use_busiest(m: &mut RawMetrics) {
+    let Some(g) = GpuSample::busiest(&m.gpus) else { return };
+    m.gpu_util = g.util;
+    m.gpu_mem_util = g.mem_util;
+    m.sensors.gpu_temp = g.temp;
+    m.sensors.gpu_clock = g.clock;
+    m.sensors.gpu_clock_max = g.clock_max;
+    m.sensors.gpu_volt = g.volt;
 }
 
 #[cfg(test)]
@@ -148,7 +176,7 @@ mod tests {
     use crate::metrics::SensorSample;
 
     fn full() -> RawMetrics {
-        let io = |name: &str, alt: Option<&str>, a, b| IoSample { name: name.into(), alt: alt.map(Into::into), a_bps: a, b_bps: b };
+        let io = |name: &str, alt: Option<&str>, a, b, temp| IoSample { name: name.into(), alt: alt.map(Into::into), a_bps: a, b_bps: b, temp };
         RawMetrics {
             cpu_total: Some(37.5),
             cpu_cores: vec![10.0, 0.0, 99.5],
@@ -171,8 +199,8 @@ mod tests {
                 gpu_volt: Some(0.75),
             },
             // two disks of one name
-            disks: vec![io("Data", Some("C:\\"), 1.0, 3.0), io("Data", Some("D:\\"), 2.0, 4.0)],
-            nics: vec![io("Ethernet", None, 5.0, 6.0)],
+            disks: vec![io("Data", Some("C:\\"), 1.0, 3.0, Some(44.0)), io("Data", Some("D:\\"), 2.0, 4.0, None)],
+            nics: vec![io("Ethernet", None, 5.0, 6.0, None)],
             ..RawMetrics::default()
         }
     }
@@ -181,7 +209,16 @@ mod tests {
     fn samples_survive_the_trip() {
         let m = full();
         let (c, r) = to_wire(&m);
-        assert_eq!(from_wire(&c, &r), m);
+        let back = from_wire(&c, &r);
+        assert_eq!((back.gpus.len(), back.gpus[0].util), (1, Some(50.0)));
+        assert_eq!(RawMetrics { gpus: vec![], ..back }, m);
+        // several GPUs: each one's, and the busiest one's
+        let g = |id: &str, util, temp| GpuSample { id: id.into(), name: id.into(), util, temp, ..Default::default() };
+        let mut two = RawMetrics { gpus: vec![g("a", Some(5.0), Some(70.0)), g("b", Some(80.0), None), g("c", None, Some(30.0))], ..full() };
+        let (c, r) = to_wire(&two);
+        use_busiest(&mut two);
+        assert_eq!((two.gpu_util, two.sensors.gpu_temp, two.sensors.gpu_volt), (Some(80.0), None, None));
+        assert_eq!(from_wire(&c, &r), two);
         // and what isn't available stays so
         let (c, r) = to_wire(&RawMetrics::default());
         assert!(c.devices.is_empty() && r.is_empty());

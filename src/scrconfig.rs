@@ -2610,7 +2610,7 @@ fn pattern_name(p: Pattern) -> String {
 const METRICS_TEXT: &str = "M&etrics...";
 
 /// The metrics every input drop-down offers: (key, shown text); `off` first.
-const METRIC_CHOICES: [(&str, &str); 14] = [
+const METRIC_CHOICES: [(&str, &str); 15] = [
     ("off", "Off"),
     ("cpu", "CPU"),
     ("ram", "RAM"),
@@ -2625,6 +2625,7 @@ const METRIC_CHOICES: [(&str, &str); 14] = [
     ("gpu-freq", "GPU freq"),
     ("cpu-volt", "CPU volts"),
     ("gpu-volt", "GPU volts"),
+    ("disk-temp", "Disk temp"),
 ];
 
 /// Metrics dialog layout, dialog units: the rows' top and pitch, each

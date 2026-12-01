@@ -11,7 +11,7 @@
 //! * **Linux:** sysfs thermal zones and hwmon (CPU temperature and core
 //!   voltage; amdgpu temperature, clock and voltage).
 //!
-//! The GPU's own backend (NVML) fills in what is missing here. Anything
+//! NVIDIA GPUs have their own (`gpu.rs`: NVML and NVAPI). Anything
 //! unavailable is `None`; nothing here may panic the collector.
 
 pub use platomon_proto::metrics::SensorSample;
@@ -44,6 +44,12 @@ pub struct HwSensor {
 /// CPU's own, else the motherboard's Vcore), and the GPU core's
 /// temperature, clock and voltage.
 pub fn from_hw_monitor(sensors: &[HwSensor]) -> SensorSample {
+    from_hw_monitor_of(sensors, &|_| true)
+}
+
+/// The same, with the GPU readings only of hardware `which` takes (its lower
+/// case name: `/gpu-nvidia/0`).
+fn from_hw_monitor_of(sensors: &[HwSensor], which: &dyn Fn(&str) -> bool) -> SensorSample {
     let lower: Vec<(String, String, String, f32)> = sensors
         .iter()
         .map(|s| (s.name.to_ascii_lowercase(), s.kind.to_ascii_lowercase(), s.parent.to_ascii_lowercase(), s.value))
@@ -52,7 +58,7 @@ pub fn from_hw_monitor(sensors: &[HwSensor]) -> SensorSample {
         lower.iter().filter(|(_, k, p, v)| k == kind && part(p) && v.is_finite()).map(|(n, _, _, v)| (n.as_str(), *v)).collect()
     };
     let cpu = |p: &str| p.contains("cpu");
-    let gpu = |p: &str| p.contains("gpu");
+    let gpu = |p: &str| p.contains("gpu") && which(p);
     let board = |p: &str| p.contains("/lpc/") || p.contains("mainboard") || p.contains("motherboard");
     // the first sensor whose name matches a wanted name, in order of preference
     let prefer = |list: &[(&str, f32)], wanted: &[&dyn Fn(&str) -> bool]| -> Option<f32> {
@@ -114,6 +120,13 @@ pub struct SensorSampler {
     hw: SensorSample,
     #[cfg(windows)]
     hw_source: &'static str,
+    /// The hardware monitor's GPU readings apart: NVIDIA's, and others'.
+    #[cfg(windows)]
+    hw_nvidia: SensorSample,
+    #[cfg(windows)]
+    hw_other: SensorSample,
+    /// The last sample's GPU readings, of GPUs that aren't NVIDIA's.
+    other: SensorSample,
 }
 
 #[cfg(windows)]
@@ -126,12 +139,29 @@ impl SensorSampler {
         #[cfg(windows)]
         {
             let now = std::time::Instant::now();
-            Self { pdh: win::Pdh::new(), wmi: None, adl: win::Adl::new(), next_connect: now, next_read: now, hw: SensorSample::default(), hw_source: "" }
+            Self { pdh: win::Pdh::new(), wmi: None, adl: win::Adl::new(), next_connect: now, next_read: now, hw: SensorSample::default(), hw_source: "", hw_nvidia: SensorSample::default(), hw_other: SensorSample::default(), other: SensorSample::default() }
         }
         #[cfg(not(windows))]
         {
-            Self {}
+            Self { other: SensorSample::default() }
         }
+    }
+
+    /// The last sample's readings of an NVIDIA GPU, from a hardware monitor.
+    pub fn nvidia_gpu(&self) -> SensorSample {
+        #[cfg(windows)]
+        {
+            self.hw_nvidia
+        }
+        #[cfg(not(windows))]
+        {
+            SensorSample::default()
+        }
+    }
+
+    /// The last sample's readings of any other GPU.
+    pub fn other_gpu(&self) -> SensorSample {
+        self.other
     }
 
     /// Where the readings come from, for `--list sensors` and the F1 panel.
@@ -180,11 +210,17 @@ impl SensorSampler {
             {
                 self.next_read = now + HW_READ_EVERY;
                 match w.sensors() {
-                    Some(list) => self.hw = from_hw_monitor(&list),
+                    Some(list) => {
+                        self.hw = from_hw_monitor(&list);
+                        self.hw_nvidia = from_hw_monitor_of(&list, &|p| p.contains("nvidia"));
+                        self.hw_other = from_hw_monitor_of(&list, &|p| !p.contains("nvidia"));
+                    }
                     // the monitor was closed: look for it again later
                     None => {
                         self.wmi = None;
                         self.hw = SensorSample::default();
+                        self.hw_nvidia = SensorSample::default();
+                        self.hw_other = SensorSample::default();
                     }
                 }
             }
@@ -192,12 +228,14 @@ impl SensorSampler {
             let adl = self.adl.as_ref().map(win::Adl::sample).unwrap_or_default();
             // the GPU's driver first; the monitor's package temperature beats
             // the ACPI zone; PDH's clock is fresh every sample
+            self.other = adl.or(self.hw_other);
             let s = adl.or(self.hw).or(pdh);
             SensorSample { cpu_clock: pdh.cpu_clock.or(self.hw.cpu_clock), ..s }
         }
         #[cfg(target_os = "linux")]
         {
-            linux::sample()
+            self.other = linux::sample();
+            self.other
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -862,6 +900,8 @@ mod tests {
         assert_eq!(r.cpu_clock, Some(4200.0), "mean of the cores, not the bus");
         assert_eq!(r.cpu_volt, Some(1.21), "the core voltage, not the VID");
         assert_eq!((r.gpu_temp, r.gpu_clock, r.gpu_volt), (Some(48.0), Some(1785.0), None));
+        let r = from_hw_monitor_of(&intel, &|p| !p.contains("nvidia"));
+        assert_eq!((r.gpu_temp, r.gpu_clock, r.cpu_temp), (None, None, Some(64.0)), "not the other GPU's");
 
         let amd = [
             s("Core #1", "Temperature", "/amdcpu/0", 55.0),

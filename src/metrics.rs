@@ -38,6 +38,8 @@ pub enum MetricKind {
     /// Core voltages, V.
     CpuVolt,
     GpuVolt,
+    /// One disk's temperature.
+    DiskTemp,
 }
 
 /// Temperatures map this range, °C, onto 0..=1.
@@ -47,7 +49,7 @@ pub const TEMP_RANGE: (f32, f32) = (30.0, 95.0);
 pub const VOLT_SPAN: f32 = 0.25;
 
 impl MetricKind {
-    pub const ALL: [MetricKind; 13] = [
+    pub const ALL: [MetricKind; 14] = [
         MetricKind::Cpu,
         MetricKind::Ram,
         MetricKind::Disk,
@@ -61,6 +63,7 @@ impl MetricKind {
         MetricKind::GpuFreq,
         MetricKind::CpuVolt,
         MetricKind::GpuVolt,
+        MetricKind::DiskTemp,
     ];
 
     pub fn id(self) -> &'static str {
@@ -78,6 +81,7 @@ impl MetricKind {
             MetricKind::GpuFreq => "gpu-freq",
             MetricKind::CpuVolt => "cpu-volt",
             MetricKind::GpuVolt => "gpu-volt",
+            MetricKind::DiskTemp => "disk-temp",
         }
     }
 
@@ -88,12 +92,12 @@ impl MetricKind {
 
     /// Takes an optional `:INSTANCE` suffix (for `cpu`, a core's number).
     pub fn has_instance(self) -> bool {
-        matches!(self, MetricKind::Nic | MetricKind::DiskDev | MetricKind::Cpu)
+        matches!(self, MetricKind::Nic | MetricKind::DiskDev | MetricKind::DiskTemp | MetricKind::Cpu)
     }
 
     /// A temperature, clock or voltage (read from the sensors).
     pub fn is_sensor(self) -> bool {
-        matches!(self, Self::CpuTemp | Self::GpuTemp | Self::CpuFreq | Self::GpuFreq | Self::CpuVolt | Self::GpuVolt)
+        matches!(self, Self::CpuTemp | Self::GpuTemp | Self::CpuFreq | Self::GpuFreq | Self::CpuVolt | Self::GpuVolt | Self::DiskTemp)
     }
 
     /// Of the GPU (its weight is the GPU's).
@@ -116,6 +120,7 @@ impl MetricKind {
             MetricKind::GpuFreq => SolidKind::Icosidodecahedron,
             MetricKind::CpuVolt => SolidKind::TruncatedOctahedron,
             MetricKind::GpuVolt => SolidKind::RhombicTriacontahedron,
+            MetricKind::DiskTemp => SolidKind::Rhombicuboctahedron,
         }
     }
 
@@ -129,6 +134,7 @@ impl MetricKind {
             MetricKind::GpuFreq => ("GPU core clock / its maximum", "clock"),
             MetricKind::CpuVolt => ("CPU core voltage, across the range seen", "voltage"),
             MetricKind::GpuVolt => ("GPU core voltage, across the range seen", "voltage"),
+            MetricKind::DiskTemp => ("one disk's temperature (default: hottest), 30 to 95 °C", "temperature"),
             MetricKind::Ram => ("used / total", "rate of change of used memory"),
             MetricKind::Disk => ("all disks, read+write", "Y = read, X = write"),
             MetricKind::Net => ("all adapters, rx+tx", "Y = rx, X = tx"),
@@ -143,7 +149,7 @@ impl MetricKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MetricSpec {
     pub kind: MetricKind,
-    /// `None` = automatic (busiest).
+    /// `None` = automatic (busiest; of disk temperatures, the hottest).
     pub instance: Option<String>,
 }
 
@@ -476,6 +482,15 @@ impl MetricsState {
                     r.value = t;
                     t.map_or(Channel::default(), |t| steady(temp_level(t)))
                 }
+                MetricKind::DiskTemp => {
+                    r.name = slot.spec.instance.clone();
+                    r.value = match slot.spec.instance.as_deref() {
+                        // (several volumes may answer to the name: the hottest)
+                        Some(w) => raw.disks.iter().filter(|d| d.matches(w)).filter_map(|d| d.temp).reduce(f32::max),
+                        None => raw.disks.iter().filter_map(|d| d.temp).reduce(f32::max),
+                    };
+                    r.value.map_or(Channel::default(), |t| steady(temp_level(t)))
+                }
                 MetricKind::CpuFreq | MetricKind::GpuFreq => {
                     let (c, max) = if kind == MetricKind::CpuFreq {
                         (sensors.cpu_clock, sensors.cpu_clock_base)
@@ -738,8 +753,27 @@ mod tests {
         assert_eq!((rd[2].value, rd[3].value, rd[4].value, rd[5].value), (Some(62.5), Some(1000.0), Some(1.2), None));
     }
 
+    #[test]
+    fn disk_temperatures() {
+        let cfg = Config::default();
+        let mut m = MetricsState::new(&cfg, &specs(&["disk-temp", "disk-temp:C:", "disk-temp:Data", "disk-temp:gone", "disk_temp:E:\\"]));
+        let disk = |name: &str, alt: &str, temp| IoSample { alt: Some(alt.into()), temp, ..io(name, 0.0, 0.0) };
+        let disks = vec![disk("System", r"C:\", Some(44.0)), disk("Data", r"D:\", Some(25.0)), disk("Data", r"F:\", Some(62.5)), disk("Stick", r"E:\", None)];
+        m.ingest(&RawMetrics { disks, ..raw(1) });
+        let rd = m.readings();
+        assert_eq!(rd.iter().map(|r| r.value).collect::<Vec<_>>(), [Some(62.5), Some(44.0), Some(62.5), None, None]);
+        assert_eq!((rd[0].name.as_deref(), rd[1].name.as_deref()), (None, Some("C:")));
+        for _ in 0..200 {
+            m.tick(0.05);
+        }
+        assert!(approx(m.channel(0).level, 0.5));
+        assert!(!m.channel(3).available && !m.channel(4).available, "no such disk, and one that gives none");
+        m.ingest(&raw(2));
+        assert!(!m.channel(0).available, "no disks");
+    }
+
     fn io(name: &str, a: f64, b: f64) -> IoSample {
-        IoSample { name: name.into(), alt: None, a_bps: a, b_bps: b }
+        IoSample { name: name.into(), a_bps: a, b_bps: b, ..Default::default() }
     }
 
     #[test]

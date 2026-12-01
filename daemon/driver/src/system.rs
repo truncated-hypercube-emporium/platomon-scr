@@ -143,6 +143,7 @@ impl SystemSampler {
                                 alt,
                                 a_bps: u.read_bytes as f64 / dt,
                                 b_bps: u.written_bytes as f64 / dt,
+                                temp: None,
                             });
                         }
                     }
@@ -186,6 +187,7 @@ impl SystemSampler {
                         alt: None,
                         a_bps: data.received() as f64 / dt,
                         b_bps: data.transmitted() as f64 / dt,
+                        temp: None,
                     });
                 }
             }

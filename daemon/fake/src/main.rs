@@ -89,6 +89,8 @@ mod fake {
             put(id, Metric::RateIn, r);
             put(id, Metric::RateOut, wr);
         }
+        put("disk:a", Metric::Temp, 30.0 + 40.0 * w(30.0, 0.0));
+        put("disk:b", Metric::Temp, 30.0 + 15.0 * w(50.0, 0.5));
         let n = [90e6 * w(15.0, 0.4), 9e6 * w(6.0, 0.0), 20e6 * w(11.0, 0.7), 4e6 * w(10.0, 0.2)];
         for (id, r, tx) in [("net:wired", n[0], n[1]), ("net:radio", n[2], n[3]), ("net:*", n[0] + n[2], n[1] + n[3])] {
             put(id, Metric::RateIn, r);

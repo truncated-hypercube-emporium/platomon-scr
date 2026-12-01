@@ -3,11 +3,14 @@
 //! normal user. The metrics daemon answers from it; on systems that have no
 //! daemon yet, platomon samples with it in its own process.
 
+pub mod disk_temp;
 pub mod gpu;
+#[cfg(any(feature = "nvidia", test))]
+mod nvapi;
 pub mod sensors;
 pub mod system;
 
-pub use platomon_proto::metrics::{IoSample, RawMetrics, self_cpu_system_basis};
+pub use platomon_proto::metrics::{GpuSample, IoSample, RawMetrics, self_cpu_system_basis};
 pub use platomon_proto::wire;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,6 +23,7 @@ pub struct Sampler {
     sys: system::SystemSampler,
     gpu: Option<gpu::GpuSampler>,
     sensors: Option<sensors::SensorSampler>,
+    disk_temps: Option<disk_temp::DiskTemps>,
 }
 
 impl Sampler {
@@ -30,12 +34,22 @@ impl Sampler {
             sys: catch_unwind(system::SystemSampler::new).ok()?,
             gpu: catch_unwind(gpu::GpuSampler::new).ok(),
             sensors: catch_unwind(sensors::SensorSampler::new).ok(),
+            disk_temps: disk_temp::DiskTemps::new(),
         })
     }
 
-    /// Where the GPU's load comes from.
-    pub fn gpu_backend(&self) -> &'static str {
-        self.gpu.as_ref().map_or("none", |g| g.backend_name())
+    /// Where the GPUs' own readings come from.
+    pub fn gpu_backend(&self) -> String {
+        self.gpu.as_ref().map_or("none".into(), |g| g.backend_name())
+    }
+
+    /// Bring a sample's disk temperatures up to date. Whether every disk
+    /// has been looked at.
+    pub fn disk_temps(&self, m: &mut RawMetrics) -> bool {
+        self.disk_temps.as_ref().is_none_or(|d| {
+            d.fill(&mut m.disks);
+            d.settled()
+        })
     }
 
     /// Where the sensors' readings come from.
@@ -48,50 +62,98 @@ impl Sampler {
         let (sys, gpu, sensors) = (&mut self.sys, &mut self.gpu, &mut self.sensors);
         let sampled = catch_unwind(AssertUnwindSafe(|| {
             let mut m = sys.sample(elapsed);
-            let g = gpu.as_mut().and_then(|g| g.sample());
-            if let Some(g) = g {
-                m.gpu_util = Some(g.util);
-                m.gpu_mem_util = g.mem_util;
-            }
-            if let Some(s) = sensors.as_mut() {
-                m.sensors = merge_sensors(s.sample(), g, &m);
-            }
+            let own = gpu.as_ref().is_some_and(|g| g.nvidia());
+            let gpus = gpu.as_mut().map_or(vec![], |g| g.sample());
+            let found = match sensors.as_mut() {
+                Some(s) => Found { all: s.sample(), nvidia: s.nvidia_gpu(), other: s.other_gpu() },
+                None => Found::default(),
+            };
+            merge(&mut m, gpus, found, own);
             m
         }));
-        sampled.unwrap_or_else(|_| {
+        let mut m = sampled.unwrap_or_else(|_| {
             // a backend that panicked once is not trusted again
             self.gpu = None;
             self.sensors = None;
             RawMetrics { elapsed, ..RawMetrics::default() }
-        })
+        });
+        self.disk_temps(&mut m);
+        m
     }
-}
-/// The sensors' readings, with the GPU backend's (NVML: more direct than a
-/// hardware monitor's) for the GPU and the system sampler's CPU clock
-/// where the sensors have none.
-fn merge_sensors(s: sensors::SensorSample, g: Option<gpu::GpuSample>, m: &RawMetrics) -> sensors::SensorSample {
-    let mut out = s.or(m.sensors);
-    if let Some(g) = g {
-        out.gpu_temp = g.temp.or(out.gpu_temp);
-        out.gpu_clock = g.clock.or(out.gpu_clock);
-        out.gpu_clock_max = g.clock_max.or(out.gpu_clock_max);
-    }
-    out
 }
 
+/// The sensors' readings: everything's, and (with `all`'s for the CPU) an
+/// NVIDIA GPU's and any other GPU's apart.
+#[derive(Default)]
+struct Found {
+    all: sensors::SensorSample,
+    nvidia: sensors::SensorSample,
+    other: sensors::SensorSample,
+}
+
+/// Put the sensors' readings in `m`, and each GPU's: its own first (more
+/// direct than a hardware monitor's), then the sensors' for that make of
+/// GPU; with `own`, NVIDIA's GPUs give theirs, so others are told from them.
+/// The system sampler's CPU clock is used where the sensors have none.
+fn merge(m: &mut RawMetrics, mut gpus: Vec<GpuSample>, found: Found, own: bool) {
+    m.sensors = found.all.or(m.sensors);
+    if gpus.is_empty() && !own {
+        // (a GPU that gives no load may have sensors all the same)
+        return;
+    }
+    let cards = gpus.iter().filter(|g| g.id != gpu::OTHER).count();
+    for g in &mut gpus {
+        let s = match g.id == gpu::OTHER {
+            true if own => found.other,
+            true => found.all,
+            // (of several, which one the monitor means isn't known)
+            false if cards == 1 => found.nvidia,
+            false => sensors::SensorSample::default(),
+        };
+        g.temp = g.temp.or(s.gpu_temp);
+        g.clock = g.clock.or(s.gpu_clock);
+        g.clock_max = g.clock_max.or(s.gpu_clock_max);
+        g.volt = g.volt.or(s.gpu_volt);
+    }
+    m.gpus = gpus;
+    wire::use_busiest(m);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn gpu_backend_readings_win_for_the_gpu() {
-        let s = sensors::SensorSample { gpu_temp: Some(40.0), gpu_volt: Some(0.9), cpu_temp: Some(50.0), ..Default::default() };
-        let g = gpu::GpuSample { util: 1.0, mem_util: None, temp: Some(45.0), clock: Some(1500.0), clock_max: None };
-        let m = RawMetrics { sensors: sensors::SensorSample { cpu_clock: Some(3000.0), ..Default::default() }, ..Default::default() };
-        let r = merge_sensors(s, Some(g), &m);
-        assert_eq!((r.gpu_temp, r.gpu_clock, r.gpu_volt, r.cpu_temp, r.cpu_clock), (Some(45.0), Some(1500.0), Some(0.9), Some(50.0), Some(3000.0)));
-    }
+    fn each_gpu_has_its_own_readings() {
+        use sensors::SensorSample;
+        let s = |t, v| SensorSample { gpu_temp: Some(t), gpu_volt: Some(v), ..Default::default() };
+        let found = || Found { all: SensorSample { cpu_temp: Some(50.0), ..s(40.0, 0.9) }, nvidia: s(41.0, 1.0), other: s(40.0, 0.9) };
+        let g = |id: &str, util, temp| GpuSample { id: id.into(), util: Some(util), temp, ..Default::default() };
+        let start = || RawMetrics { sensors: SensorSample { cpu_clock: Some(3000.0), ..Default::default() }, ..Default::default() };
+        let gpu = |m: &RawMetrics| (m.gpu_util, m.sensors.gpu_temp, m.sensors.gpu_volt);
 
+        // one AMD or Intel GPU: the sensors', as ever
+        let mut m = start();
+        merge(&mut m, vec![g(gpu::OTHER, 10.0, None)], found(), false);
+        assert_eq!(gpu(&m), (Some(10.0), Some(40.0), Some(0.9)));
+        assert_eq!((m.sensors.cpu_temp, m.sensors.cpu_clock, m.gpus.len()), (Some(50.0), Some(3000.0), 1));
+        // sensors only
+        let mut m = start();
+        merge(&mut m, vec![], found(), false);
+        assert_eq!((gpu(&m), m.gpus.len()), ((None, Some(40.0), Some(0.9)), 0));
+        // an NVIDIA card: its own first, what it lacks from its monitor's, never the other's
+        let mut m = start();
+        merge(&mut m, vec![g("gpu:nvidia-1", 80.0, Some(60.0)), g(gpu::OTHER, 5.0, None)], found(), true);
+        assert_eq!(gpu(&m), (Some(80.0), Some(60.0), Some(1.0)));
+        assert_eq!((m.gpus[1].temp, m.gpus[1].volt), (Some(40.0), Some(0.9)));
+        // the other is busier
+        let mut m = start();
+        merge(&mut m, vec![g("gpu:nvidia-1", 1.0, Some(60.0)), g(gpu::OTHER, 5.0, None)], found(), true);
+        assert_eq!(gpu(&m), (Some(5.0), Some(40.0), Some(0.9)));
+        // two NVIDIA cards: the monitor's could be either's
+        let mut m = start();
+        merge(&mut m, vec![g("gpu:nvidia-1", 1.0, Some(60.0)), g("gpu:nvidia-2", 9.0, Some(70.0))], found(), true);
+        assert_eq!(gpu(&m), (Some(9.0), Some(70.0), None));
+    }
     #[test]
     fn io_sample_matching() {
         let d = IoSample { name: "Windows".into(), alt: Some(r"C:\".into()), ..Default::default() };

@@ -219,7 +219,7 @@ fn report_samplers(r: &mut String) {
     gpu.sample();
     std::thread::sleep(Duration::from_secs(1));
     let g = gpu.sample();
-    let _ = writeln!(r, "GPU load: backend {}  {}", gpu.backend_name(), opt(g.map(|g| g.util), "%"));
+    let _ = writeln!(r, "GPU load: backend {}  {}", gpu.backend_name(), opt(g.iter().filter_map(|g| g.util).reduce(f32::max), "%"));
     let mut s = SensorSampler::new();
     s.sample();
     std::thread::sleep(Duration::from_secs(1));

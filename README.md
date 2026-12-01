@@ -414,10 +414,11 @@ another solid, are hidden.
 | `cpu-temp`, `gpu-temp` | temperature, 30 °C → 0 to 95 °C → 1 | temperature | truncated-tetrahedron, truncated-dodecahedron |
 | `cpu-freq`, `gpu-freq` | clock ÷ the most it reaches (the CPU's nominal clock, the GPU's rated maximum, else 1 GHz, raised by any higher clock seen) | clock | cuboctahedron, icosidodecahedron |
 | `cpu-volt`, `gpu-volt` | core voltage across the range seen since the start (at least 0.25 V wide) | voltage | truncated-octahedron, rhombic-triacontahedron |
+| `disk-temp[:NAME]` | one disk's temperature (without a name, the hottest's), 30 °C → 0 to 95 °C → 1 | temperature | rhombicuboctahedron |
 
 `nic` and `disk-dev` without a name follow the busiest instance and can appear several times with
 different names. `platomon --list sensors` shows the names this machine has. Disks also match by
-mount point, e.g. `disk-dev:C:\` or `disk-dev:/home`.
+mount point, e.g. `disk-dev:C:\` or `disk-dev:/home`, and `disk-temp` takes the same names.
 
 The first seven work on Linux, macOS and Windows with any GPU vendor. The temperatures, clocks and
 voltages depend on what the machine reports:
@@ -428,7 +429,16 @@ voltages depend on what the machine reports:
 | CPU clock | PDH: nominal clock × *% Processor Performance* (so boost shows) | the cores' mean clock |
 | CPU voltage | LibreHardwareMonitor / OpenHardwareMonitor only (the CPU's core voltage, else the motherboard's Vcore) | hwmon `Vcore` |
 | GPU temperature, clock | NVIDIA: NVML. AMD: the driver's ADL (Overdrive 8 on Navi and later, 5/6 on older GCN such as the HD 7000s). Else the hardware monitor | `amdgpu` hwmon |
-| GPU voltage | AMD: ADL. Else the hardware monitor (NVIDIA reports none) | `amdgpu` hwmon |
+| GPU voltage | NVIDIA: NVAPI (an undocumented call: not every card and driver answers it). AMD: ADL. Else the hardware monitor | `amdgpu` hwmon |
+| Disk temperature | the storage driver's (NVMe, some SATA), else the disk's SMART data; none behind RAID controllers or most USB adapters | none yet |
+
+With several GPUs the GPU metrics are all the busiest one's, never a mix: each NVIDIA card has its
+own readings, and an AMD or Intel GPU beside it has its own.
+
+Disk temperatures need no administrator rights. A solid-state disk is read every 5 seconds and a
+spinning one once a minute, but a spinning disk is left alone while it is asleep, or when nothing has
+read or written it since the last reading, so that asking doesn't keep it awake; after 10 minutes
+like that its reading becomes `n/a` until it is used again.
 
 **Metrics daemon (Windows).** platomon reads its metrics from a separate process over a local pipe:
 `platomond`, which samples as your user, only while asked, and exits a minute after the last
@@ -816,7 +826,7 @@ slider's truncation, a metric takes the solid from untruncated at idle to the sl
 at full load, and its **±** box inverts that (the slider's truncation idle, none at full load).
 The drop-downs offer Off, CPU, RAM, Disk, Network, GPU, Adapter
 (the busiest network adapter), Disk dev (the busiest disk), CPU temp, GPU temp, CPU freq, GPU freq,
-CPU volts or GPU volts, plus any named adapter, disk or core the settings already use. *Split CPU
+CPU volts, GPU volts or Disk temp (the hottest disk), plus any named adapter, disk or core the settings already use. *Split CPU
 into cores* (beside *Defaults*) turns each solid the whole CPU drives into one per logical core;
 the button then reads *Metrics (5, cores)*. The **Δ** box beside each input uses the metric's change over the *Δ period*
 (seconds, 1–600, below the rows) instead of its value; see *Per-solid inputs* above. *Defaults*
@@ -1152,8 +1162,8 @@ cargo bench --bench render
 
 ## Notes
 
-- **GPU backends**, in order: NVML (feature `nvidia`, no link-time dependency) → Linux sysfs
-  `gpu_busy_percent` (AMD) → sysinfo `Gpus` (Windows PDH, macOS).
+- **GPU backends**: NVML for NVIDIA cards (feature `nvidia`, no link-time dependency); for the rest
+  Linux sysfs `gpu_busy_percent` (AMD), else sysinfo `Gpus` (Windows PDH, macOS).
 - **Feedback guard**: platomon's own CPU (per-core % ÷ cores) is subtracted from system CPU.
 - **Activity score**: weighted mean over available metrics. For RAM it uses the rate of change, since
   a fill level isn't activity.

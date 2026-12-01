@@ -132,12 +132,17 @@ mod daemon {
         }
     }
 
+    /// How many disks (as listed) give their temperature.
+    fn disks(m: &RawMetrics) -> String {
+        format!("disk temperatures: {} of {} disks", m.disks.iter().filter(|d| d.temp.is_some()).count(), m.disks.len())
+    }
+
     /// Sample while wanted.
     fn sample(shared: &Shared, interval: Duration) {
         let Some(mut sampler) = Sampler::new() else { return };
         let note = |name: String| Source { name, working: true, note: String::new() };
         shared.lock().sources =
-            vec![note(format!("GPU load: {}", sampler.gpu_backend())), note(format!("sensors: {}", sampler.sensor_sources()))];
+            vec![note(format!("GPU: {}", sampler.gpu_backend())), note(format!("sensors: {}", sampler.sensor_sources()))];
         let mut last = Instant::now();
         let mut cpu = CpuSensors::default();
         loop {
@@ -165,6 +170,7 @@ mod daemon {
             s.sources.truncate(1);
             s.sources.push(note(format!("sensors: {sources}")));
             s.sources.push(cpu.source());
+            s.sources.push(note(disks(&m)));
             s.put(&RawMetrics { cpu_self: None, ..m });
             drop(s);
             shared.news.notify_all();
@@ -185,8 +191,14 @@ mod daemon {
             }
             std::thread::sleep(Duration::from_millis(150));
         }
+        // (a disk may take a while to answer)
+        let start = Instant::now();
+        while !s.disk_temps(&mut m) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        s.disk_temps(&mut m);
         let (c, readings) = to_wire(&m);
-        println!("GPU load: {}; sensors: {}", s.gpu_backend(), s.sensor_sources());
+        println!("GPU: {}; sensors: {}; {}", s.gpu_backend(), s.sensor_sources(), disks(&m));
         let x = cpu.source();
         println!("{}: {}", x.name, if x.working { "working" } else { &x.note });
         for d in &c.devices {

@@ -48,6 +48,34 @@ pub struct IoSample {
     pub a_bps: f64,
     /// write / tx
     pub b_bps: f64,
+    /// A disk's temperature, degrees Celsius.
+    pub temp: Option<f32>,
+}
+
+/// One GPU's readings, each if it gives it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuSample {
+    /// The same from sample to sample.
+    pub id: String,
+    pub name: String,
+    /// Utilisation, and its memory controller's, 0..=100.
+    pub util: Option<f32>,
+    pub mem_util: Option<f32>,
+    /// Core temperature, degrees Celsius.
+    pub temp: Option<f32>,
+    /// Core clock now and the most it can reach, MHz.
+    pub clock: Option<f32>,
+    pub clock_max: Option<f32>,
+    /// Core voltage, V.
+    pub volt: Option<f32>,
+}
+
+impl GpuSample {
+    /// The busiest (ties, or none saying: the first).
+    pub fn busiest(list: &[GpuSample]) -> Option<&GpuSample> {
+        let load = |g: &GpuSample| g.util.unwrap_or(-1.0);
+        list.iter().reduce(|a, b| if load(b) > load(a) { b } else { a })
+    }
 }
 
 impl IoSample {
@@ -84,6 +112,9 @@ pub struct RawMetrics {
     pub cpu_cores: Vec<f32>,
     /// Temperatures, clocks and voltages.
     pub sensors: SensorSample,
+    /// Each GPU, where they are told apart; the single readings above are
+    /// the busiest one's, never a mix.
+    pub gpus: Vec<GpuSample>,
     /// Per disk (empty when unavailable).
     pub disks: Vec<IoSample>,
     /// Per network adapter, loopback excluded (empty when unavailable).

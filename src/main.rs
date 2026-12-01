@@ -672,6 +672,11 @@ fn list(what: ListWhat) {
             let cores: Vec<String> = m.cpu_cores.iter().map(|c| format!("{c:.0}")).collect();
             println!("Cores (use with cpu:N, or --split-cpu): {} [{}%]", cores.len(), cores.join(" "));
             println!("GPU: {}", m.gpu_util.map_or("n/a".into(), |g| format!("{g:.0}%")));
+            if m.gpus.len() > 1 {
+                for g in &m.gpus {
+                    println!("  {:<40} {}", g.name, g.util.map_or("n/a".into(), |u| format!("{u:.0}%")));
+                }
+            }
             let s = &m.sensors;
             let val = |v: Option<f32>, unit: &str, digits: usize| v.map_or("n/a".into(), |v| format!("{v:.digits$} {unit}"));
             println!("\nSensors:");
@@ -682,13 +687,14 @@ fn list(what: ListWhat) {
                 println!("  (on Windows the CPU's temperature and voltage come from platomon-service, or from");
                 println!("   LibreHardwareMonitor or OpenHardwareMonitor while it runs)");
             }
-            println!("\nDisks (use with disk-dev:NAME):");
+            println!("\nDisks (use with disk-dev:NAME and disk-temp:NAME):");
             if m.disks.is_empty() {
                 println!("  none with I/O counters (disk-dev will show n/a)");
             }
             for d in &m.disks {
                 let alt = d.alt.as_deref().map(|a| format!("  [{a}]")).unwrap_or_default();
-                println!("  {:<24}{alt:<14} r{:>8.2} w{:>8.2} MB/s", d.name, d.a_bps / 1e6, d.b_bps / 1e6);
+                let temp = d.temp.map_or(String::new(), |t| format!("  {t:.0} \u{b0}C"));
+                println!("  {:<24}{alt:<14} r{:>8.2} w{:>8.2} MB/s{temp}", d.name, d.a_bps / 1e6, d.b_bps / 1e6);
             }
             println!("\nNetwork adapters (use with nic:NAME):");
             if m.nics.is_empty() {

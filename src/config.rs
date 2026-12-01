@@ -40,9 +40,10 @@ impl Default for Weights {
 }
 
 impl Weights {
-    /// A temperature, clock or voltage weighs as its CPU or GPU.
+    /// A temperature, clock or voltage weighs as its CPU, GPU or disk.
     pub fn get(&self, k: MetricKind) -> f32 {
         match k {
+            MetricKind::DiskTemp => self.disk_dev,
             _ if k.is_sensor() => {
                 if k.is_gpu() { self.gpu } else { self.cpu }
             }
