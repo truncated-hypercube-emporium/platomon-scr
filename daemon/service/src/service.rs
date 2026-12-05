@@ -9,6 +9,7 @@ use platomon_proto::SERVICE_NAME;
 use platomon_proto::pipe::{Access, Listener, serve};
 
 use crate::pawnio::{self, IsaBus, LPC_MODULE, MODULE, PawnIo};
+use crate::disks::DiskTemps;
 use crate::sensors::{Msrs, Sensors};
 use crate::vcore::{self, Trouble, Vcore};
 use crate::wide;
@@ -97,7 +98,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         let board = pawnio::board_name().and_then(|b| vcore::board(&b)).ok_or(Trouble::Wrong("this motherboard is not known well enough".into()))?;
         Vcore::open(Box::new(PawnIo::open(&lpc)?), Box::new(IsaBus::open()?), board)
     };
-    let sensors = Arc::new(Sensors::new(Box::new(move || msrs().map_err(Trouble::Wrong)), Box::new(vcore), instance));
+    let sensors = Arc::new(Sensors::new(Box::new(move || msrs().map_err(Trouble::Wrong)), Box::new(vcore), DiskTemps::new(), instance));
     set(RUNNING, false);
     let s = sensors.clone();
     std::thread::spawn(move || {

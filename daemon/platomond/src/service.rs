@@ -1,7 +1,8 @@
 //! The CPU's temperature and voltage from the sensor service (PawnIO),
-//! started when needed. Without it they are not available (unless another
-//! source has them).
+//! and the temperatures of disks only it can read, started when needed.
+//! Without it they are not available (unless another source has them).
 
+use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -24,11 +25,13 @@ pub struct CpuSensors {
     /// Why there are no readings ("": there are).
     note: String,
     installed: bool,
+    /// Its latest disk temperatures, by disk number.
+    disks: HashMap<u32, f32>,
 }
 
 impl Default for CpuSensors {
     fn default() -> Self {
-        Self { client: None, retry: Instant::now(), starting: false, note: "not asked yet".into(), installed: true }
+        Self { client: None, retry: Instant::now(), starting: false, note: "not asked yet".into(), installed: true, disks: HashMap::new() }
     }
 }
 
@@ -65,16 +68,26 @@ impl CpuSensors {
         if self.client.is_none() && Instant::now() >= self.retry {
             self.connect();
         }
-        let Some(c) = &mut self.client else { return false };
+        let Some(c) = &mut self.client else {
+            self.disks.clear();
+            return false;
+        };
         let x = match c.sample() {
             Ok(x) => x,
             Err(e) => {
                 self.note = e.to_string();
                 self.client = None;
                 self.retry = Instant::now() + SOON;
+                self.disks.clear();
                 return false;
             }
         };
+        self.disks = x
+            .readings
+            .iter()
+            .filter(|r| r.metric == Metric::Temp)
+            .filter_map(|r| Some((r.device.strip_prefix("physicaldrive")?.parse().ok()?, r.value as f32)))
+            .collect();
         for r in x.readings.iter().filter(|r| r.device == "cpu") {
             match r.metric {
                 Metric::Temp => s.cpu_temp = Some(r.value as f32),
@@ -82,7 +95,7 @@ impl CpuSensors {
                 _ => {}
             }
         }
-        if x.readings.is_empty() {
+        if !x.readings.iter().any(|r| r.device == "cpu") {
             // (why, in its own words)
             let why = c.catalog().ok().and_then(|c| c.sources.into_iter().find(|s| !s.working));
             self.note = why.map_or("no readings".into(), |s| s.note.chars().filter(|c| !c.is_control()).take(200).collect());
@@ -90,6 +103,11 @@ impl CpuSensors {
         }
         self.note.clear();
         true
+    }
+
+    /// Its latest disk temperatures, by disk number (none without it).
+    pub fn disk_temps(&self) -> HashMap<u32, f32> {
+        self.disks.clone()
     }
 
     /// Don't wait to look for it again (`--once`).

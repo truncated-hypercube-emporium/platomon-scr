@@ -1,11 +1,15 @@
 //! What the service answers: the CPU's temperature and voltage, read when
-//! asked for (and no more than [`EVERY`] so often, however many ask).
+//! asked for (and no more than [`EVERY`] so often, however many ask), and
+//! the temperatures of disks only an administrator can read ([`disks`]).
+//!
+//! [`disks`]: crate::disks
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use platomon_proto::{Catalog, Device, Kind, Metric, Provider, Reading, Snapshot, Source};
 
+use crate::disks::{DiskTemps, device_id};
 use crate::vcore::{Trouble, Vcore};
 
 /// Readings are taken no more often than this...
@@ -80,6 +84,9 @@ struct State {
     seq: u64,
     elapsed: f64,
     readings: Vec<Reading>,
+    disks: Option<DiskTemps>,
+    /// The disks looked after, by number.
+    found: Vec<u32>,
     /// When anyone last asked.
     asked: Instant,
 }
@@ -90,10 +97,10 @@ pub struct Sensors {
 }
 
 impl Sensors {
-    pub fn new(msrs: Open<Box<dyn Msrs>>, vcore: Open<Vcore>, instance: u64) -> Self {
+    pub fn new(msrs: Open<Box<dyn Msrs>>, vcore: Open<Vcore>, disks: Option<DiskTemps>, instance: u64) -> Self {
         let now = Instant::now();
         let (msrs, vcore) = (Part::new(msrs), Part::new(vcore));
-        let state = State { msrs, vcore, taken: None, seq: 0, elapsed: 1.0, readings: vec![], asked: now };
+        let state = State { msrs, vcore, taken: None, seq: 0, elapsed: 1.0, readings: vec![], disks, found: vec![], asked: now };
         Self { state: Mutex::new(state), instance }
     }
 
@@ -134,12 +141,18 @@ impl State {
         for (metric, value) in [(Metric::Temp, temp), (Metric::Volt, volt)] {
             self.readings.extend(value.map(|value| Reading { device: "cpu".into(), metric, value }));
         }
+        if let Some(d) = &self.disks {
+            let (found, temps) = d.latest();
+            self.found = found;
+            self.readings.extend(temps.into_iter().map(|(n, t)| Reading { device: device_id(n), metric: Metric::Temp, value: f64::from(t) }));
+        }
     }
 
-    /// The catalog's revision: the devices never change, whether a source
-    /// works can.
+    /// The catalog's revision: it moves on when a source starts or stops
+    /// working, or the disks looked after change.
     fn rev(&self) -> u32 {
-        1 + u32::from(self.msrs.now.is_err()) + 2 * u32::from(self.vcore.now.is_err())
+        let disks = self.found.iter().fold(0u32, |m, &d| m | 1u32.wrapping_shl(d));
+        1 + u32::from(self.msrs.now.is_err()) + 2 * u32::from(self.vcore.now.is_err()) + 4 * (disks % (1 << 29))
     }
 }
 
@@ -156,7 +169,8 @@ impl Provider for Sensors {
         let s = self.lock();
         let sources = vec![s.msrs.source("CPU temperature"), s.vcore.source("CPU voltage")];
         let cpu = Device { id: "cpu".into(), kind: Kind::Cpu, name: "CPU".into(), alt: None };
-        Catalog { rev: s.rev(), devices: vec![cpu], sources }
+        let disks = s.found.iter().map(|&d| Device { id: device_id(d), kind: Kind::Disk, name: format!("PhysicalDrive{d}"), alt: None });
+        Catalog { rev: s.rev(), devices: std::iter::once(cpu).chain(disks).collect(), sources }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -206,7 +220,7 @@ mod tests {
         let regs: HashMap<u32, u64> = [(0x1A2, 0x641200), (0x1B1, 0x882d0000)].into();
         let sim = Sim::new(Chip::new());
         let chip = sim.clone();
-        let s = Sensors::new(Box::new(move || Ok(Box::new(Fake(regs.clone(), c.clone())))), Box::new(move || open(&sim)), 1);
+        let s = Sensors::new(Box::new(move || Ok(Box::new(Fake(regs.clone(), c.clone())))), Box::new(move || open(&sim)), None, 1);
         for _ in 0..1000 {
             assert_eq!(s.snapshot().readings.len(), 2);
         }
@@ -219,7 +233,7 @@ mod tests {
 
     #[test]
     fn without_pawnio_it_says_why() {
-        let s = Sensors::new(Box::new(|| Err(Trouble::Wrong("PawnIO is not installed".into()))), Box::new(|| Err(Trouble::Wrong("no known board".into()))), 1);
+        let s = Sensors::new(Box::new(|| Err(Trouble::Wrong("PawnIO is not installed".into()))), Box::new(|| Err(Trouble::Wrong("no known board".into()))), None, 1);
         assert!(s.snapshot().readings.is_empty());
         let c = s.catalog();
         assert_eq!((c.sources[0].working, c.sources[0].note.as_str()), (false, "PawnIO is not installed"));
@@ -232,7 +246,7 @@ mod tests {
         let sim = Sim::new(Chip::new());
         let chip = sim.clone();
         let regs: HashMap<u32, u64> = [(0x1A2, 0x641200), (0x1B1, 0x882d0000)].into();
-        let s = Sensors::new(Box::new(move || Ok(Box::new(Fake(regs.clone(), Arc::default())))), Box::new(move || open(&sim)), 1);
+        let s = Sensors::new(Box::new(move || Ok(Box::new(Fake(regs.clone(), Arc::default())))), Box::new(move || open(&sim)), None, 1);
         assert_eq!(s.snapshot().readings.len(), 2);
         let rev = s.catalog().rev;
         // others use the chip for a while: gone, then back within seconds

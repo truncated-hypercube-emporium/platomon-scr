@@ -8,7 +8,236 @@
 //! * On Windows (screensaver build) [`OutputMeter`] reads the default output
 //!   device — the one selected in Windows sound settings — on a background
 //!   thread: its WASAPI peak meter, and a loopback capture of what it plays for
-//!   the spectrum. It follows a switch to another device.
+//!   the spectrum. It follows a switch to another device. Another output, or a
+//!   microphone or line in, can be chosen instead ([`SoundSource`]).
+
+/// What the sound features listen to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SoundSource {
+    /// Nothing.
+    Off,
+    /// What the default output device plays.
+    #[default]
+    Output,
+    /// The default input device (a microphone, a line in).
+    Input,
+    /// What one output device plays (its Windows device id).
+    OutputDevice(String),
+    /// One input device.
+    InputDevice(String),
+}
+
+impl SoundSource {
+    /// Longer than any device id.
+    const ID_MAX: usize = 256;
+
+    /// `off`, `output`, `input`, `output:ID` or `input:ID`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let (kind, id) = s.split_once(':').map_or((s, None), |(k, i)| (k, Some(i.trim())));
+        if id.is_some_and(|i| i.is_empty() || i.len() > Self::ID_MAX || i.chars().any(char::is_control)) {
+            return None;
+        }
+        match (kind.to_ascii_lowercase().as_str(), id) {
+            ("off", None) => Some(Self::Off),
+            ("output", None) => Some(Self::Output),
+            ("input", None) => Some(Self::Input),
+            ("output", Some(i)) => Some(Self::OutputDevice(i.into())),
+            ("input", Some(i)) => Some(Self::InputDevice(i.into())),
+            _ => None,
+        }
+    }
+
+    pub fn id(&self) -> String {
+        match self {
+            Self::Off => "off".into(),
+            Self::Output => "output".into(),
+            Self::Input => "input".into(),
+            Self::OutputDevice(i) => format!("output:{i}"),
+            Self::InputDevice(i) => format!("input:{i}"),
+        }
+    }
+
+    /// Listens to a microphone or line in, not to what is played.
+    pub fn is_input(&self) -> bool {
+        matches!(self, Self::Input | Self::InputDevice(_))
+    }
+}
+
+/// Most channels told apart (7.1 sound); a device's further ones count in
+/// the mix only.
+pub const MAX_CHANNELS: usize = 8;
+
+/// The channels by their place in a device's frames (the usual Windows
+/// order): (id, name, short name).
+pub const CHANNEL_NAMES: [(&str, &str, &str); MAX_CHANNELS] = [
+    ("left", "Left", "L"),
+    ("right", "Right", "R"),
+    ("centre", "Centre", "C"),
+    ("lfe", "LFE (subwoofer)", "LFE"),
+    ("rear-left", "Rear left", "RL"),
+    ("rear-right", "Rear right", "RR"),
+    ("side-left", "Side left", "SL"),
+    ("side-right", "Side right", "SR"),
+];
+
+/// Which of a sound's channels something follows: all of them mixed, or
+/// one (by its place: 0 = left, 1 = right, ...; a mono device's one channel
+/// is the left).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SoundChannel {
+    #[default]
+    Mix,
+    Ch(u8),
+}
+
+impl SoundChannel {
+    /// `mix`, a channel's id (`left`, `rear-right`, ...) or its number from
+    /// 1 (`centre`, `center` and `3` are the same).
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase().replace(['_', ' '], "-").replace("center", "centre");
+        if s == "mix" {
+            return Some(Self::Mix);
+        }
+        if let Ok(n) = s.parse::<usize>() {
+            return (1..=MAX_CHANNELS).contains(&n).then(|| Self::Ch(n as u8 - 1));
+        }
+        CHANNEL_NAMES.iter().position(|(id, _, _)| *id == s).map(|i| Self::Ch(i as u8))
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Mix => "mix",
+            Self::Ch(i) => CHANNEL_NAMES[(i as usize).min(MAX_CHANNELS - 1)].0,
+        }
+    }
+
+    /// As the dialogs show it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mix => "Mix (all channels)",
+            Self::Ch(i) => CHANNEL_NAMES[(i as usize).min(MAX_CHANNELS - 1)].1,
+        }
+    }
+
+    /// As the stats bar and tags show it.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Mix => "mix",
+            Self::Ch(i) => CHANNEL_NAMES[(i as usize).min(MAX_CHANNELS - 1)].2,
+        }
+    }
+
+    pub const ALL: [SoundChannel; MAX_CHANNELS + 1] = [
+        Self::Mix,
+        Self::Ch(0),
+        Self::Ch(1),
+        Self::Ch(2),
+        Self::Ch(3),
+        Self::Ch(4),
+        Self::Ch(5),
+        Self::Ch(6),
+        Self::Ch(7),
+    ];
+}
+
+/// The parts of the spectrum the band gains and the sound metrics use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandPart {
+    /// Up to [`MID_HZ`].
+    Bass,
+    Mid,
+    /// From [`TREBLE_HZ`].
+    Treble,
+}
+
+/// Where the bass ends and the treble starts, Hz (by a band's centre).
+pub const MID_HZ: f32 = 250.0;
+pub const TREBLE_HZ: f32 = 4000.0;
+
+impl BandPart {
+    /// The part band `b` belongs to.
+    pub fn of(b: usize) -> Self {
+        let c = band_centre(b);
+        if c < MID_HZ {
+            Self::Bass
+        } else if c < TREBLE_HZ {
+            Self::Mid
+        } else {
+            Self::Treble
+        }
+    }
+}
+
+/// How loud a part of the spectrum is: its bands' tilt-corrected mean
+/// (as [`band_mix`] hears a solid's slice).
+pub fn part_level(bands: &[f32; BANDS], part: BandPart) -> f32 {
+    let (mut sum, mut n) = (0.0f32, 0usize);
+    for (b, &a) in bands.iter().enumerate().filter(|(b, _)| BandPart::of(*b) == part) {
+        sum += tilt(b) * if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+        n += 1;
+    }
+    if n == 0 { 0.0 } else { (sum / n as f32).min(1.0) }
+}
+
+/// What is done to a sound before anything follows it (the Inputs
+/// dialog's sound settings; channel gains are the meter's own).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoundTuning {
+    /// Multiplies the level and the bands (Sensitivity).
+    pub gain: f32,
+    /// A peak below this (0..=1 of full scale, before `gain`) counts as
+    /// silence; 0 = no gate.
+    pub gate: f32,
+    /// The bass, mid and treble bands' multipliers.
+    pub parts: [f32; 3],
+}
+
+impl Default for SoundTuning {
+    fn default() -> Self {
+        Self { gain: 1.0, gate: 0.0, parts: [1.0; 3] }
+    }
+}
+
+impl SoundTuning {
+    /// A gate `db` decibels below full scale (0 = none) as an amplitude.
+    pub fn gate_of_db(db: u8) -> f32 {
+        if db == 0 { 0.0 } else { 10f32.powf(-(db as f32) / 20.0) }
+    }
+
+    /// The peak and band amplitudes as they are followed.
+    pub fn apply(&self, peak: f32, bands: &[f32; BANDS]) -> Heard {
+        let peak = if peak.is_finite() { peak.max(0.0) } else { 0.0 };
+        if peak < self.gate {
+            return Heard::default();
+        }
+        let mut out = [0.0; BANDS];
+        for (b, (o, &a)) in out.iter_mut().zip(bands).enumerate() {
+            let part = match BandPart::of(b) {
+                BandPart::Bass => self.parts[0],
+                BandPart::Mid => self.parts[1],
+                BandPart::Treble => self.parts[2],
+            };
+            *o = if a.is_finite() { a.max(0.0) * part * self.gain } else { 0.0 };
+        }
+        Heard { peak: peak * self.gain, bands: out }
+    }
+}
+
+/// What one channel (or the mix) sounded like since it was last asked: its
+/// highest peak and its latest band amplitudes, tuned.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Heard {
+    pub peak: f32,
+    pub bands: [f32; BANDS],
+}
+
+/// A sound device that is there now: its source, and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundDevice {
+    pub source: SoundSource,
+    pub name: String,
+}
 
 /// Readings → smooth, auto-gained level.
 #[derive(Debug, Clone)]
@@ -327,11 +556,11 @@ impl Analyzer {
 }
 
 #[cfg(all(windows, feature = "screensaver"))]
-pub use win::OutputMeter;
+pub use win::{OutputMeter, sound_devices};
 
 #[cfg(all(windows, feature = "screensaver"))]
 mod win {
-    use super::{Analyzer, BANDS, FFT_N};
+    use super::{Analyzer, BANDS, FFT_N, MAX_CHANNELS, SoundChannel, SoundDevice, SoundSource};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -352,7 +581,27 @@ mod win {
     const CLSCTX_ALL: u32 = 0x17;
     const COINIT_MULTITHREADED: u32 = 0;
     const E_RENDER: i32 = 0;
+    const E_CAPTURE: i32 = 1;
     const E_CONSOLE: i32 = 0;
+    const DEVICE_STATE_ACTIVE: u32 = 1;
+    const STGM_READ: u32 = 0;
+    const VT_LPWSTR: u16 = 31;
+    /// Most devices listed, each way.
+    const DEVICES_MAX: u32 = 64;
+
+    #[repr(C)]
+    struct PropertyKey(Guid, u32);
+    /// PKEY_Device_FriendlyName.
+    const FRIENDLY_NAME: PropertyKey =
+        PropertyKey(Guid(0xA45C_254E, 0xDF1C, 0x4EFD, [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0]), 14);
+
+    /// PROPVARIANT: its kind, then a value two pointers wide.
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        reserved: [u16; 3],
+        value: [*mut u16; 2],
+    }
     const AUDCLNT_SHAREMODE_SHARED: i32 = 0;
     const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
@@ -372,6 +621,7 @@ mod win {
             out: *mut *mut c_void,
         ) -> i32;
         fn CoTaskMemFree(p: *mut c_void);
+        fn PropVariantClear(v: *mut PropVariant) -> i32;
     }
 
     /// Slot `i` of a COM object's vtable.
@@ -407,32 +657,164 @@ mod win {
         (hr >= 0 && !e.is_null()).then(|| Com(e))
     }
 
-    /// The default output device and its id.
-    fn default_device(e: &Com) -> Option<(Com, Vec<u16>)> {
-        // SAFETY: IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4) and
-        // IMMDevice::GetId (slot 5) with valid out pointers; the id string is
-        // copied, then freed with CoTaskMemFree as documented.
+    /// # Safety
+    /// `p` must be a NUL-terminated string.
+    unsafe fn text(p: *const u16) -> Vec<u16> {
+        // SAFETY: the caller's string, up to its NUL.
+        unsafe {
+            let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+            std::slice::from_raw_parts(p, n).to_vec()
+        }
+    }
+
+    /// A device's id (empty when it gives none).
+    fn device_id(dev: &Com) -> Vec<u16> {
+        // SAFETY: IMMDevice::GetId (slot 5) with a valid out pointer; the
+        // string is copied, then freed with CoTaskMemFree as documented.
+        unsafe {
+            let get_id: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 = std::mem::transmute(slot(dev.0, 5));
+            let mut p = std::ptr::null_mut();
+            if get_id(dev.0, &mut p) < 0 || p.is_null() {
+                return Vec::new();
+            }
+            let id = text(p);
+            CoTaskMemFree(p as *mut c_void);
+            id
+        }
+    }
+
+    /// The default output (or input) device.
+    fn default_device(e: &Com, flow: i32) -> Option<Com> {
+        // SAFETY: IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4) with
+        // a valid out pointer.
         unsafe {
             let get_default: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
                 std::mem::transmute(slot(e.0, 4));
             let mut dev = std::ptr::null_mut();
-            if get_default(e.0, E_RENDER, E_CONSOLE, &mut dev) < 0 || dev.is_null() {
+            (get_default(e.0, flow, E_CONSOLE, &mut dev) >= 0 && !dev.is_null()).then(|| Com(dev))
+        }
+    }
+
+    /// The device with this id, if it is there and in use.
+    fn device(e: &Com, id: &str) -> Option<Com> {
+        let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: IMMDeviceEnumerator::GetDevice (slot 5) with a
+        // NUL-terminated id, IMMDevice::GetState (slot 6); valid out pointers.
+        unsafe {
+            let get: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 = std::mem::transmute(slot(e.0, 5));
+            let mut dev = std::ptr::null_mut();
+            if get(e.0, wide.as_ptr(), &mut dev) < 0 || dev.is_null() {
                 return None;
             }
             let dev = Com(dev);
-            let get_id: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 = std::mem::transmute(slot(dev.0, 5));
-            let mut p = std::ptr::null_mut();
-            let mut id = Vec::new();
-            if get_id(dev.0, &mut p) >= 0 && !p.is_null() {
-                let mut n = 0;
-                while *p.add(n) != 0 {
-                    n += 1;
-                }
-                id.extend_from_slice(std::slice::from_raw_parts(p, n));
-                CoTaskMemFree(p as *mut c_void);
-            }
-            Some((dev, id))
+            let get_state: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = std::mem::transmute(slot(dev.0, 6));
+            let mut state = 0;
+            (get_state(dev.0, &mut state) >= 0 && state == DEVICE_STATE_ACTIVE).then_some(dev)
         }
+    }
+
+    /// The device to listen to for `source`, and its id. An output device
+    /// that is gone gives way to the default one; a microphone never to
+    /// another microphone.
+    fn find_device(e: &Com, source: &SoundSource) -> Option<(Com, Vec<u16>)> {
+        let dev = match source {
+            SoundSource::Off => None,
+            SoundSource::Output => default_device(e, E_RENDER),
+            SoundSource::Input => default_device(e, E_CAPTURE),
+            SoundSource::OutputDevice(id) => device(e, id).or_else(|| default_device(e, E_RENDER)),
+            SoundSource::InputDevice(id) => device(e, id),
+        }?;
+        let id = device_id(&dev);
+        Some((dev, id))
+    }
+
+    /// A device's name, as Windows shows it.
+    fn device_name(dev: &Com) -> Option<String> {
+        // SAFETY: IMMDevice::OpenPropertyStore (slot 4) and
+        // IPropertyStore::GetValue (slot 5) with valid out pointers; a
+        // VT_LPWSTR value's first pointer is a NUL-terminated string until
+        // PropVariantClear.
+        unsafe {
+            let open: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = std::mem::transmute(slot(dev.0, 4));
+            let mut store = std::ptr::null_mut();
+            if open(dev.0, STGM_READ, &mut store) < 0 || store.is_null() {
+                return None;
+            }
+            let store = Com(store);
+            let get: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 =
+                std::mem::transmute(slot(store.0, 5));
+            let mut v = PropVariant { vt: 0, reserved: [0; 3], value: [std::ptr::null_mut(); 2] };
+            if get(store.0, &FRIENDLY_NAME, &mut v) < 0 {
+                return None;
+            }
+            let name = (v.vt == VT_LPWSTR && !v.value[0].is_null()).then(|| String::from_utf16_lossy(&text(v.value[0])));
+            PropVariantClear(&mut v);
+            name
+        }
+    }
+
+    /// The devices in use, outputs or inputs.
+    fn devices(e: &Com, flow: i32) -> Vec<SoundDevice> {
+        let mut out = Vec::new();
+        // SAFETY: IMMDeviceEnumerator::EnumAudioEndpoints (slot 3),
+        // IMMDeviceCollection::GetCount (3) and Item (4); valid out pointers.
+        unsafe {
+            let list: unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32 = std::mem::transmute(slot(e.0, 3));
+            let mut all = std::ptr::null_mut();
+            if list(e.0, flow, DEVICE_STATE_ACTIVE, &mut all) < 0 || all.is_null() {
+                return out;
+            }
+            let all = Com(all);
+            let count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = std::mem::transmute(slot(all.0, 3));
+            let item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = std::mem::transmute(slot(all.0, 4));
+            let mut n = 0;
+            if count(all.0, &mut n) < 0 {
+                return out;
+            }
+            for i in 0..n.min(DEVICES_MAX) {
+                let mut dev = std::ptr::null_mut();
+                if item(all.0, i, &mut dev) < 0 || dev.is_null() {
+                    continue;
+                }
+                let dev = Com(dev);
+                let (Ok(id), Some(name)) = (String::from_utf16(&device_id(&dev)), device_name(&dev)) else { continue };
+                if id.is_empty() {
+                    continue;
+                }
+                let source = if flow == E_CAPTURE { SoundSource::InputDevice(id) } else { SoundSource::OutputDevice(id) };
+                out.push(SoundDevice { source, name });
+            }
+        }
+        out
+    }
+
+    /// Run `f` with the device enumerator, on this thread.
+    fn with_enumerator<R>(f: impl FnOnce(&Com) -> R) -> Option<R> {
+        // SAFETY: balanced with CoUninitialize below on this thread.
+        let init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) } >= 0;
+        let r = enumerator().map(|e| f(&e));
+        if init {
+            // SAFETY: matches the successful CoInitializeEx; every COM
+            // pointer has been released.
+            unsafe { CoUninitialize() };
+        }
+        r
+    }
+
+    /// The sound devices there are now, outputs first. Nothing is listened
+    /// to. (On a thread of its own: the caller's may have COM set up its way.)
+    pub fn sound_devices() -> Vec<SoundDevice> {
+        std::thread::spawn(|| {
+            with_enumerator(|e| {
+                let mut all = devices(e, E_RENDER);
+                all.extend(devices(e, E_CAPTURE));
+                all
+            })
+        })
+        .join()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
     }
 
     /// IMMDevice::Activate (slot 3).
@@ -464,7 +846,8 @@ mod win {
         I16,
     }
 
-    /// A loopback capture of everything the device plays.
+    /// A capture of an input device, or (loopback) of everything an output
+    /// device plays.
     struct Capture {
         client: Com,
         capture: Com,
@@ -474,7 +857,7 @@ mod win {
     }
 
     impl Capture {
-        fn open(dev: &Com) -> Option<Self> {
+        fn open(dev: &Com, loopback: bool) -> Option<Self> {
             let client = activate(dev, &IID_IAUDIO_CLIENT)?;
             // SAFETY: IAudioClient GetMixFormat (8), Initialize (3),
             // GetService (14), Start (10) with valid pointers; the mix format
@@ -502,7 +885,8 @@ mod win {
                 let init: unsafe extern "system" fn(*mut c_void, i32, u32, i64, i64, *const u8, *const Guid) -> i32 =
                     std::mem::transmute(slot(client.0, 3));
                 // 200 ms shared-mode buffer.
-                let hr = init(client.0, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, fmt, std::ptr::null());
+                let flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+                let hr = init(client.0, AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, fmt, std::ptr::null());
                 CoTaskMemFree(fmt as *mut c_void);
                 let sample = sample?;
                 if hr < 0 || channels == 0 || rate <= 0.0 {
@@ -523,9 +907,9 @@ mod win {
             }
         }
 
-        /// Pass every captured frame (mono mix) to `push`. Err = the stream
-        /// broke (device gone): reopen.
-        fn drain(&self, mut push: impl FnMut(f32)) -> Result<(), ()> {
+        /// Pass every captured frame (its channels' samples, full scale 1)
+        /// to `push`. Err = the stream broke (device gone): reopen.
+        fn drain(&self, mut push: impl FnMut(&[f32])) -> Result<(), ()> {
             // SAFETY: IAudioCaptureClient GetNextPacketSize (5), GetBuffer (3)
             // and ReleaseBuffer (4); the buffer holds `frames × channels`
             // samples of the negotiated format until ReleaseBuffer.
@@ -552,20 +936,24 @@ mod win {
                         return Ok(());
                     }
                     let (n, ch) = (frames as usize, self.channels);
+                    let mut frame = vec![0.0f32; ch];
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
-                        (0..n).for_each(|_| push(0.0));
+                        (0..n).for_each(|_| push(&frame));
                     } else {
                         match self.sample {
                             Sample::F32 => {
                                 let s = std::slice::from_raw_parts(data as *const f32, n * ch);
                                 for f in s.chunks_exact(ch) {
-                                    push(f.iter().sum::<f32>() / ch as f32);
+                                    push(f);
                                 }
                             }
                             Sample::I16 => {
                                 let s = std::slice::from_raw_parts(data as *const i16, n * ch);
                                 for f in s.chunks_exact(ch) {
-                                    push(f.iter().map(|&v| v as f32 / 32768.0).sum::<f32>() / ch as f32);
+                                    for (o, &v) in frame.iter_mut().zip(f) {
+                                        *o = v as f32 / 32768.0;
+                                    }
+                                    push(&frame);
                                 }
                             }
                         }
@@ -586,7 +974,7 @@ mod win {
         }
     }
 
-    /// The default output device's meter and capture.
+    /// A device's meter and capture.
     struct Source {
         id: Vec<u16>,
         meter: Option<Com>,
@@ -594,65 +982,88 @@ mod win {
     }
 
     impl Source {
-        fn open(dev: &Com, id: Vec<u16>) -> Self {
-            Self { id, meter: activate(dev, &IID_IAUDIO_METER_INFORMATION), capture: Capture::open(dev) }
+        fn open(dev: &Com, id: Vec<u16>, loopback: bool) -> Self {
+            Self { id, meter: activate(dev, &IID_IAUDIO_METER_INFORMATION), capture: Capture::open(dev, loopback) }
         }
     }
 
-    /// Reads the default output device on a background thread.
-    pub struct OutputMeter {
+    /// What one view (the mix, or one channel) publishes.
+    #[derive(Default)]
+    struct Shared {
         /// Highest peak since the last [`OutputMeter::take_peak`], as f32 bits.
-        peak: Arc<AtomicU32>,
-        bands: Arc<Mutex<[f32; BANDS]>>,
+        peak: AtomicU32,
+        bands: Mutex<[f32; BANDS]>,
+    }
+
+    /// The meter thread's own state for one view.
+    struct View {
+        channel: SoundChannel,
+        ring: Vec<f32>,
+        /// Highest |sample| since it was last published.
+        peak: f32,
+        shared: Arc<Shared>,
+    }
+
+    /// Reads a sound device (the default output, unless another was chosen)
+    /// on a background thread: the mix of its channels and any of them on
+    /// its own, each its peak and spectrum.
+    pub struct OutputMeter {
+        views: Vec<(SoundChannel, Arc<Shared>)>,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl OutputMeter {
         const POLL: Duration = Duration::from_millis(5);
-        /// Check this often whether the default device changed.
+        /// Check this often whether the device to listen to changed.
         const CHECK: Duration = Duration::from_secs(2);
         /// New samples between spectra (about 10 ms at 48 kHz).
         const HOP: usize = 512;
         /// No samples for this long = silence (loopback sends nothing then).
         const QUIET: Duration = Duration::from_millis(100);
 
-        pub fn spawn() -> Self {
-            let peak = Arc::new(AtomicU32::new(0));
-            let bands = Arc::new(Mutex::new([0.0; BANDS]));
+        /// Listen to `source` for each of `views`, each channel's samples
+        /// first multiplied by its `gains` entry.
+        pub fn spawn(source: SoundSource, gains: [f32; MAX_CHANNELS], views: &[SoundChannel]) -> Self {
+            let mut wanted: Vec<SoundChannel> = Vec::new();
+            for &v in views {
+                if !wanted.contains(&v) {
+                    wanted.push(v);
+                }
+            }
+            let views: Vec<(SoundChannel, Arc<Shared>)> = wanted.into_iter().map(|c| (c, Arc::default())).collect();
             let stop = Arc::new(AtomicBool::new(false));
-            let (p, b, s) = (peak.clone(), bands.clone(), stop.clone());
+            let (mine, s) = (views.iter().map(|(c, sh)| (*c, sh.clone())).collect::<Vec<_>>(), stop.clone());
             let thread = std::thread::Builder::new()
                 .name("platomon-audio".into())
                 .spawn(move || {
-                    // SAFETY: balanced with CoUninitialize below on this thread.
-                    let init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) } >= 0;
-                    if let Some(e) = enumerator() {
-                        Self::poll(&e, &p, &b, &s);
-                    }
-                    if init {
-                        // SAFETY: matches the successful CoInitializeEx.
-                        unsafe { CoUninitialize() };
-                    }
+                    let mut views: Vec<View> =
+                        mine.into_iter().map(|(channel, shared)| View { channel, ring: vec![0.0; FFT_N], peak: 0.0, shared }).collect();
+                    with_enumerator(|e| Self::poll(e, &source, &gains, &mut views, &s));
                 })
                 .ok();
-            Self { peak, bands, stop, thread }
+            Self { views, stop, thread }
         }
 
-        fn poll(e: &Com, peak: &AtomicU32, bands: &Mutex<[f32; BANDS]>, stop: &AtomicBool) {
+        fn poll(e: &Com, source: &SoundSource, gains: &[f32; MAX_CHANNELS], views: &mut [View], stop: &AtomicBool) {
             let mut src: Option<Source> = None;
             let mut checked: Option<Instant> = None;
-            let mut ring = vec![0.0f32; FFT_N];
             let mut write = 0usize;
             let mut fresh = 0usize;
             let mut block = vec![0.0f32; FFT_N];
             let mut analyzer = Analyzer::new();
             let mut last_data = Instant::now();
+            // With every channel as it is, the mix's peak is the device's
+            // own meter (it reads even where capturing doesn't).
+            let unity = gains.iter().all(|&g| g == 1.0);
+            let mut gained = [0.0f32; MAX_CHANNELS];
             while !stop.load(Ordering::Relaxed) {
                 if checked.is_none_or(|t| t.elapsed() >= Self::CHECK) {
                     checked = Some(Instant::now());
-                    match default_device(e) {
-                        Some((dev, id)) if src.as_ref().is_none_or(|s| s.id != id) => src = Some(Source::open(&dev, id)),
+                    match find_device(e, source) {
+                        Some((dev, id)) if src.as_ref().is_none_or(|s| s.id != id) => {
+                            src = Some(Source::open(&dev, id, !source.is_input()));
+                        }
                         None => src = None,
                         _ => {}
                     }
@@ -660,24 +1071,53 @@ mod win {
                 let mut broken = false;
                 let mut rate = 0.0;
                 if let Some(s) = &src {
+                    let metered = unity || s.capture.is_none();
                     match s.meter.as_ref().map(read_peak) {
-                        Some(Some(v)) => {
-                            // Non-negative f32s order like their bit patterns.
+                        Some(Some(v)) if metered => {
                             let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-                            peak.fetch_max(v.to_bits(), Ordering::Relaxed);
+                            for w in views.iter_mut().filter(|w| w.channel == SoundChannel::Mix) {
+                                w.peak = w.peak.max(v);
+                            }
                         }
                         Some(None) => broken = true,
-                        None => {}
+                        _ => {}
                     }
                     if let Some(c) = &s.capture {
                         rate = c.rate;
-                        let r = c.drain(|v| {
-                            ring[write] = v;
+                        let r = c.drain(|f| {
+                            let (mut sum, mut loud) = (0.0f32, 0.0f32);
+                            for (i, &v) in f.iter().enumerate() {
+                                let g = v * gains.get(i).copied().unwrap_or(gains[MAX_CHANNELS - 1]);
+                                if let Some(x) = gained.get_mut(i) {
+                                    *x = g;
+                                }
+                                sum += g;
+                                loud = loud.max(g.abs());
+                            }
+                            let mix = sum / f.len().max(1) as f32;
+                            for w in views.iter_mut() {
+                                let (v, p) = match w.channel {
+                                    SoundChannel::Mix => (mix, if metered { 0.0 } else { loud }),
+                                    SoundChannel::Ch(i) if (i as usize) < f.len() => {
+                                        let v = gained[i as usize];
+                                        (v, v.abs())
+                                    }
+                                    // (a channel the device hasn't got: silence)
+                                    SoundChannel::Ch(_) => (0.0, 0.0),
+                                };
+                                w.ring[write] = if v.is_finite() { v } else { 0.0 };
+                                w.peak = w.peak.max(if p.is_finite() { p } else { 0.0 });
+                            }
                             write = (write + 1) % FFT_N;
                             fresh += 1;
                         });
                         broken |= r.is_err();
                     }
+                }
+                for w in views.iter_mut() {
+                    // Non-negative f32s order like their bit patterns.
+                    w.shared.peak.fetch_max(w.peak.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                    w.peak = 0.0;
                 }
                 if broken {
                     src = None;
@@ -686,31 +1126,42 @@ mod win {
                 if fresh >= Self::HOP && rate > 0.0 {
                     fresh = 0;
                     last_data = Instant::now();
-                    block[..FFT_N - write].copy_from_slice(&ring[write..]);
-                    block[FFT_N - write..].copy_from_slice(&ring[..write]);
-                    let v = analyzer.bands(&block, rate);
-                    if let Ok(mut g) = bands.lock() {
-                        *g = v;
+                    for w in views.iter_mut() {
+                        block[..FFT_N - write].copy_from_slice(&w.ring[write..]);
+                        block[FFT_N - write..].copy_from_slice(&w.ring[..write]);
+                        let v = analyzer.bands(&block, rate);
+                        if let Ok(mut g) = w.shared.bands.lock() {
+                            *g = v;
+                        }
                     }
                 } else if last_data.elapsed() > Self::QUIET {
                     last_data = Instant::now();
-                    ring.fill(0.0);
-                    if let Ok(mut g) = bands.lock() {
-                        *g = [0.0; BANDS];
+                    for w in views.iter_mut() {
+                        w.ring.fill(0.0);
+                        if let Ok(mut g) = w.shared.bands.lock() {
+                            *g = [0.0; BANDS];
+                        }
                     }
                 }
                 std::thread::sleep(Self::POLL);
             }
         }
 
-        /// Highest peak (0..=1) since the last call, then reset.
-        pub fn take_peak(&self) -> f32 {
-            f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
+        /// The views listened to, in the order [`OutputMeter::take_peak`]
+        /// and [`OutputMeter::bands`] number them.
+        pub fn views(&self) -> impl Iterator<Item = SoundChannel> + '_ {
+            self.views.iter().map(|(c, _)| *c)
         }
 
-        /// The latest band amplitudes (all 0 in silence or without capture).
-        pub fn bands(&self) -> [f32; BANDS] {
-            self.bands.lock().map(|g| *g).unwrap_or([0.0; BANDS])
+        /// View `i`'s highest peak (0..=1) since the last call, then reset.
+        pub fn take_peak(&self, i: usize) -> f32 {
+            self.views.get(i).map_or(0.0, |(_, s)| f32::from_bits(s.peak.swap(0, Ordering::Relaxed)))
+        }
+
+        /// View `i`'s latest band amplitudes (all 0 in silence or without
+        /// capture).
+        pub fn bands(&self, i: usize) -> [f32; BANDS] {
+            self.views.get(i).and_then(|(_, s)| s.bands.lock().ok().map(|g| *g)).unwrap_or([0.0; BANDS])
         }
     }
 
@@ -837,14 +1288,15 @@ mod tests {
     #[test]
     #[ignore]
     fn meter_reads_output_device() {
-        let m = OutputMeter::spawn();
+        let m = OutputMeter::spawn(SoundSource::Output, [1.0; MAX_CHANNELS], &[SoundChannel::Mix, SoundChannel::Ch(0), SoundChannel::Mix]);
+        assert_eq!(m.views().collect::<Vec<_>>(), [SoundChannel::Mix, SoundChannel::Ch(0)], "each view once");
         let (mut max, mut bmax) = (0.0f32, [0.0f32; BANDS]);
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            let p = m.take_peak();
-            assert!((0.0..=1.0).contains(&p));
+            let p = m.take_peak(0);
+            assert!((0.0..=1.0).contains(&p) && (0.0..=1.0).contains(&m.take_peak(1)));
             max = max.max(p);
-            for (o, v) in bmax.iter_mut().zip(m.bands()) {
+            for (o, v) in bmax.iter_mut().zip(m.bands(0)) {
                 *o = o.max(v);
             }
         }
@@ -852,6 +1304,84 @@ mod tests {
         eprintln!("highest output peak over 2 s: {max:.3}");
         eprintln!("highest band amplitudes (low→high): {}", bands.join(" "));
         eprintln!("bass-weighted: {:.3}", bass_weighted(&bmax));
+    }
+
+    #[test]
+    fn sound_sources_as_text() {
+        use SoundSource as S;
+        for s in [S::Off, S::Output, S::Input, S::OutputDevice("{0.0.0.0}.{ab}".into()), S::InputDevice("{0.0.1.0}.{CD}".into())] {
+            assert_eq!(S::parse(&s.id()), Some(s));
+        }
+        assert_eq!(S::parse(" OUTPUT "), Some(S::Output));
+        for bad in ["", "speaker", "output:", "input: ", "off:x", "output:a\nb", &format!("input:{}", "x".repeat(300))] {
+            assert_eq!(S::parse(bad), None, "{bad}");
+        }
+        assert!(S::Input.is_input() && !S::OutputDevice("x".into()).is_input());
+    }
+
+    #[test]
+    fn channels_by_name_or_number() {
+        use SoundChannel as C;
+        for c in C::ALL {
+            assert_eq!(C::parse(c.id()), Some(c));
+        }
+        assert_eq!(C::parse(" Left "), Some(C::Ch(0)));
+        assert_eq!(C::parse("2"), Some(C::Ch(1)));
+        assert_eq!(C::parse("center"), Some(C::Ch(2)));
+        assert_eq!(C::parse("rear_right"), Some(C::Ch(5)));
+        assert_eq!(C::parse("8"), Some(C::Ch(7)));
+        for bad in ["", "0", "9", "up", "left:"] {
+            assert_eq!(C::parse(bad), None, "{bad}");
+        }
+        assert_eq!((C::Mix.short(), C::Ch(1).short(), C::Ch(3).name()), ("mix", "R", "LFE (subwoofer)"));
+    }
+
+    #[test]
+    fn the_spectrum_in_three_parts() {
+        let parts: Vec<BandPart> = (0..BANDS).map(BandPart::of).collect();
+        assert_eq!(parts[0], BandPart::Bass);
+        assert_eq!(parts[BANDS - 1], BandPart::Treble);
+        assert!(parts.contains(&BandPart::Mid));
+        assert!(parts.windows(2).all(|w| w[0] as u8 <= w[1] as u8), "in order: {parts:?}");
+        let mut bands = [0.0; BANDS];
+        bands[0] = 0.5;
+        assert!(part_level(&bands, BandPart::Bass) > 0.0);
+        assert_eq!((part_level(&bands, BandPart::Mid), part_level(&bands, BandPart::Treble)), (0.0, 0.0));
+        assert_eq!(part_level(&[f32::NAN; BANDS], BandPart::Mid), 0.0);
+        assert!(part_level(&[10.0; BANDS], BandPart::Treble) <= 1.0);
+    }
+
+    #[test]
+    fn tuning_gates_and_weighs_the_parts() {
+        let bands = [0.1; BANDS];
+        let none = SoundTuning::default().apply(0.3, &bands);
+        assert_eq!((none.peak, none.bands), (0.3, bands), "untuned: as it is");
+        let t = SoundTuning { gain: 2.0, gate: SoundTuning::gate_of_db(40), parts: [0.0, 1.0, 4.0] };
+        assert!((SoundTuning::gate_of_db(40) - 0.01).abs() < 1e-6 && SoundTuning::gate_of_db(0) == 0.0);
+        assert_eq!(t.apply(0.005, &bands), Heard::default(), "below the gate: silence");
+        let h = t.apply(0.3, &bands);
+        assert!((h.peak - 0.6).abs() < 1e-6);
+        for (b, &a) in h.bands.iter().enumerate() {
+            let want = match BandPart::of(b) {
+                BandPart::Bass => 0.0,
+                BandPart::Mid => 0.2,
+                BandPart::Treble => 0.8,
+            };
+            assert!((a - want).abs() < 1e-6, "band {b}: {a}");
+        }
+        assert_eq!(t.apply(f32::NAN, &bands), Heard::default());
+    }
+
+    /// Lists what is there (nothing on a machine without sound), without
+    /// listening to any of it.
+    #[cfg(all(windows, feature = "screensaver"))]
+    #[test]
+    fn the_sound_devices_are_listed() {
+        for d in sound_devices() {
+            assert!(!d.name.is_empty());
+            assert_eq!(SoundSource::parse(&d.source.id()), Some(d.source.clone()));
+            assert!(matches!(d.source, SoundSource::OutputDevice(_) | SoundSource::InputDevice(_)));
+        }
     }
 
     #[test]

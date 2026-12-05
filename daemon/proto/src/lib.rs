@@ -11,6 +11,7 @@ pub mod client;
 pub mod metrics;
 #[cfg(windows)]
 pub mod pipe;
+pub mod smart;
 pub mod wire;
 
 use serde::{Deserialize, Serialize};

@@ -56,14 +56,19 @@ bg_sway_period = 10.0
 bg_rotate = "off"
 bg_rotate_period = 60.0
 bg_waves = 7              # quasicrystal: plane waves, 3..24
-bg_wave_speed = 0.6       # flow of the animated patterns (quasicrystal, radians/s, 0 = still; rain, ocean, julia, clouds in proportion)
+bg_wave_speed = 0.6       # flow of the animated patterns (quasicrystal, radians/s, 0 = still; rain, ocean, the fractal's Julia set, clouds in proportion)
 bg_drops = 12             # rain: raindrops rippling at once, 1..48
 bg_ripple = 0.9           # rain: distance between ripples, tiles
 bg_drop_life = 4.5        # rain: seconds a drop's rings last
 bg_wind = 30.0            # ocean: wind direction, degrees
 bg_chop = 0.6             # ocean: crest sharpness, 0 = plain sine waves
-bg_julia_iter = 28        # julia: iterations (edge detail)
-bg_julia_shape = 0.7885   # julia: radius of the circle its constant drifts round
+bg_fractal = "julia"      # fractal: julia | mandelbrot | burningship | newton | sierpinski
+bg_zoom = false           # fractal: zoom into it forever
+bg_zoom_rate = 6.0        # fractal: the zoom's speed, doublings of magnification a minute (0.5..60)
+bg_julia_iter = 28        # fractal: iterations at the top (edge detail; the zoom adds 5 a doubling)
+bg_cycle = 0.0            # any pattern but solid: colour cycling, cycles a minute (negative: backwards; 0 = off)
+bg_sound = "off"          # any pattern but solid: colours by the sound: off | pulse | beat | pitch (the screensaver)
+bg_julia_shape = 0.7885   # fractal: radius of the circle the Julia set's constant drifts round
 bg_carpet_levels = 5      # carpet: sizes of square cut out
 bg_octaves = 5            # clouds: noise octaves
 bg_roughness = 0.5        # clouds: each finer octave's strength

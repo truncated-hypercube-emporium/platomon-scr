@@ -19,7 +19,7 @@ use platomon::render::{AnyRenderer, QualityGovernor, RenderSettings, TraceSettin
 use platomon::scene::camera::{CameraMode, CameraParams, OrbitDir};
 use platomon::scene::ground::{Pattern, Spin, parse_vec2};
 use platomon::scene::sdf::{Polyhedron, SolidKind};
-use platomon::scene::{AnimParams, Layout, OrbitCenter, Ordering, Scene, SlotLayout};
+use platomon::scene::{AnimParams, BounceMode, FloorSound, FractalKind, Layout, OrbitCenter, Ordering, Scene, SlotLayout};
 use platomon::ui::{self, Action};
 
 /// Longest sleep between input polls while waiting for a frame deadline.
@@ -223,7 +223,7 @@ struct Cli {
     /// rings (on the ground), sphere (concentric spherical shells; --ring picks the shell),
     /// line (one evenly spaced row), stack (one above another in the centre) or orbit
     /// (one solid in the centre, the others on orbits around it).
-    #[arg(long, value_name = "rings|sphere|line|stack|orbit")]
+    #[arg(long, value_name = "rings|sphere|line|stack|orbit|solar|bounce")]
     layout: Option<Layout>,
     /// Orbit layout: the solid in the centre, cpu, ram, net, disk, size (the largest at the
     /// moment) or spin (the fastest).
@@ -242,6 +242,32 @@ struct Cli {
     /// differ from the others, 0..1 (default 0.3).
     #[arg(long, value_name = "0..1")]
     orbit_variation: Option<f32>,
+    /// Bounce layout: the paths through the centre, offset to the side (at right angles to
+    /// the centre), or both alternately.
+    #[arg(long, value_name = "centre|offset|both")]
+    bounce_mode: Option<BounceMode>,
+    /// Bounce layout: how high a hop rises, world units, 0.5..12 (default 4).
+    #[arg(long, value_name = "UNITS")]
+    bounce_height: Option<f32>,
+    /// Bounce layout: seconds per hop, 0.5..8 (default 2.5).
+    #[arg(long, value_name = "SECS")]
+    bounce_period: Option<f32>,
+    /// Bounce layout: an offset path's distance from the centre, as a share of the radius,
+    /// 0.1..0.9 (default 0.5).
+    #[arg(long, value_name = "0.1..0.9")]
+    bounce_offset: Option<f32>,
+    /// Bounce layout: how much a solid's load sets its hops' height, 0..1 (default 0.5).
+    #[arg(long, value_name = "0..1")]
+    bounce_response: Option<f32>,
+    /// Solar layout: the innermost planet's size, as a share of the sun's, 0.1..1 (default 0.85).
+    #[arg(long, value_name = "0.1..1")]
+    solar_planet_inner: Option<f32>,
+    /// Solar layout: the outermost planet's size, as a share of the sun's, 0.1..1 (default 0.45).
+    #[arg(long, value_name = "0.1..1")]
+    solar_planet_outer: Option<f32>,
+    /// Solar layout: a moon's size, as a share of its planet's, 0.1..1 (default 0.6).
+    #[arg(long, value_name = "0.1..1")]
+    solar_moon: Option<f32>,
     /// Which solid takes which place: listed (metric order), simple (simplest first),
     /// complex (most complex first) or random.
     #[arg(long, value_name = "listed|simple|complex|random")]
@@ -277,6 +303,13 @@ struct Cli {
     /// Focus camera: glide time constant, seconds.
     #[arg(long, value_name = "SECS")]
     focus_tau: Option<f32>,
+    /// The camera's vertical field of view, degrees (10-120).
+    #[arg(long, value_name = "DEG")]
+    camera_fov: Option<f32>,
+    /// How far exploding solids' faces fly at full size, as a share of the
+    /// solid's diameter (0-2).
+    #[arg(long, value_name = "DIAMETERS")]
+    explode_radius: Option<f32>,
     /// Seconds per orbit.
     #[arg(long, value_name = "SECS")]
     orbit_period: Option<f32>,
@@ -328,7 +361,7 @@ struct Cli {
     #[arg(long, value_name = "N")]
     bg_waves: Option<u32>,
     /// Animated backgrounds' flow: the quasicrystal's wave phase speed in radians/s (0 = still,
-    /// negative = reverse; default 0.6); rain, ocean, julia and clouds move in proportion.
+    /// negative = reverse; default 0.6); rain, ocean, a fractal's Julia set and clouds move in proportion.
     #[arg(long, value_name = "RAD/S", allow_hyphen_values = true)]
     bg_wave_speed: Option<f32>,
     /// Rain background: raindrops rippling at once, 1..48 (default 12).
@@ -346,10 +379,30 @@ struct Cli {
     /// Ocean background: crest sharpness, 0 = plain sine waves (default 0.6).
     #[arg(long, value_name = "FLOAT")]
     bg_chop: Option<f32>,
-    /// Julia background: iterations, more = finer edge detail (default 28).
+    /// Fractal background: which fractal: julia, mandelbrot, burningship, newton,
+    /// sierpinski (default julia).
+    #[arg(long, value_name = "KIND")]
+    bg_fractal: Option<FractalKind>,
+    /// Fractal background: zoom into it forever, its iterations (detail) growing with the depth.
+    #[arg(long)]
+    bg_zoom: bool,
+    /// Fractal background: how fast the zoom dives, doublings of magnification a minute,
+    /// 0.5..60 (default 6).
+    #[arg(long, value_name = "PER_MIN")]
+    bg_zoom_rate: Option<f32>,
+    /// Colour cycling of the floor pattern (any but solid), cycles a minute; negative runs it
+    /// backwards (default 0 = off, up to 60).
+    #[arg(long, value_name = "PER_MIN", allow_hyphen_values = true)]
+    bg_cycle: Option<f32>,
+    /// How the floor pattern's colours follow the sound (screensaver with sound on): off, pulse
+    /// (its contrast swells with the loudness), beat (loud sounds push the colour cycle on), pitch (the
+    /// colours shift with the pitch).
+    #[arg(long, value_name = "MODE")]
+    bg_sound: Option<FloorSound>,
+    /// Fractal background: iterations, more = finer edge detail (default 28; the zoom adds 5 a doubling).
     #[arg(long, value_name = "N")]
     bg_julia_iter: Option<u32>,
-    /// Julia background: radius of the circle its constant drifts round (default 0.7885).
+    /// Fractal background, Julia set: radius of the circle its constant drifts round (default 0.7885).
     #[arg(long, value_name = "FLOAT")]
     bg_julia_shape: Option<f32>,
     /// Carpet background: scales the squares are cut out at (default 5).
@@ -406,10 +459,12 @@ fn apply_cli(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     set!(spp, bounces, fps_min, fps_max, ramp, char_aspect, aspect, aspect_mode, camera, orbit_period, orbit_dir, orbit_bob);
     set!(bg_lum, bg_pattern, bg_contrast, bg_scale, bg_sway, bg_sway_period, bg_rotate, bg_rotate_period, bg_waves, bg_wave_speed, bg_drops);
     set!(bg_ripple, bg_drop_life, bg_wind, bg_chop, bg_julia_iter, bg_julia_shape, bg_carpet_levels, bg_octaves, bg_roughness, bg_sectors, bg_tri_colors, bg_cell_edge, bg_cell_cycle);
-    set!(bg_dot_size, bg_dot_spacing, bg_dot_variability);
+    set!(bg_dot_size, bg_dot_spacing, bg_dot_variability, bg_fractal, bg_zoom_rate, bg_cycle, bg_sound);
     set!(legend_size, legend_opacity, legend_pos, tag_place);
-    set!(color, color_by, bg_color, layout, ordering, spacing, focus_zoom, focus_tau);
+    set!(color, color_by, bg_color, layout, ordering, spacing, focus_zoom, focus_tau, camera_fov, explode_radius);
     set!(distance_scale, orbit_center, orbit_velocity, orbit_inclination, orbit_eccentricity, orbit_variation);
+    set!(bounce_mode, bounce_height, bounce_period, bounce_offset, bounce_response);
+    set!(solar_planet_inner, solar_planet_outer, solar_moon);
     if let Some(n) = &cli.colors {
         cfg.colors = n.parse().unwrap_or(color::DEFAULT_COLORS);
     }
@@ -427,6 +482,9 @@ fn apply_cli(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     }
     if cli.bg_invert_half {
         cfg.bg_invert_half = true;
+    }
+    if cli.bg_zoom {
+        cfg.bg_zoom = true;
     }
     if cli.gpu {
         cfg.gpu = true;
@@ -638,6 +696,8 @@ fn list(what: ListWhat) {
                 println!("{:<13} {}", p.id(), p.describe());
             }
             println!("\nTiles alternate around --bg-lum by --bg-contrast; --bg-scale sets tile size (the quasicrystal's wavelength).");
+            let kinds: Vec<String> = FractalKind::ALL.iter().map(|k| format!("{} ({})", k.id(), k.label())).collect();
+            println!("Fractals (--bg-fractal): {}.", kinds.join(", "));
         }
         ListWhat::Gradients => {
             println!("{:<9} {:<32} DESCRIPTION", "GRADIENT", "SWATCH (32 colours)");
@@ -725,6 +785,7 @@ fn camera_params(cfg: &Config) -> CameraParams {
         focus_zoom: cfg.focus_zoom,
         focus_tau: cfg.focus_tau,
         auto_distance: cfg.auto_distance,
+        fov: cfg.camera_fov,
     }
 }
 
@@ -733,6 +794,7 @@ fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
         .with_ground(&cfg.ground_params());
     scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
     scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
+    scene.set_bursting(&SlotSpec::bursting(slots), cfg.explode_radius);
     scene
 }
 

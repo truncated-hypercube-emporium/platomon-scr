@@ -9,6 +9,13 @@
 //! moons; the moons of neighbouring planets can pass close, as crossing
 //! orbits do in the orbit layout.
 //!
+//! The bodies get progressively smaller outward (by default): the sun full
+//! size, the planets from [`SolarSizes::planet_inner`] of it (the innermost)
+//! to [`SolarSizes::planet_outer`], each moon [`SolarSizes::moon`] of its
+//! planet's size and a little
+//! smaller again for each ring further out ([`Solar::size`]), and the rings
+//! are spaced for those sizes.
+//!
 //! Roles follow the solids' sizes (their size inputs), with some
 //! stickiness and a hold, so a solid only changes role when it has clearly
 //! outgrown another for a moment; it then glides to its new place on a
@@ -71,6 +78,50 @@ const MOON_SPEED: f32 = 2.4;
 pub const DESIGN_SIZE: f32 = 0.75;
 /// The sun light's radius, as a share of the largest solid's.
 const SUN_SIZE: f32 = 1.2;
+/// The bodies' sizes: the innermost and outermost planet's, as shares of
+/// the sun's, and a moon's as a share of its planet's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolarSizes {
+    pub planet_inner: f32,
+    pub planet_outer: f32,
+    pub moon: f32,
+}
+
+impl Default for SolarSizes {
+    fn default() -> Self {
+        Self { planet_inner: 0.85, planet_outer: 0.45, moon: 0.6 }
+    }
+}
+
+/// The range of every [`SolarSizes`] share.
+pub const SIZE_RANGE: (f32, f32) = (0.1, 1.0);
+
+impl SolarSizes {
+    /// Every share finite and in range.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let fix = |v: f32, d: f32| if v.is_finite() { v.clamp(SIZE_RANGE.0, SIZE_RANGE.1) } else { d };
+        Self { planet_inner: fix(self.planet_inner, d.planet_inner), planet_outer: fix(self.planet_outer, d.planet_outer), moon: fix(self.moon, d.moon) }
+    }
+}
+/// ...less this share for each moon ring further out...
+const MOON_STEP: f32 = 0.15;
+/// ...but never below this share of the sun's.
+const SMALLEST: f32 = 0.15;
+/// How quickly (1/s) a solid takes its new size after changing role.
+const SIZE_RATE: f32 = 2.0;
+
+/// Planet `k` of `count`'s size, as a share of the sun's: from the inner
+/// size to the outer one, evenly.
+fn planet_size(z: &SolarSizes, k: usize, count: usize) -> f32 {
+    let last = count.saturating_sub(1).max(1) as f32;
+    z.planet_inner + (z.planet_outer - z.planet_inner) * (k as f32 / last).min(1.0)
+}
+
+/// Moon `k`'s size round a planet of size `planet` (both shares of the sun's).
+fn moon_size(z: &SolarSizes, planet: f32, k: usize) -> f32 {
+    (planet * z.moon * (1.0 - MOON_STEP * k as f32)).max(SMALLEST)
+}
 
 /// The roles for `n` solids ranked largest first (`ranked`), with or
 /// without a sun light in the centre.
@@ -97,12 +148,15 @@ pub struct Solar {
     /// The system's centre (raised so nothing reaches the floor).
     pub centre: Vec3A,
     sun_light: bool,
+    sizes: SolarSizes,
     planets: Vec<Ring>,
     moons: Vec<Ring>,
     roles: Vec<Role>,
     pending: Option<(Vec<Role>, f32)>,
     /// Per slot: offset from its role's place, gliding to zero, and its rate.
     lag: Vec<(Vec3A, Vec3A)>,
+    /// Per slot: its size for its role (gliding after a change of role).
+    size: Vec<f32>,
     t: f32,
     /// Furthest any solid's centre gets from the centre.
     pub reach: f32,
@@ -117,8 +171,10 @@ impl Solar {
     /// placement order), neighbours `spacing` apart (centre to centre),
     /// solids at most `max_r` in radius, the lowest any solid can go
     /// `clearance` above the floor.
-    pub fn new(order: &[usize], p: &OrbitParams, sun_light: bool, spacing: f32, max_r: f32, clearance: f32, seed: u64) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(order: &[usize], p: &OrbitParams, sizes: &SolarSizes, sun_light: bool, spacing: f32, max_r: f32, clearance: f32, seed: u64) -> Self {
         let p = p.sanitized();
+        let z = sizes.sanitized();
         let n = order.len();
         let roles = roles(order, sun_light);
         let n_planets = roles.iter().filter(|r| matches!(r, Role::Planet(_))).count();
@@ -134,12 +190,17 @@ impl Solar {
         let gap = 0.1 * s;
         let rd = DESIGN_SIZE * max_r;
         let mut max_tilt = 0.0f32;
+        // (each body's size for its role: the rings are spaced for the
+        // largest planet's moons, so the smaller planets' fit too)
+        let count = max_planets.max(1);
+        let p0 = (0..count).map(|k| planet_size(&z, k, count)).fold(0.0, f32::max);
+        let moon = |k: usize| rd * moon_size(&z, p0, k);
         // moons: each ring clear of the planet and of the ring inside it
         let mut moons = Vec::new();
-        let mut rm = 2.0 * rd + gap;
+        let mut rm = rd * p0 + moon(0) + gap;
         for k in 0..max_moons {
             if k > 0 {
-                rm += 2.0 * rd + gap;
+                rm += moon(k - 1) + moon(k) + gap;
             }
             let tilt = (p.inclination * 1.5 + 25.0 * var * signed(&mut rng)).clamp(0.0, INCLINATION_MAX).to_radians();
             max_tilt = max_tilt.max(tilt);
@@ -152,16 +213,18 @@ impl Solar {
                 tilt,
             });
         }
-        let moon_reach = moons.last().map_or(0.0, |m| m.r) + rd;
+        let moon_reach = moons.last().map_or(0.0, |m| m.r) + moon(max_moons.saturating_sub(1));
+        // how far a planet and its moons reach from its ring
+        let around = |k: usize| moon_reach.max(rd * planet_size(&z, k, count));
         // planets: the innermost's moons clear of the sun, each planet clear
         // of the moons of the one inside it
         let sun_radius = SUN_SIZE * max_r;
         let core = if sun_light { sun_radius } else { max_r };
         let mut planets = Vec::new();
-        let mut r = core + gap + moon_reach.max(rd);
-        for k in 0..max_planets.max(1) {
+        let mut r = core + gap + around(0);
+        for k in 0..count {
             if k > 0 {
-                r += moon_reach.max(rd) + rd + gap;
+                r += around(k - 1) + around(k) + gap;
             }
             let tilt = (p.inclination + 30.0 * var * signed(&mut rng)).clamp(0.0, INCLINATION_MAX).to_radians();
             max_tilt = max_tilt.max(tilt);
@@ -189,19 +252,41 @@ impl Solar {
         let reach = planets.last().map_or(0.0, |pl| pl.r) + moon_reach;
         // the lowest point: a planet tilted down, its moon below it
         let height = planets.iter().map(|pl| pl.r * pl.tilt.sin()).fold(0.0, f32::max) + moons.last().map_or(0.0, |m| m.r);
-        Self {
+        let size = vec![1.0; n];
+        let mut s = Self {
             centre: Vec3A::new(0.0, 0.0, height + clearance),
             sun_light,
+            sizes: z,
             planets,
             moons,
             roles,
             pending: None,
             lag: vec![(Vec3A::ZERO, Vec3A::ZERO); n],
+            size,
             t: 0.0,
             reach,
             max_tilt,
             sun_radius,
+        };
+        s.size = s.roles.iter().map(|&r| s.role_size(r)).collect();
+        s
+    }
+
+    /// The size of role `r`, as a share of full size: the sun whole, the
+    /// planets smaller outward, each moon smaller than its planet and
+    /// smaller outward.
+    pub fn role_size(&self, r: Role) -> f32 {
+        let count = self.planets.len();
+        match r {
+            Role::Sun => 1.0,
+            Role::Planet(k) => planet_size(&self.sizes, k, count),
+            Role::Moon { host, k } => moon_size(&self.sizes, planet_size(&self.sizes, host, count), k),
         }
+    }
+
+    /// Solid `i`'s size multiplier now (its role's, gliding after a change).
+    pub fn size(&self, i: usize) -> f32 {
+        self.size.get(i).copied().unwrap_or(1.0)
     }
 
     /// Each slot's role now.
@@ -273,6 +358,13 @@ impl Solar {
                 self.pending = Some((want, held));
             }
         }
+        // each solid's size toward its role's
+        let a = 1.0 - (-SIZE_RATE * dt).exp();
+        for i in 0..n {
+            let aim = self.role_size(self.roles[i]);
+            let s = &mut self.size[i];
+            *s += (aim - *s) * a;
+        }
         // critically damped glide of each lag to zero, solved exactly
         let decay = (-GLIDE_RATE * dt).exp();
         for (x, v) in &mut self.lag {
@@ -316,8 +408,9 @@ mod tests {
         for sun in [false, true] {
             for n in [2, 5, 8, 12] {
                 let order: Vec<usize> = (0..n).collect();
-                let mut s = Solar::new(&order, &p, sun, 2.6, 1.0, 1.9, 7);
-                let rd = DESIGN_SIZE;
+                let mut s = Solar::new(&order, &p, &SolarSizes::default(), sun, 2.6, 1.0, 1.9, 7);
+                // (each body at the design share of its role's size)
+                let rd = |s: &Solar, i: usize| DESIGN_SIZE * s.role_size(s.roles()[i]);
                 for step in 0..400 {
                     s.advance(&ch(&vec![0.5; n]), 0.05);
                     let pos: Vec<Vec3A> = (0..n).map(|i| s.position(i)).collect();
@@ -325,7 +418,7 @@ mod tests {
                         assert!(pos[i].z - 1.0 * 1.8 >= 0.0, "n={n} sun={sun}: above the floor: {}", pos[i].z);
                         assert!((pos[i] - s.centre).length() <= s.reach + 1e-3, "n={n}: within reach");
                         if sun {
-                            assert!((pos[i] - s.centre).length() > s.sun_radius + rd, "n={n}: clear of the sun");
+                            assert!((pos[i] - s.centre).length() > s.sun_radius + rd(&s, i), "n={n}: clear of the sun");
                         }
                         for j in i + 1..n {
                             // a planet never meets the sun, another planet or its own moons
@@ -335,7 +428,7 @@ mod tests {
                                 _ => true,
                             };
                             if related {
-                                assert!((pos[i] - pos[j]).length() >= 2.0 * rd - 1e-3, "n={n} sun={sun} step {step}: {i} ({a:?}) and {j} ({b:?}) touch");
+                                assert!((pos[i] - pos[j]).length() >= rd(&s, i) + rd(&s, j) - 1e-3, "n={n} sun={sun} step {step}: {i} ({a:?}) and {j} ({b:?}) touch");
                             }
                         }
                     }
@@ -353,9 +446,50 @@ mod tests {
     }
 
     #[test]
+    fn bodies_get_smaller_outward() {
+        let order: Vec<usize> = (0..9).collect();
+        let s = Solar::new(&order, &OrbitParams::default(), &SolarSizes::default(), false, 2.6, 1.0, 0.5, 1);
+        let size = |r: Role| s.role_size(r);
+        assert_eq!(size(Role::Sun), 1.0);
+        let planets: Vec<f32> = (0..4).map(|k| size(Role::Planet(k))).collect();
+        let d = SolarSizes::default();
+        assert!((planets[0] - d.planet_inner).abs() < 1e-6 && (planets[3] - d.planet_outer).abs() < 1e-6, "{planets:?}");
+        assert!(planets.windows(2).all(|w| w[1] < w[0]), "planets shrink outward: {planets:?}");
+        for (host, &planet) in planets.iter().enumerate() {
+            let m0 = size(Role::Moon { host, k: 0 });
+            assert!(m0 < planet && size(Role::Moon { host, k: 1 }) < m0 && m0 >= SMALLEST);
+        }
+        // each solid has its role's size from the start
+        for i in 0..9 {
+            assert_eq!(s.size(i), size(s.roles()[i]));
+        }
+        // a change of role: the size glides there
+        let mut s = s;
+        let sun = s.roles().iter().position(|r| *r == Role::Sun).unwrap();
+        let small = s.roles().iter().position(|r| matches!(r, Role::Moon { .. })).unwrap();
+        let mut levels = vec![0.3; 9];
+        levels[sun] = 0.0;
+        levels[small] = 1.0;
+        let mut last = s.size(small);
+        for _ in 0..300 {
+            s.advance(&ch(&levels), 1.0 / 60.0);
+            let now = s.size(small);
+            assert!(now >= last - 1e-6 && now - last < 0.05, "grows smoothly: {last} -> {now}");
+            last = now;
+        }
+        assert_eq!(s.roles()[small], Role::Sun);
+        assert!((last - 1.0).abs() < 0.02, "{last}");
+        // sizes of one's own: the same all the way out, and moons as large as planets
+        let flat = SolarSizes { planet_inner: 0.5, planet_outer: 0.5, moon: 1.0 };
+        let s = Solar::new(&order, &OrbitParams::default(), &flat, false, 2.6, 1.0, 0.5, 1);
+        assert_eq!((s.role_size(Role::Planet(0)), s.role_size(Role::Planet(3)), s.role_size(Role::Moon { host: 2, k: 0 })), (0.5, 0.5, 0.5));
+        let wild = SolarSizes { planet_inner: f32::NAN, planet_outer: 7.0, moon: 0.0 }.sanitized();
+        assert_eq!((wild.planet_inner, wild.planet_outer, wild.moon), (0.85, SIZE_RANGE.1, SIZE_RANGE.0));
+    }
+    #[test]
     fn the_largest_takes_the_centre_and_glides_there() {
         let p = OrbitParams::default();
-        let mut s = Solar::new(&[0, 1, 2, 3, 4], &p, false, 2.6, 1.0, 1.9, 3);
+        let mut s = Solar::new(&[0, 1, 2, 3, 4], &p, &SolarSizes::default(), false, 2.6, 1.0, 1.9, 3);
         assert_eq!(s.roles()[0], Role::Sun);
         // solid 3 grows past the sun: after the hold it takes the centre
         let mut levels = [0.4, 0.3, 0.2, 0.1, 0.05];

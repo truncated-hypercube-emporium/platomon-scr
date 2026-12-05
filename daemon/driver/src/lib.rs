@@ -52,6 +52,14 @@ impl Sampler {
         })
     }
 
+    /// The sensor service's disk temperatures, by disk number: for the
+    /// disks that give none to a normal user.
+    pub fn set_elevated_disk_temps(&self, temps: std::collections::HashMap<u32, f32>) {
+        if let Some(d) = &self.disk_temps {
+            d.set_elevated(temps);
+        }
+    }
+
     /// Where the sensors' readings come from.
     pub fn sensor_sources(&self) -> String {
         self.sensors.as_ref().map_or("none".into(), |s| s.sources())

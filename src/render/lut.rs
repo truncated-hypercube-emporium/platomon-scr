@@ -34,7 +34,7 @@ pub fn tile_masks(scene: &Scene, proj: &Projection, w: usize, h: usize, out: &mu
         return tx;
     }
     for (i, s) in scene.solids.iter().enumerate() {
-        let r = s.scale + PAD;
+        let r = s.reach() + PAD;
         let mut corners = [(0.0f32, 0.0f32); 8];
         let mut visible = true;
         // The sphere projects inside the projection of its bounding cube.
@@ -119,7 +119,7 @@ impl ShadowGrid {
         // Each solid's shadow footprint on z = 0 as an (x0, y0, x1, y1) box.
         let mut boxes = Vec::with_capacity(scene.solids.len());
         for s in &scene.solids {
-            let r = s.scale + PAD;
+            let r = s.reach() + PAD;
             let top = s.center.z + r;
             // Shadow rays leave just above the ground and only the part of a
             // solid inside the slab z ≥ 0 can block them.

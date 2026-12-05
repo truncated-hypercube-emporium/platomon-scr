@@ -2,8 +2,10 @@
 //! z = 0, one spherical area light and a dim uniform sky.
 
 pub mod camera;
+pub mod fractal;
 pub mod ground;
 pub mod lights;
+pub mod bounce;
 pub mod orbit;
 pub mod sdf;
 pub mod solar;
@@ -14,10 +16,13 @@ use std::f32::consts::{PI, TAU};
 
 use crate::metrics::{Channel, Ema};
 pub use camera::{Camera, CameraParams, CameraRig};
-pub use ground::{Ground, GroundParams, GroundShade, Pattern, PatternShape};
+pub use fractal::FractalKind;
+pub use ground::{FloorSound, Ground, GroundParams, GroundShade, Pattern, PatternShape};
+pub use bounce::{BounceMode, BounceParams, Bounces};
 pub use orbit::{OrbitCenter, OrbitParams, Orbits};
 use sdf::{Polyhedron, SolidKind, inverse_rotation};
 use lights::sun_inside;
+pub use solar::SolarSizes;
 use solar::Solar;
 pub use sdf::MAX_AXES;
 
@@ -50,6 +55,23 @@ pub const DEFAULT_SOLIDS: [SolidKind; 5] = [
     SolidKind::Dodecahedron,
 ];
 
+/// Where an exploding solid starts to fly apart: this share of its size
+/// range (from then to the top its pieces fly out to [sdf::BURST_MAX]).
+pub const BURST_FROM: f32 = 0.9;
+
+/// How far an exploding solid's pieces have flown at size level `level`
+/// (0..=1), when they fly `max` at the top, circumradii.
+pub fn burst_at(level: f32, max: f32) -> f32 {
+    ((level - BURST_FROM) / (1.0 - BURST_FROM)).clamp(0.0, 1.0) * max.clamp(0.0, sdf::BURST_MAX)
+}
+
+/// The Explosion radius setting (how far the faces fly at full size, as a
+/// share of the solid's diameter) as circumradii, and back.
+pub fn burst_of_radius(diameters: f32) -> f32 {
+    if diameters.is_finite() { (2.0 * diameters).clamp(0.0, sdf::BURST_MAX) } else { sdf::BURST_DEFAULT }
+}
+pub const EXPLODE_RADIUS_DEFAULT: f32 = 0.5 * sdf::BURST_DEFAULT;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Instance {
     pub poly: Polyhedron,
@@ -64,6 +86,12 @@ pub struct Instance {
 impl Instance {
     /// `sdf(R⁻¹ · (p − c) / s) · s`, with `dc = p − c` precomputed.
     #[inline(always)]
+    /// The furthest it reaches from its centre (its circumradius, more
+    /// while it explodes): what it is bounded by.
+    pub fn reach(&self) -> f32 {
+        self.scale * self.poly.reach()
+    }
+
     pub fn sdf_local(&self, dc: Vec3A) -> f32 {
         self.poly.eval(self.inv_rot * (dc * self.inv_scale)) * self.scale
     }
@@ -339,10 +367,14 @@ pub enum Layout {
     /// A solar system: the largest solid in the centre, planets round it,
     /// moons round the planets ([`solar`]).
     Solar,
+    /// Every solid hopping back and forth on an arc, through the centre or
+    /// beside it ([`bounce`]).
+    Bounce,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 6] = [Layout::Rings, Layout::Sphere, Layout::Line, Layout::Stack, Layout::Orbit, Layout::Solar];
+    pub const ALL: [Layout; 7] =
+        [Layout::Rings, Layout::Sphere, Layout::Line, Layout::Stack, Layout::Orbit, Layout::Solar, Layout::Bounce];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -352,6 +384,7 @@ impl Layout {
             Layout::Stack => "stack",
             Layout::Orbit => "orbit",
             Layout::Solar => "solar",
+            Layout::Bounce => "bounce",
         }
     }
 }
@@ -366,7 +399,8 @@ impl std::str::FromStr for Layout {
             "stack" | "column" | "tower" => Ok(Self::Stack),
             "orbit" | "orbits" => Ok(Self::Orbit),
             "solar" | "solar-system" | "planets" => Ok(Self::Solar),
-            _ => Err(format!("unknown layout '{s}' (rings|sphere|line|stack|orbit|solar)")),
+            "bounce" | "bouncing" | "hop" => Ok(Self::Bounce),
+            _ => Err(format!("unknown layout '{s}' (rings|sphere|line|stack|orbit|solar|bounce)")),
         }
     }
 }
@@ -432,6 +466,10 @@ pub struct Arrangement {
     /// Solar layout: a glowing sun light inside the busiest solid (every
     /// solid then orbits the empty centre).
     pub sun: bool,
+    /// The bounce layout's settings.
+    pub bounce: BounceParams,
+    /// The solar layout's body sizes.
+    pub solar_sizes: SolarSizes,
 }
 
 /// How far below a solid's centre the lowest thing to keep off the floor
@@ -453,6 +491,8 @@ impl Default for Arrangement {
             center_slot: None,
             halo_clearance: true,
             sun: false,
+            bounce: BounceParams::default(),
+            solar_sizes: SolarSizes::default(),
         }
     }
 }
@@ -500,6 +540,8 @@ fn nearest_factors(k: f32, pos: &[Vec3A]) -> Vec<f32> {
 /// With a sun light, the scene's main light keeps this share of its radiance.
 const SUN_MAIN_LIGHT: f32 = 0.5;
 
+/// Bounce layout: the camera aims this share of the way up the arcs.
+const BOUNCE_AIM: f32 = 0.4;
 /// Camera distance multiplier for the sphere layout.
 const SPHERE_FRAMING: f32 = 1.45;
 /// Camera distance multiplier for the stack: the camera frames layouts by
@@ -553,6 +595,8 @@ pub struct Scene {
     pub orbits: Option<Orbits>,
     /// Solar layout: the system (`ring_pos` follows it every frame).
     pub solar: Option<Solar>,
+    /// Bounce layout: the paths (`ring_pos` follows them every frame).
+    pub bounces: Option<Bounces>,
     /// Distance scaling factor, -2..=2 (0 = off).
     distance_scale: f32,
     /// Per solid: its size multiplier from distance scaling.
@@ -573,6 +617,10 @@ pub struct Scene {
     pending: Vec<Option<SolidKind>>,
     curve_aim: Vec<f32>,
     trunc_aim: Vec<f32>,
+    /// Which solids explode over the top of their size range ([`BURST_FROM`]).
+    bursting: Vec<bool>,
+    /// How far they fly at the top of their size range, circumradii.
+    burst_max: f32,
     /// After a settings change: seconds sizes still ease for, and the
     /// camera and light it started from with how much of them still shows
     /// (fading to nothing), and the light it is heading for.
@@ -605,8 +653,15 @@ impl Scene {
         let float_z = max_r * reach_k + gap;
         // (the solar system keeps every solid its own size: its rings are
         // spaced for that)
-        let k_dist = if layout == Layout::Solar { 0.0 } else { clamp_distance_scale(arr.distance_scale) };
-        let solar = (layout == Layout::Solar).then(|| Solar::new(&order, &arr.orbit, arr.sun, SPACING * spacing, max_r, float_z, arr.seed));
+        let k_dist = if matches!(layout, Layout::Solar | Layout::Bounce) { 0.0 } else { clamp_distance_scale(arr.distance_scale) };
+        let solar = (layout == Layout::Solar).then(|| Solar::new(&order, &arr.orbit, &arr.solar_sizes, arr.sun, SPACING * spacing, max_r, float_z, arr.seed));
+        // Bouncing: the paths in a circle wide enough for them all side by
+        // side (and as the rings would be), landing with the largest halo
+        // clear of the floor.
+        let bounces = (layout == Layout::Bounce).then(|| {
+            let wide = (slots.len() as f32 * SPACING * spacing / PI).max(MIN_RING_RADIUS * spacing);
+            Bounces::new(&order, &arr.bounce, Vec3A::ZERO, wide, max_r, float_z)
+        });
         // Orbits: the centre is raised so the lowest point of any orbit
         // keeps the largest halo clear of the ground.
         // (each orbit 10% of its radius beyond the last at the standard
@@ -641,6 +696,12 @@ impl Scene {
                 };
                 (order.iter().map(|&i| s.position(i)).collect(), order.iter().map(|&i| tier(s.roles()[i])).collect(), s.centre)
             }
+            Layout::Bounce => {
+                let b = bounces.as_ref().expect("bounce layout has paths");
+                // (the camera aims a little up the arcs)
+                let aim = b.centre + Vec3A::Z * (float_z + BOUNCE_AIM * (b.top - float_z));
+                (order.iter().map(|&i| b.position(i)).collect(), vec![0; slots.len()], aim)
+            }
             Layout::Rings => {
                 let (p, idx) = ring_layout_spaced(&rings, spacing);
                 let c = mean(&p);
@@ -661,12 +722,22 @@ impl Scene {
         // Distance scaling: each solid's size factor from its nearest
         // neighbour (fixed, but for orbits, where it follows them), and the
         // largest it can get, which sets how high everything floats.
-        let size_factor = nearest_factors(k_dist, &ring_pos);
+        let mut size_factor = nearest_factors(k_dist, &ring_pos);
         let grow = orbit_grow.unwrap_or_else(|| size_factor.iter().copied().fold(0.0, f32::max)).max(DISTANCE_FACTOR.0);
+        // the solar system's bodies smaller outward (heights and framing
+        // still allow for full size: roles change)
+        if let Some(s) = &solar {
+            for (i, f) in size_factor.iter_mut().enumerate() {
+                *f = s.size(i);
+            }
+        }
         let max_r = max_r * grow;
         let float_z = max_r * reach_k + gap;
         // (orbiting solids reach their apoapsis, wherever they start)
-        let reach = orbits.as_ref().map_or(0.0, |o| o.reach).max(solar.as_ref().map_or(0.0, |s| s.reach));
+        let reach = orbits.as_ref().map_or(0.0, |o| o.reach).max(solar.as_ref().map_or(0.0, |s| s.reach)).max(
+            // (bouncing solids reach the circle's edge, and their arcs' tops)
+            bounces.as_ref().map_or(0.0, |b| (b.reach - max_r).hypot((b.top - centroid.z).max(centroid.z - b.centre.z))),
+        );
         let extent =
             ring_pos.iter().map(|p| (*p - centroid).length()).fold(reach, f32::max) + BASE_RADIUS * anim.max_scale * grow;
         // Float the solids so their largest halo clears the ground: rings
@@ -676,7 +747,7 @@ impl Scene {
         let grounded = matches!(layout, Layout::Rings | Layout::Line);
         let (mut ring_pos, mut centroid) = (ring_pos, centroid);
         match layout {
-            Layout::Orbit | Layout::Solar => {}
+            Layout::Orbit | Layout::Solar | Layout::Bounce => {}
             Layout::Rings | Layout::Line => centroid.z += float_z - (max_r + HOVER),
             Layout::Sphere | Layout::Stack => {
                 let low = ring_pos.iter().map(|p| p.z).fold(f32::INFINITY, f32::min) - max_r * reach_k;
@@ -716,7 +787,8 @@ impl Scene {
                 let tilt = solar.as_ref().map_or(0.0, |s| s.max_tilt.sin());
                 extent * (1.0 + (ORBIT_FRAMING_TILTED - 1.0) * tilt)
             }
-            Layout::Rings | Layout::Line => extent,
+            // (the extent already reaches the arcs' tops)
+            Layout::Rings | Layout::Line | Layout::Bounce => extent,
         };
         let rig = CameraRig::new(cam, centroid, frame_extent);
         let light = light_beyond(centroid, k, &rig);
@@ -746,6 +818,7 @@ impl Scene {
             challenger: None,
             orbits,
             solar,
+            bounces,
             distance_scale: k_dist,
             size_factor,
             dyn_lights: lights::DynLights::default(),
@@ -757,6 +830,8 @@ impl Scene {
             pending: vec![None; slots.len()],
             curve_aim: vec![0.0; slots.len()],
             trunc_aim: vec![0.0; slots.len()],
+            bursting: vec![false; slots.len()],
+            burst_max: sdf::BURST_DEFAULT,
             easing: 0.0,
             from: None,
             light_aim: light,
@@ -801,7 +876,7 @@ impl Scene {
 
     /// Tell the dynamic lights where the solids are, `dt` seconds on.
     fn follow_solids(&mut self, dt: f32) {
-        let moving = self.orbits.is_some() || self.solar.is_some();
+        let moving = self.orbits.is_some() || self.solar.is_some() || self.bounces.is_some();
         self.dyn_lights.follow(self.solids.iter().map(|s| (s.center, s.scale)), moving, dt);
     }
 
@@ -895,6 +970,19 @@ impl Scene {
         }
     }
 
+    /// Which solids explode over the top of their size range: from
+    /// [`BURST_FROM`] of it up, their faces fly apart, at the top `radius`
+    /// times the solid's diameter out.
+    pub fn set_bursting(&mut self, flags: &[bool], radius: f32) {
+        self.burst_max = burst_of_radius(radius);
+        for (i, b) in self.bursting.iter_mut().enumerate() {
+            *b = flags.get(i).copied().unwrap_or(false);
+            if !*b && let Some(s) = self.solids.get_mut(i) {
+                s.poly.set_burst(0.0);
+            }
+        }
+    }
+
     /// Carry on from `old`, the scene before a settings change, instead of
     /// starting over: each solid keeps its turn, shape, curvature,
     /// truncation and size and glides from where it was to its new place
@@ -917,6 +1005,16 @@ impl Scene {
             self.presence[i] = 0.0;
         }
         self.focus = old.focus.filter(|&f| f < self.solids.len());
+        // (bouncing on in the same rhythm)
+        if let (Some(b), Some(was)) = (&mut self.bounces, &old.bounces) {
+            b.carry(was);
+            for (i, p) in self.ring_pos.iter_mut().enumerate() {
+                *p = b.position(i);
+            }
+            for i in 0..n {
+                self.glide[i] = old.solids[i].center - self.base_center(i, old.solids[i].scale);
+            }
+        }
         self.rig.carry_phase(&old.rig);
         self.ground.carry_phase(&old.ground);
         self.dyn_lights.carry_phase(&old.dyn_lights);
@@ -1043,11 +1141,12 @@ impl Scene {
         }
     }
 
-    fn refresh_transforms(&mut self) {
+    /// Each solid's rotation from its angles, and the height they reach up to.
+    pub(crate) fn refresh_transforms(&mut self) {
         let mut top: f32 = 0.0;
         for (inst, &(pitch, yaw)) in self.solids.iter_mut().zip(&self.angles) {
             inst.inv_rot = inverse_rotation(pitch, yaw);
-            top = top.max(inst.center.z + inst.scale);
+            top = top.max(inst.center.z + inst.reach());
         }
         self.slab_top = top + 1e-2;
     }
@@ -1098,7 +1197,16 @@ impl Scene {
             for (i, p) in self.ring_pos.iter_mut().enumerate() {
                 *p = s.position(i);
             }
-
+            // (smaller outward)
+            for (i, f) in self.size_factor.iter_mut().enumerate() {
+                *f = s.size(i);
+            }
+        }
+        if let Some(b) = &mut self.bounces {
+            b.advance(channels, dt);
+            for (i, p) in self.ring_pos.iter_mut().enumerate() {
+                *p = b.position(i);
+            }
         }
         self.advance_changes(dt);
         let ease = if self.easing > 0.0 { Ema::alpha(dt, GLIDE_TAU) } else { 1.0 };
@@ -1110,6 +1218,13 @@ impl Scene {
             // (easing after a settings change, else following its input)
             self.size[i] += (scale - self.size[i]) * ease;
             self.set_scale(i, self.size[i]);
+            if self.bursting.get(i).copied().unwrap_or(false) {
+                let b = burst_at(level, self.burst_max);
+                let p = &mut self.solids[i].poly;
+                if p.burst() != b {
+                    p.set_burst(b);
+                }
+            }
             let yaw_rate = anim.idle_spin + span * sy.clamp(0.0, 1.0);
             let pitch_rate = 0.5 * anim.idle_spin + span * sx.clamp(0.0, 1.0);
             if let Some(r) = self.spin_rates.get_mut(i) {
@@ -1123,8 +1238,12 @@ impl Scene {
         self.update_focus(channels, dt);
         let target = self.focus.and_then(|i| self.solids.get(i)).map(|s| s.center);
         self.rig.advance(dt, target);
-        if self.rig.auto_distance() {
-            let spheres: Vec<(Vec3A, f32)> = self.solids.iter().map(|s| (s.center, s.scale)).collect();
+        if self.rig.auto_distance() && !self.solids.is_empty() {
+            // look at the solids' average position, and back out to frame
+            // them all (exploding ones as far as their pieces fly)
+            let mean = self.solids.iter().map(|s| s.center).sum::<Vec3A>() / self.solids.len() as f32;
+            self.rig.follow(mean, dt);
+            let spheres: Vec<(Vec3A, f32)> = self.solids.iter().map(|s| (s.center, s.reach())).collect();
             self.rig.fit(&spheres, dt);
         }
         self.camera = self.rig.camera();
@@ -1152,6 +1271,34 @@ mod tests {
 
     fn full(n: usize) -> Vec<Channel> {
         vec![Channel { available: true, level: 1.0, spin_y: 1.0, spin_x: 1.0, activity: 1.0 }; n]
+    }
+
+    #[test]
+    fn exploding_solids_fly_apart_over_the_top_of_their_size() {
+        let m = sdf::BURST_DEFAULT;
+        assert_eq!((burst_at(0.0, m), burst_at(0.9, m), burst_at(1.0, m), burst_at(2.0, m)), (0.0, 0.0, m, m));
+        assert!((burst_at(0.95, m) - 0.5 * m).abs() < 1e-4);
+        assert_eq!(burst_at(1.0, 99.0), sdf::BURST_MAX);
+        // by default 0.75 of the diameter (half what it was), the slider's
+        // value in diameters
+        assert_eq!((EXPLODE_RADIUS_DEFAULT, burst_of_radius(EXPLODE_RADIUS_DEFAULT)), (0.75, m));
+        assert_eq!((burst_of_radius(2.0), burst_of_radius(9.0), burst_of_radius(f32::NAN)), (4.0, sdf::BURST_MAX, m));
+        let anim = AnimParams::default();
+        let slots: Vec<SlotLayout> = DEFAULT_SOLIDS.iter().map(|&solid| SlotLayout { solid, ring: None }).collect();
+        let mut s = Scene::new(&slots, &anim, &CameraParams::default());
+        s.set_bursting(&[true, false, true], 1.5);
+        let at = |l: f32| vec![Channel { available: true, level: l, ..Channel::default() }; 5];
+        s.update(&at(0.95), &anim, 0.05);
+        let bursts: Vec<f32> = s.solids.iter().map(|x| x.poly.burst()).collect();
+        assert!((bursts[0] - 1.5).abs() < 1e-4 && bursts[2] == bursts[0] && bursts[1] == 0.0 && bursts[3] == 0.0, "{bursts:?}");
+        // bounded by how far the pieces reach
+        assert!((s.solids[0].reach() - s.solids[0].scale * (1.0 + bursts[0])).abs() < 1e-5);
+        assert!(s.slab_top >= s.solids[0].center.z + s.solids[0].reach());
+        s.update(&at(0.5), &anim, 0.05);
+        assert_eq!(s.solids[0].poly.burst(), 0.0, "whole again below the top tenth");
+        s.update(&at(1.0), &anim, 0.05);
+        s.set_bursting(&[], 1.5);
+        assert_eq!(s.solids[0].poly.burst(), 0.0, "switched off: whole at once");
     }
 
     #[test]
@@ -1506,6 +1653,34 @@ mod tests {
         assert!("sideways".parse::<Ordering>().is_err());
     }
 
+    #[test]
+    fn bounce_scene_hops_its_solids_clear_of_the_floor_and_each_other() {
+        let anim = AnimParams::default();
+        for (n, mode) in [(5usize, BounceMode::Centre), (16, BounceMode::Centre), (16, BounceMode::Offset), (12, BounceMode::Both)] {
+            let slots: Vec<SlotLayout> = (0..n).map(|i| SlotLayout { solid: SolidKind::ALL[i % SolidKind::ALL.len()], ring: None }).collect();
+            let arr = Arrangement { layout: Layout::Bounce, bounce: BounceParams { mode, ..BounceParams::default() }, ..Arrangement::default() };
+            let started = std::time::Instant::now();
+            let mut s = Scene::arranged(&slots, &anim, &CameraParams::default(), &arr);
+            let made = started.elapsed();
+            let b = s.bounces.as_ref().unwrap();
+            eprintln!("{n} {mode:?}: radius {:.1}, extent {:.1}, made in {made:?}", b.radius, s.extent);
+            let first: Vec<Vec3A> = s.solids.iter().map(|x| x.center).collect();
+            let mut closest = f32::INFINITY;
+            // (an odd moment, where no solid can be back where it began)
+            for _ in 0..237 {
+                s.update(&full(n), &anim, 1.0 / 60.0);
+                for (i, a) in s.solids.iter().enumerate() {
+                    assert!(a.center.z - a.scale * HALO_REACH_MAX > 0.0, "solid {i} dips into the floor: {}", a.center);
+                    for c in &s.solids[..i] {
+                        closest = closest.min((a.center - c.center).length() - a.scale - c.scale);
+                    }
+                }
+            }
+            assert!(closest > 0.0, "{n} {mode:?}: solids meet ({closest})");
+            assert!(s.solids.iter().zip(&first).all(|(a, f)| (a.center - *f).length() > 1e-3), "every solid moves");
+        }
+        assert_eq!("bouncing".parse::<Layout>().unwrap(), Layout::Bounce);
+    }
     #[test]
     fn orbit_scene_moves_solids_around_the_reference_above_the_floor() {
         let anim = AnimParams::default();

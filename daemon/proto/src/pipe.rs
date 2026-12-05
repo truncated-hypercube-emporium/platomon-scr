@@ -361,23 +361,29 @@ impl Listener {
         }
     }
 
+    /// An instance, as soon as not all of them are in use (which is soon:
+    /// there are more than clients may stay).
+    fn free_instance(&self) -> io::Result<File> {
+        loop {
+            match self.instance(0) {
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => std::thread::sleep(Duration::from_millis(10)),
+                r => return r,
+            }
+        }
+    }
+
     /// Wait for a client.
     pub fn accept(&mut self) -> io::Result<Conn> {
-        let file = loop {
-            match self.next.take().map_or_else(|| self.instance(0), Ok) {
-                Ok(f) => break f,
-                // every instance is in use
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => return Err(e),
-            }
-        };
+        let file = self.next.take().map_or_else(|| self.free_instance(), Ok)?;
         // SAFETY: our pipe instance, opened for blocking use.
         let met = match unsafe { ConnectNamedPipe(file.as_raw_handle() as isize, std::ptr::null_mut()) } {
             0 => Err(io::Error::last_os_error()),
             _ => Ok(()),
         };
         // the next instance before this one can close, so the name stays ours
-        self.next = self.instance(0).ok();
+        // (even if that means waiting: were all of them to close meanwhile,
+        // the name would be gone)
+        self.next = self.free_instance().ok();
         match met {
             Err(e) if e.raw_os_error() != Some(ERROR_PIPE_CONNECTED) => Err(e),
             _ => {
@@ -658,7 +664,8 @@ mod tests {
                 1 => c.write_all(&[&(body.len() as u32).to_le_bytes()[..], &body].concat()),
                 _ => c.write_all(&[&(dice.roll() as u32).to_le_bytes()[..], &body].concat()),
             };
-            if k % 20 == 0 {
+            // (often enough never to be the quietest, which may have to go)
+            if k % 5 == 0 {
                 assert!(regular.sample().is_ok(), "after {k}");
             }
         }

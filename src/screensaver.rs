@@ -13,7 +13,8 @@ use crate::scene::camera::{CameraMode, CameraParams, OrbitDir};
 use crate::scene::ground::{Pattern, Spin};
 use crate::scene::lights::{INTENSITY_RANGE, LightMotion, LightStyle, MAX_DYN_LIGHTS};
 use crate::scene::sdf::SolidKind;
-use crate::scene::{AnimParams, Layout, OrbitCenter, Ordering, Scene, SlotLayout};
+use crate::scene::{AnimParams, BounceMode, FloorSound, FractalKind, Layout, OrbitCenter, Ordering, Scene, SlotLayout};
+use crate::audio::{MAX_CHANNELS, SoundChannel, SoundSource, SoundTuning};
 use crate::color::{self, ColorBy};
 
 /// The primary display as Windows reports it.
@@ -78,27 +79,36 @@ pub fn randomize(rng: &mut fastrand::Rng, d: &Display) -> Config {
         c.solids.insert(m.clone(), k.id().to_string());
     }
     c.show = show;
-    c.layout = match rng.u8(0..20) {
+    c.layout = match rng.u8(0..23) {
         0..=5 => Layout::Rings,
         6..=11 => Layout::Sphere,
         12..=14 => Layout::Line,
         15..=16 => Layout::Stack,
         17..=18 => Layout::Orbit,
-        _ => Layout::Solar,
+        19..=20 => Layout::Solar,
+        _ => Layout::Bounce,
     };
     // orbits of their own each run (the Layout dialog's sliders override)
     c.orbit_velocity = round2(range(rng, 0.2, 0.6));
     c.orbit_inclination = range(rng, 0.0, 45.0).round();
     c.orbit_eccentricity = round2(range(rng, 0.0, 0.4));
     c.orbit_variation = round2(range(rng, 0.1, 0.7));
+    // and hops of their own (the path is the Layout dialog's)
+    c.bounce_height = range(rng, 2.0, 7.0).round();
+    c.bounce_period = (range(rng, 1.5, 4.0) * 4.0).round() / 4.0;
+    c.bounce_offset = round2(range(rng, 0.3, 0.7));
 
     // camera
-    c.camera = match rng.u8(0..20) {
+    c.camera = match rng.u8(0..28) {
         0..=2 => CameraMode::Static,
         3..=8 => CameraMode::Orbit,
         9..=13 => CameraMode::Focus,
         14..=16 => CameraMode::Tilt,
-        _ => CameraMode::Resonance,
+        17..=19 => CameraMode::Resonance,
+        20..=21 => CameraMode::Pendulum,
+        22..=23 => CameraMode::Figure8,
+        24..=25 => CameraMode::Swoop,
+        _ => CameraMode::Ellipse,
     };
     c.orbit_period = range(rng, 40.0, 120.0).round();
     c.orbit_dir = OrbitDir::Random;
@@ -125,6 +135,11 @@ pub fn randomize(rng: &mut fastrand::Rng, d: &Display) -> Config {
     c.bg_drops = rng.u32(6..=24);
     c.bg_wind = (range(rng, 0.0, 360.0) / 5.0).floor() * 5.0;
     c.bg_julia_shape = (range(rng, 0.72, 0.82) * 200.0).round() / 200.0;
+    c.bg_fractal = FractalKind::ALL[rng.usize(0..FractalKind::ALL.len())];
+    c.bg_zoom = rng.u8(0..3) == 0;
+    c.bg_zoom_rate = range(rng, 3.0, 12.0).round();
+    // now and then a random look's floor cycles its colours, slowly
+    c.bg_cycle = if rng.u8(0..5) == 0 { range(rng, 1.0, 6.0).round() } else { 0.0 };
     c.bg_dot_spacing = round2(range(rng, 0.8, 1.6));
     c.bg_dot_size = round2(c.bg_dot_spacing * range(rng, 0.3, 0.8));
     c.bg_dot_variability = if rng.bool() { 0.0 } else { round2(range(rng, 0.2, 0.8)) };
@@ -175,6 +190,7 @@ pub fn camera_params(cfg: &Config) -> CameraParams {
         focus_zoom: cfg.focus_zoom,
         focus_tau: cfg.focus_tau,
         auto_distance: cfg.auto_distance,
+        fov: cfg.camera_fov,
     }
 }
 
@@ -185,6 +201,7 @@ pub fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
         Scene::arranged(&layouts, &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots)).with_ground(&cfg.ground_params());
     scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
     scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
+    scene.set_bursting(&SlotSpec::bursting(slots), cfg.explode_radius);
     scene
 }
 
@@ -416,7 +433,9 @@ pub fn plan_config(d: &Display, seed: u64, s: &ScrSettings) -> Config {
     s.apply(&mut config);
     // A random look colours by sound only when the sound halo (and so the
     // output-device meter) is on.
-    if s.random && !s.sound && config.color_by == ColorBy::Sound {
+    // Neither does any look when the Inputs dialog's sound is off.
+    let deaf = s.sound_source == SoundSource::Off;
+    if (deaf || s.random && !s.sound) && config.color_by == ColorBy::Sound {
         config.color_by = ColorBy::Load;
     }
     config.colors = s.colors;
@@ -424,17 +443,19 @@ pub fn plan_config(d: &Display, seed: u64, s: &ScrSettings) -> Config {
     config.far_ground = s.far_ground;
     config.floor_clearance = s.floor_clearance;
     config.dyn_lights = s.dyn_lights as u32;
+    config.bg_sound = if deaf { FloorSound::Off } else { s.bg_sound };
     config.solar_sun = s.solar_sun;
     config.dyn_motion = s.dyn_motion;
     config.dyn_palette = s.dyn_palette.clone();
     config.dyn_style = s.dyn_style;
     config.dyn_intensity = s.dyn_intensity as f32;
-    config.dyn_react = s.dyn_react;
+    config.dyn_react = s.dyn_react && !deaf;
     config.tag_fixed_len = s.tag_fixed;
     config.tag_place = s.tag_place;
     config.halo_color = s.halo_color;
     config.ordering = s.ordering;
     config.orbit_center = s.orbit_center;
+    config.bounce_mode = s.bounce_mode;
     config.adaptive_quality = s.adaptive;
     config.gpu = s.space_heater;
     config.gpu_pixels = s.space_heater && s.space_heater_pixels;
@@ -621,6 +642,12 @@ pub struct ScrSettings {
     pub bg_wave_speed: f32,
     /// Polka floor: inverted on one side of a line through the centre.
     pub bg_invert_half: bool,
+    /// Fractal floor: which, and whether it zooms in forever.
+    pub bg_fractal: FractalKind,
+    pub bg_zoom: bool,
+    /// Background options: how the floor's colours follow the sound (every
+    /// run, random look or not).
+    pub bg_sound: FloorSound,
     /// The floor pattern's turn (off, clockwise, anticlockwise).
     pub bg_rotate: Spin,
     pub wireframe: bool,
@@ -660,6 +687,30 @@ pub struct ScrSettings {
     pub ramp: String,
     /// Palette size: 16, 32, 64 or 128 colours per gradient.
     pub colors: usize,
+    /// The Inputs dialog: the metrics switched off ([`METRIC_SWITCHES`]),
+    /// never all of them.
+    pub metrics_off: Vec<MetricKind>,
+    /// What the sound features listen to.
+    pub sound_source: SoundSource,
+    /// The sound's level is multiplied by this: 1, 2, 4 or 8.
+    pub sound_gain: u8,
+    /// The channel the sound features hear (a sound input can pick its own).
+    pub sound_channel: SoundChannel,
+    /// How quickly sound inputs follow the sound, ms ([`SOUND_RESPONSES`]).
+    pub sound_response: u16,
+    /// Sound quieter than this many dB below full scale is silence; 0: no
+    /// gate ([`SOUND_GATES`]).
+    pub sound_gate: u8,
+    /// The bass, mid and treble parts of the spectrum, percent
+    /// ([`SOUND_PERCENTS`]).
+    pub sound_bass: u16,
+    pub sound_mid: u16,
+    pub sound_treble: u16,
+    /// The left and right channels and the rest (centre, LFE, rear, side),
+    /// percent ([`SOUND_PERCENTS`]).
+    pub sound_left: u16,
+    pub sound_right: u16,
+    pub sound_other: u16,
     /// Sound halo: a wireframe 1.2x the size of each solid that grows and
     /// shrinks by ±5% of its radius with the default output device's level.
     pub sound: bool,
@@ -676,6 +727,8 @@ pub struct ScrSettings {
     pub ordering: Ordering,
     /// Orbit layout: the solid the others orbit.
     pub orbit_center: OrbitCenter,
+    /// Bounce layout: where the paths run.
+    pub bounce_mode: BounceMode,
     /// Adaptive quality: drop samples, then bounces, when frames run late.
     pub adaptive: bool,
     /// Space heater: render on the GPU when there is one (Vulkan 1.1).
@@ -737,6 +790,9 @@ impl Default for ScrSettings {
             bg_waves: crate::scene::ground::WAVES_DEFAULT,
             bg_wave_speed: crate::scene::ground::WAVE_SPEED_DEFAULT,
             bg_invert_half: false,
+            bg_fractal: FractalKind::Julia,
+            bg_zoom: false,
+            bg_sound: FloorSound::Off,
             bg_rotate: Spin::Off,
             wireframe: false,
             stats: false,
@@ -754,12 +810,25 @@ impl Default for ScrSettings {
             custom_ramp: false,
             ramp: crate::ascii::DEFAULT_RAMP.into(),
             colors: color::DEFAULT_COLORS,
+            metrics_off: Vec::new(),
+            sound_source: SoundSource::Output,
+            sound_gain: 1,
+            sound_channel: SoundChannel::Mix,
+            sound_response: 120,
+            sound_gate: 0,
+            sound_bass: 100,
+            sound_mid: 100,
+            sound_treble: 100,
+            sound_left: 100,
+            sound_right: 100,
+            sound_other: 100,
             sound: true,
             halo_swing: 10,
             halo_bands: true,
             halo_color: color::HaloColor::Under,
             ordering: Ordering::Listed,
             orbit_center: OrbitCenter::Cpu,
+            bounce_mode: BounceMode::Centre,
             adaptive: true,
             space_heater: false,
             space_heater_pixels: false,
@@ -802,6 +871,12 @@ pub enum Panel {
     Rendering,
     /// Background options: the floor's colour, brightness, tiles and motion.
     Background,
+    /// The dynamic lights (and the solar layout's sun).
+    Lights,
+    /// The metrics and the sound device the screensaver uses.
+    Inputs,
+    /// The sound halo's look (the Sound halo switch itself stays in Appearance).
+    Halo,
 }
 
 /// A numeric setting a secondary dialog edits with a slider.
@@ -872,8 +947,9 @@ macro_rules! tunable {
 /// Every numeric setting set with a slider, in the Tuning, Layout and
 /// Rendering dialogs ([`Tunable::panel`]). A set value applies every run
 /// (random look or not); unset ones keep the random or default value.
-pub const TUNABLES: [Tunable; 43] = [
-    tunable!(Tuning, "orbit_period", "Orbit period (s)", 15.0, 180.0, 5.0, "Seconds per camera orbit (orbit, tilt and resonance cameras). Tilt also takes one period per rise or fall."),
+pub const TUNABLES: [Tunable; 54] = [
+    tunable!(Tuning, "orbit_period", "Orbit period (s)", 15.0, 180.0, 5.0, "Seconds per camera orbit or loop (every moving camera: orbit, tilt, resonance, pendulum, figure 8, swoop and ellipse). Tilt also takes one period per rise or fall."),
+    tunable!(Tuning, "camera_fov", "Field of view", 10.0, 120.0, 1.0, "The camera's vertical field of view, in degrees (30 = standard); the horizontal one widens with it. Wider sees more from closer in, with stronger perspective."),
     tunable!(Tuning, "orbit_bob", "Orbit bob", 0.0, 1.0, 0.05, "How far the orbiting camera rises and falls twice per turn, in world units."),
     tunable!(Tuning, "focus_zoom", "Focus zoom", 0.0, 1.0, 0.05, "Focus camera: 0 only turns toward the busiest solid, 1 comes in to a close-up."),
     tunable!(Tuning, "focus_tau", "Focus glide (s)", 0.25, 5.0, 0.25, "Focus camera: how long its glides take (smoothing time constant)."),
@@ -884,14 +960,16 @@ pub const TUNABLES: [Tunable; 43] = [
     tunable!(Background, "bg_rotate_period", "Floor turn period (s)", 10.0, 180.0, 5.0, "Seconds per turn when the floor pattern rotates."),
     tunable!(Background, "bg_scroll_x", "Floor scroll X", -1.0, 1.0, 0.05, "How fast the floor pattern slides sideways (x), world units per second; 0 holds it."),
     tunable!(Background, "bg_scroll_y", "Floor scroll Y", -1.0, 1.0, 0.05, "How fast the floor pattern slides forward or back (y, away from the camera's starting view), world units per second; 0 holds it."),
+    tunable!(Background, "bg_cycle", "Colour cycling", 0.0, 60.0, 0.5, "Floor patterns (all but solid): how fast their colours cycle through the palette, in cycles a minute; 0 holds them. The fractals' bands flow outward; the other patterns' tones slide round the palette."),
     tunable!(Background, "bg_sectors", "Radial sectors", 4.0, 32.0, 2.0, "Radial floor: how many sectors the rings are cut into round the focal point."),
     tunable!(Background, "bg_ripple", "Ripple spacing", 0.3, 2.0, 0.05, "Rain floor: the distance between a drop's ripples, in tiles."),
     tunable!(Background, "bg_drop_life", "Drop life (s)", 1.0, 12.0, 0.5, "Rain floor: how long a drop's rings spread before they fade and a new drop lands (each drop varies by up to 30%)."),
     tunable!(Background, "bg_drops", "Raindrops", 1.0, 48.0, 1.0, "Rain floor: how many raindrops ripple at once. Each lands at a random place, sends out a ring of ripples that spreads and fades, and is followed by a new one."),
     tunable!(Background, "bg_wind", "Wind direction", 0.0, 355.0, 5.0, "Ocean floor: the direction the wind drives the waves, in degrees."),
     tunable!(Background, "bg_chop", "Wave choppiness", 0.0, 1.5, 0.05, "Ocean floor: 0 = smooth rolling waves, higher = sharper crests and flatter troughs."),
-    tunable!(Background, "bg_julia_shape", "Julia shape", 0.6, 0.9, 0.005, "Julia floor: the radius of the circle its constant drifts round, which sets the family of shapes it passes through (0.79 = the classic dendrites and spirals)."),
-    tunable!(Background, "bg_julia_iter", "Julia detail", 8.0, 64.0, 4.0, "Julia floor: iterations per point; more shows finer detail at the set's edge and costs more."),
+    tunable!(Background, "bg_zoom_rate", "Zoom speed", 0.5, 60.0, 0.5, "Fractal floor, infinite zoom: how fast it dives, in doublings of magnification a minute (6 = twice as close every 10 seconds; 60 = every second)."),
+    tunable!(Background, "bg_julia_shape", "Julia shape", 0.6, 0.9, 0.005, "Fractal floor, Julia set: the radius of the circle its constant drifts round, which sets the family of shapes it passes through (0.79 = the classic dendrites and spirals)."),
+    tunable!(Background, "bg_julia_iter", "Fractal detail", 8.0, 64.0, 4.0, "Fractal floor: iterations per point at the start; more shows finer detail at the set's edge and costs more. The infinite zoom adds 5 for every doubling it dives, so the detail keeps up with the depth."),
     tunable!(Background, "bg_tri_colors", "Triangle colours", 2.0, 8.0, 1.0, "Triangles floor: how many colours of the palette the triangles take, 2 to 8 (2: the two alternate). Triangles sharing an edge never match."),
     tunable!(Background, "bg_cell_edge", "Cell edges", 0.0, 0.3, 0.01, "Voronoi floor: how wide the dark edges between the cells are, in tiles (0: none, the cells meet)."),
     tunable!(Background, "bg_cell_cycle", "Cell colour speed", 0.0, 4.0, 0.1, "Voronoi floor: how fast each cell's colour drifts through the palette, each at its own pace (0: every cell keeps its colour). The cells wander at the Pattern flow speed."),
@@ -905,13 +983,21 @@ pub const TUNABLES: [Tunable; 43] = [
     tunable!(Tuning, "max_scale", "Largest solid size", 0.5, 1.5, 0.05, "Size of a solid whose metric is at full load."),
     tunable!(Tuning, "idle_spin", "Idle spin (rad/s)", 0.0, 1.0, 0.05, "How fast a solid spins when its metric is idle."),
     tunable!(Tuning, "max_spin", "Fastest spin (rad/s)", 0.5, 8.0, 0.25, "How fast a solid spins at full load."),
+    tunable!(Tuning, "explode_radius", "Explosion radius", 0.0, 2.0, 0.05, "Solids with the Metrics dialog's explode box: how far their faces fly at full size, as a share of the solid's diameter (0.75 = standard)."),
     tunable!(Tuning, "exposure", "Exposure", 0.3, 3.0, 0.1, "Overall picture brightness before it is turned into glyphs."),
+    tunable!(Tuning, "bounce_period", "Bounce period (s)", 0.5, 8.0, 0.25, "Bounce layout: seconds per hop, from one end of a solid's path to the other. Every solid keeps the same rhythm, so they never meet where their paths cross."),
+    tunable!(Tuning, "bounce_response", "Bounce response", 0.0, 1.0, 0.05, "Bounce layout: how much a solid's load sets how high it hops. 0 = every hop the full height; 1 = an idle solid's hops stay low (a fifth of the height) and a busy one's rise to the full height. Each hop takes its height as it leaves the floor."),
     tunable!(Layout, "spacing_exp", "Spacing", -2.0, 2.0, 0.1, "Distance between neighbouring solids (and between rings and shells) on a doubling scale: 0 = standard, +1 = twice as far, -1 = half, -2..+2 = a quarter to four times. Orbits are 10% of their radius apart at 0, stretched the same way (2.5% to 40%)."),
     tunable!(Layout, "distance_scale", "Distance scaling", -2.0, 2.0, 0.1, "Scales each solid's size by how far away its nearest neighbour is: size x (1 + this x (distance / standard spacing - 1)). Positive grows solids with room around them and shrinks crowded ones; negative does the reverse; 0 is off. Moving solids (Orbit layout) resize smoothly as they pass each other."),
     tunable!(Layout, "orbit_velocity", "Orbit velocity", 0.05, 2.0, 0.05, "Orbit and Solar layouts: how fast the innermost orbit goes round, in radians per second (0.35 is about 18 s per turn). Outer orbits take longer."),
     tunable!(Layout, "orbit_inclination", "Orbital inclination", 0.0, 90.0, 5.0, "Orbit and Solar layouts: how far the orbits tilt from the floor, in degrees (0 = flat, 90 = upright)."),
     tunable!(Layout, "orbit_eccentricity", "Orbital eccentricity", 0.0, 0.8, 0.05, "Orbit layout: 0 = circular orbits, higher = longer ellipses, the solids speeding up as they swing close to the centre."),
     tunable!(Layout, "orbit_variation", "Orbital variation", 0.0, 1.0, 0.05, "Orbit and Solar layouts: 0 = every orbit alike, higher = each orbit gets its own spacing, speed, tilt, shape and direction."),
+    tunable!(Layout, "solar_planet_inner", "Inner planet size", 0.1, 1.0, 0.05, "Solar layout: the innermost planet's size, as a share of the sun's. The planets' sizes go evenly from this to the outer planet size, and the rings are spaced for them."),
+    tunable!(Layout, "solar_planet_outer", "Outer planet size", 0.1, 1.0, 0.05, "Solar layout: the outermost planet's size, as a share of the sun's (set it above the inner size and the planets grow outward)."),
+    tunable!(Layout, "solar_moon", "Moon size", 0.1, 1.0, 0.05, "Solar layout: a moon's size, as a share of its planet's; each moon ring further out is 15% smaller again (never under 15% of the sun)."),
+    tunable!(Layout, "bounce_height", "Bounce height", 0.5, 12.0, 0.5, "Bounce layout: how high a hop rises above where the solid lands, in world units (a solid is about 2 across)."),
+    tunable!(Layout, "bounce_offset", "Bounce offset", 0.1, 0.9, 0.05, "Bounce layout, offset paths: how far to the side of the centre each path runs, as a share of the circle the paths end on. The path stays at right angles to the line from the centre, so every arc faces the middle."),
     tunable!(Rendering, "spp", "Samples per cell", 1.0, 4.0, 1.0, "Light paths traced per character cell: more is smoother and less noisy, and costs that many times the work."),
     tunable!(Rendering, "bounces", "Light bounces", 0.0, 4.0, 1.0, "Indirect bounces after the first hit: 0 gives hard direct light only, more fills shadows with reflected light at more cost."),
     tunable!(Rendering, "max_steps", "March steps", 16.0, 256.0, 8.0, "Most sphere-tracing steps per ray: fewer is faster but can miss thin edges and grazing surfaces."),
@@ -929,7 +1015,8 @@ pub fn bg_applies(key: &str, p: Option<Pattern>) -> bool {
         "bg_waves" => p == Pattern::Quasicrystal,
         "bg_drops" | "bg_ripple" | "bg_drop_life" => p == Pattern::Rain,
         "bg_wind" | "bg_chop" => p == Pattern::Ocean,
-        "bg_julia_shape" | "bg_julia_iter" => p == Pattern::Julia,
+        "bg_fractal" | "bg_zoom" | "bg_zoom_rate" | "bg_julia_shape" | "bg_julia_iter" => p == Pattern::Fractal,
+        "bg_cycle" | "bg_sound" => p != Pattern::Solid,
         "bg_carpet_levels" => p == Pattern::Carpet,
         "bg_tri_colors" => p == Pattern::Triangles,
         "bg_cell_edge" | "bg_cell_cycle" => p == Pattern::Voronoi,
@@ -938,6 +1025,60 @@ pub fn bg_applies(key: &str, p: Option<Pattern>) -> bool {
         "bg_dot_size" | "bg_dot_spacing" | "bg_dot_variability" | "bg_invert_half" => p == Pattern::Polka,
         // contrast, tile size, scroll, sway, turning: any pattern but plain
         _ => p != Pattern::Solid,
+    }
+}
+
+/// The main dialog's modes a secondary dialog's settings depend on (`None`:
+/// a random look, so any).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Modes {
+    pub pattern: Option<Pattern>,
+    pub layout: Option<Layout>,
+    pub camera: Option<CameraMode>,
+}
+
+/// Whether a secondary dialog's setting `key` does anything with the main
+/// dialog's modes `m` (the dialog shows only those): Background options by
+/// the floor pattern ([`bg_applies`]), the layout's and camera's own
+/// settings by the layout and camera.
+pub fn applies(key: &str, m: &Modes) -> bool {
+    use CameraMode as C;
+    let layout = |ls: &[Layout]| m.layout.is_none_or(|l| ls.contains(&l));
+    let camera = |cs: &[CameraMode]| m.camera.is_none_or(|c| cs.contains(&c));
+    match key {
+        k if k.starts_with("bg_") => bg_applies(k, m.pattern),
+        "orbit_center" | "orbit_eccentricity" => layout(&[Layout::Orbit]),
+        "orbit_velocity" | "orbit_inclination" | "orbit_variation" => layout(&[Layout::Orbit, Layout::Solar]),
+        // (the solar system and the bouncing solids keep their sizes)
+        "distance_scale" => m.layout.is_none_or(|l| !matches!(l, Layout::Solar | Layout::Bounce)),
+        // (not "bounces", the light bounces)
+        k if k.starts_with("bounce_") => layout(&[Layout::Bounce]),
+        k if k.starts_with("solar_") => layout(&[Layout::Solar]),
+        "orbit_period" => m.camera.is_none_or(|c| c.moving()),
+        "orbit_bob" => camera(&[C::Orbit]),
+        "focus_zoom" | "focus_tau" => camera(&[C::Focus]),
+        _ => true,
+    }
+}
+
+/// Whether setting `key` does nothing with the rest of its own dialog as
+/// set (`value` of each of its keys): it is greyed out. Bounce offset with
+/// the paths through the centre, the dynamic lights' look with none, the
+/// sound settings with nothing listened to.
+pub fn idle_in_dialog(key: &str, value: impl Fn(&str) -> String) -> bool {
+    match key {
+        "bounce_offset" => value("bounce_mode").parse::<BounceMode>().is_ok_and(|m| m == BounceMode::Centre || m.vertical()),
+        // the fractal's: the Julia set's shape, the zoom's speed, the
+        // iterations (none in the triangle), the flow (only the Julia set's)
+        "bg_julia_shape" => !matches!(value("bg_fractal").as_str(), "" | "julia"),
+        "bg_julia_iter" => value("bg_fractal") == FractalKind::Sierpinski.id(),
+        "bg_zoom_rate" => value("bg_zoom") == "off",
+        "bg_sound" => value(SOUND_SOURCE_KEY) == "off",
+        "bg_wave_speed" => value("bg_pattern") == Pattern::Fractal.id() && !matches!(value("bg_fractal").as_str(), "" | "julia"),
+        "dyn_palette" | "dyn_motion" | "dyn_style" => value("dyn_lights") == "0",
+        "sound_channel" | "sound_gain" | "sound_response" | "sound_gate" => value(SOUND_SOURCE_KEY) == "off",
+        k if SOUND_PERCENT_KEYS.iter().any(|(p, _)| *p == k) => value(SOUND_SOURCE_KEY) == "off",
+        _ => false,
     }
 }
 
@@ -952,6 +1093,8 @@ pub fn set_tunable(c: &mut Config, key: &str, v: f32) {
         "orbit_bob" => c.orbit_bob = v,
         "focus_zoom" => c.focus_zoom = v,
         "focus_tau" => c.focus_tau = v,
+        "camera_fov" => c.camera_fov = v,
+        "explode_radius" => c.explode_radius = v,
         "bg_contrast" => c.bg_contrast = v,
         "bg_scale" => c.bg_scale = v,
         "bg_sway" => c.bg_sway = v,
@@ -966,6 +1109,8 @@ pub fn set_tunable(c: &mut Config, key: &str, v: f32) {
         "bg_wind" => c.bg_wind = v,
         "bg_chop" => c.bg_chop = v,
         "bg_julia_shape" => c.bg_julia_shape = v,
+        "bg_zoom_rate" => c.bg_zoom_rate = v,
+        "bg_cycle" => c.bg_cycle = v,
         "bg_julia_iter" => c.bg_julia_iter = v.round().max(1.0) as u32,
         "bg_carpet_levels" => c.bg_carpet_levels = v.round().max(1.0) as u32,
         "bg_tri_colors" => c.bg_tri_colors = v.round().clamp(2.0, 8.0) as u32,
@@ -988,6 +1133,13 @@ pub fn set_tunable(c: &mut Config, key: &str, v: f32) {
         "orbit_inclination" => c.orbit_inclination = v,
         "orbit_eccentricity" => c.orbit_eccentricity = v,
         "orbit_variation" => c.orbit_variation = v,
+        "bounce_height" => c.bounce_height = v,
+        "solar_planet_inner" => c.solar_planet_inner = v,
+        "solar_planet_outer" => c.solar_planet_outer = v,
+        "solar_moon" => c.solar_moon = v,
+        "bounce_offset" => c.bounce_offset = v,
+        "bounce_period" => c.bounce_period = v,
+        "bounce_response" => c.bounce_response = v,
         "spp" => c.spp = v.round().max(1.0) as u32,
         "bounces" => c.bounces = v.round().max(0.0) as u32,
         "max_steps" => c.max_steps = v.round().max(1.0) as u32,
@@ -1014,6 +1166,8 @@ pub fn get_tunable(c: &Config, key: &str) -> f32 {
         "orbit_bob" => c.orbit_bob,
         "focus_zoom" => c.focus_zoom,
         "focus_tau" => c.focus_tau,
+        "camera_fov" => c.camera_fov,
+        "explode_radius" => c.explode_radius,
         "bg_contrast" => c.bg_contrast,
         "bg_scale" => c.bg_scale,
         "bg_sway" => c.bg_sway,
@@ -1028,6 +1182,8 @@ pub fn get_tunable(c: &Config, key: &str) -> f32 {
         "bg_wind" => c.bg_wind,
         "bg_chop" => c.bg_chop,
         "bg_julia_shape" => c.bg_julia_shape,
+        "bg_zoom_rate" => c.bg_zoom_rate,
+        "bg_cycle" => c.bg_cycle,
         "bg_julia_iter" => c.bg_julia_iter as f32,
         "bg_carpet_levels" => c.bg_carpet_levels as f32,
         "bg_tri_colors" => c.bg_tri_colors as f32,
@@ -1049,6 +1205,13 @@ pub fn get_tunable(c: &Config, key: &str) -> f32 {
         "orbit_inclination" => c.orbit_inclination,
         "orbit_eccentricity" => c.orbit_eccentricity,
         "orbit_variation" => c.orbit_variation,
+        "bounce_height" => c.bounce_height,
+        "solar_planet_inner" => c.solar_planet_inner,
+        "solar_planet_outer" => c.solar_planet_outer,
+        "solar_moon" => c.solar_moon,
+        "bounce_offset" => c.bounce_offset,
+        "bounce_period" => c.bounce_period,
+        "bounce_response" => c.bounce_response,
         "spp" => c.spp as f32,
         "bounces" => c.bounces as f32,
         "max_steps" => c.max_steps as f32,
@@ -1062,25 +1225,30 @@ pub fn get_tunable(c: &Config, key: &str) -> f32 {
 pub fn help(key: &str) -> &'static str {
     match key {
         "random" => "Random start. On: every run starts with a new random look (layout, camera, colours, background...). Off: the look chosen in this group (and its Background options) is used every time.",
-        "reroll" => "Roll random values into every setting of this group and into the Background options and Tuning dialogs now (and turn Random start off so they are kept). Nothing is saved until OK or Apply.",
-        "layout" => "Rings: the solids stand in rings on the floor. Sphere: they float on concentric spherical shells. Line: one evenly spaced row. Stack: one above another in the centre. Orbit: one solid in the centre and the others orbiting it. Solar: a solar system, the largest solid in the centre as the sun, the larger half of the rest orbiting it as planets and the smaller half circling the planets as moons (roles follow the solids' sizes). Ordering, spacing, the orbits and the dynamic sun are in the Layout dialog.",
+        "reroll" => "Roll random values into every setting of this group, the light colours and the Background options and Tuning dialogs now (and turn Random start off so they are kept). Nothing is saved until OK or Apply.",
+        "layout" => "Rings: the solids stand in rings on the floor. Sphere: they float on concentric spherical shells. Line: one evenly spaced row. Stack: one above another in the centre. Orbit: one solid in the centre and the others orbiting it. Solar: a solar system, the largest solid in the centre as the sun, the larger half of the rest orbiting it as planets and the smaller half circling the planets as moons, each body smaller the further out it is (roles follow the solids' sizes). Bounce: every solid hops back and forth across the floor on an arc, through the centre or offset to the side. Ordering, spacing, the orbits and the bounce are in the Layout dialog, the dynamic sun in Dynamic lights.",
         "solar_sun" => "Solar layout: a glowing sun shines from inside the busiest solid, gliding to another when that becomes the busiest, and every solid orbits the empty centre as a planet or a moon. It shines through its own solid, lights the others with soft shadows and tints them its warm colour, and it swells and brightens as the system gets busier; the scene's own light dims to let it lead.",
+        "bounce_mode" => "Bounce layout: where each solid's path runs, seen from above. Through the centre: every arc tops out above the middle of the floor. Offset to the side: every path runs beside the centre (Bounce offset sets how far), at right angles to the line from it, so every arc still faces the middle. Both: alternately one and the other. The paths are spread evenly round the centre, and their timing keeps the solids from ever meeting. Vert. wave (vertical, as a wave): every solid bounces straight up and down in its own place round the circle, one after another so a wave runs round it. Vert. sync (vertical, together): the same, all hopping at once.",
         "orbit_center" => "Orbit layout: the solid the others orbit. CPU, RAM, Network or Disk: that metric's solid. Size: whichever solid is largest at the moment. Spin: whichever spins fastest. A new centre glides in smoothly.",
         "ordering" => "Which solid takes which place: in metric order, from the simplest solid (fewest edges) to the most complex, the reverse, or shuffled. The first place is the inner ring's front, the inner shell, the line's left end or the stack's bottom.",
         "adaptive" => "When frames run late, render with fewer samples, then fewer bounces, and step back up when there is time again.",
         "renderer" => "What draws the picture. CPU: characters, path traced on the processor. Space heater: the graphics card traces it (Vulkan 1.1; a Radeon HD 7850 or newer will do), as characters (the text sent back to be drawn), or as discrete pixels: one ray per pixel of the screen, coloured and shown by the card itself, in the same colours (3.7 million rays a frame at 2560 x 1440, so expect it to work hard; the sound halo is drawn on them too; tags and the wireframe are not yet). The card covers the solids and every floor; PCs without Vulkan render on the CPU as characters. Discrete pixels are at the screen's own resolution whatever the rendering resolution, which sizes only the text. The text size still comes from the CPU speed test unless Manual is ticked.",
-        "camera" => "Static: a fixed overview. Orbit: circles the solids. Focus: glides toward the busiest solid. Tilt: orbits while rising from 20 to 80 degrees and back, pausing half an orbit at each end. Resonance: orbits with three 20-degree rises and falls per turn.",
+        "camera" => "Static: a fixed overview. Orbit: circles the solids. Focus: glides toward the busiest solid. Tilt: orbits while rising from 20 to 80 degrees and back, pausing half an orbit at each end. Resonance: orbits with three 20-degree rises and falls per turn. The looping tracks repeat seamlessly once per orbit period: Pendulum swings 70 degrees to either side of the front and back; Figure 8 traces a figure eight in front of the solids; Swoop orbits low and close on one side, high and far on the other; Ellipse orbits on an ellipse, passing close by two sides and far from the other two.",
         "color" => "The colour gradient, or Off for plain monochrome text. Custom: the gradient made in the Custom colour dialog.",
         "custom_color" => "Make a colour gradient of your own: 2 to 8 colours, picked or typed, or generated (random, harmonies, a single hue's shades) or started from a preset, and use it for the solids and/or the background.",
         "color_by" => "What picks each solid's colour. Brightness: how lit the cell is. Load: the solid's metric. Spin: its spin speed and direction seen from the camera. Sound: the loudness of its own frequency band (bass on simple solids, treble on complex ones).",
         "bg_color" => "Colouring of the floor and sky, separate from the solids. Auto: by brightness when the solids are. Off: uncoloured. Match: the solids' gradient by brightness. Or a gradient of its own.",
-        "bg_pattern" => "The floor's pattern. Quasicrystal: a flowing, never-repeating wave pattern. Rain: raindrops landing at random, each sending out spreading rings of ripples. Ocean: wind-driven waves, the long ones faster and taller. Julia: a Julia set fractal slowly changing shape. Carpet: the Sierpinski carpet fractal. Clouds: drifting fractal noise. Polka: dots on a triangular lattice, optionally varied and half inverted. Voronoi: cells round wandering seeds, each cell's colour drifting through the palette. Their settings are in Background options.",
-        "bg_options" => "Background options: the floor's colour, brightness, pattern contrast and tile size, sway and turning, and the moving patterns' flow, quasicrystal waves, raindrops and polka dots.",
+        "bg_pattern" => "The floor's pattern. Quasicrystal: a flowing, never-repeating wave pattern. Rain: raindrops landing at random, each sending out spreading rings of ripples. Ocean: wind-driven waves, the long ones faster and taller. Fractal: a fractal (a Julia set slowly changing shape, the Mandelbrot set, the Burning Ship, Newton's fractal or the Sierpinski triangle), optionally zooming into it forever. Carpet: the Sierpinski carpet fractal. Clouds: drifting fractal noise. Polka: dots on a triangular lattice, optionally varied and half inverted. Voronoi: cells round wandering seeds, each cell's colour drifting through the palette. Their settings are in Background options.",
+        "bg_options" => "Background options: the floor's colour, brightness, pattern contrast and tile size, sway and turning, and the moving patterns' flow, quasicrystal waves, raindrops, polka dots and the fractal (which one, and its infinite zoom).",
+        "halo_options" => "Halo options: how the sound halo looks: its size swing, whether it bounces by frequency, and its colour. Sound halo (in Appearance) switches it on.",
         "bg_lum" => "Floor brightness, 0 (no floor) to 10.",
+        "bg_fractal" => "Fractal floor: which fractal. Julia set: z^2 + c from each point, its constant c drifting round a circle so the shape keeps changing (Pattern flow sets how fast). Mandelbrot set: z^2 + c from 0, c each point. Burning Ship: the same on the absolute values, a ship in flames. Newton: Newton's method on z^3 - 1, each point coloured by the root it runs to. Sierpinski triangle: triangles cut out of triangles.",
+        "bg_sound" => "Floor patterns (all but solid): how their colours follow the sound (with a Sound source in the Inputs dialog). Pulse: the pattern's contrast swells with the loudness and fades in quiet. Beat: loud sounds push the colour cycling on, so the colours lurch with the beat. Pitch: the colours shift round the palette with the pitch, bass one way and treble the other.",
+        "bg_zoom" => "Fractal floor: dive into the fractal forever, toward a point whose detail never runs out, at the Zoom speed; the iterations grow with the depth so the edge stays sharp. The escape-time fractals dive a trillion times (40 doublings), fade through grey and start again at another point; the Sierpinski triangle repeats itself exactly and never stops.",
         "bg_invert_half" => "Polka floor: swap light and dark on one side of a line through the centre of the floor (the line turns when the floor turns).",
         "bg_rotate" => "Whether the floor pattern slowly turns about the centre, and which way (seen from above). Floor turn period sets how fast.",
         "bg_waves" => "Quasicrystal floor: the number of plane waves, which sets its rotational symmetry (7 = sevenfold).",
-        "bg_wave_speed" => "How fast the moving floor patterns flow: the quasicrystal's waves, the raindrops' ripples, the ocean's waves, the Julia set's drift, the clouds and the Voronoi cells. Still holds them all.",
+        "bg_wave_speed" => "How fast the moving floor patterns flow: the quasicrystal's waves, the raindrops' ripples, the ocean's waves, the fractal Julia set's drift, the clouds and the Voronoi cells. Still holds them all.",
         "wireframe" => "Draw the edges of every solid over its shading.",
         "stats" => "A line of metric readings and frame rate along the bottom of the screen.",
         "fps_invert" => "Normally a busy machine animates faster; inverted, it slows down when busy.",
@@ -1112,23 +1280,51 @@ pub fn help(key: &str) -> &'static str {
         "custom_ramp" => "Draw with a character ramp of your own instead of the luminosity levels' 8, 16 or 32 glyphs. It is saved with the other settings, on or off.",
         "ramp" => "The glyphs from darkest to brightest, 2 or more; start with a space for black. Each cell takes the glyph whose place in this string matches its brightness.",
         "colors" => "Colours per gradient: 16, 32, 64 or 128. More gives smoother colour; brightness colouring then redraws more cells each frame.",
-        "sound" => "A second wireframe around each solid that swells and shrinks with the sound of the default output device.",
+        "sound" => "A second wireframe around each solid that swells and shrinks with the sound (what it listens to is in the Inputs dialog).",
         "halo_swing" => "How far the sound halo grows and shrinks around 1.2x the solid's size: +-10%, +-30% or +-60% of its radius.",
         "halo_color" => "Colour of the sound halo (with a colour gradient on). Under: whatever it passes over. Solid: its own solid's colour. Size: quiet halos at the gradient's start, loud ones at its end. Bass: the bass level, which also sets its brightness.",
         "halo_bands" => "On: each solid's halo follows its own frequency band, simple solids the bass and complex ones the treble. Off: every halo follows the overall level.",
         "dynamic" => "Dynamic mode: while it runs, the screensaver changes one setting of its look at random every 5 to 15 seconds: layout, camera, colours, the floor, wireframe, halo, dynamic lights or tags, whichever show at the moment. The changes glide where settings do, and are never saved; it starts from the look chosen here (or the random one).",
+        "lights" => "Dynamic lights: how many small moving lights there are, their colours, movement, style, intensity and reaction to sound, and the Solar layout's sun. The button shows how many of these settings are set.",
+        "inputs" => "Inputs: which performance metrics the screensaver uses, and which sound device its sound halo, sound colours and light reactivity listen to.",
+        "sound_source" => "What the sound features (the sound halo, colour by sound, light reactivity) listen to: what the computer plays, on the default output device or a chosen one, or a microphone or line in. Off: nothing; the halo isn't drawn. A microphone is listened to only while the screensaver or a preview runs with one of those features on; nothing is recorded or sent, and Windows must allow desktop apps to use the microphone. A chosen output that is gone gives way to the default one; a chosen microphone that is gone is silent.",
+        "sound_gain" => "Multiplies the sound's level before anything follows it: raise it for a quiet microphone. The level then adjusts itself to the last few seconds, as always.",
+        "use_cpu" => "Use the CPU load (the whole CPU's and each core's). Unticked metrics are left out of the solids: an input reading one is off, and a solid with nothing else to read isn't shown.",
+        "use_ram" => "Use the memory in use. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_disk" => "Use the reads and writes of all disks together. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_net" => "Use the traffic of all network adapters together. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_gpu" => "Use the GPU load. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_nic" => "Use single network adapters' traffic (the busiest one's, or a named one's). Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_disk_dev" => "Use single disks' reads and writes (the busiest one's, or a named one's). Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_cpu_temp" => "Use the CPU's temperature. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_gpu_temp" => "Use the GPU's temperature. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_cpu_freq" => "Use the CPU's clock. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_gpu_freq" => "Use the GPU's clock. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_cpu_volt" => "Use the CPU's core voltage. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_gpu_volt" => "Use the GPU's core voltage. Unticked: inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "use_disk_temp" => "Use the disks' temperatures (the hottest one's, or a named one's). Unticked: inputs reading them are off, and solids with nothing else to read aren't shown.",
+        "use_sound" => "Use the sound as metrics: its level, its bass, mid and treble, and its pitch, so solids can be driven by sound alone. Unticked (or with the sound source off): inputs reading it are off, and solids with nothing else to read aren't shown.",
+        "sound_channel" => "The channel everything that follows the sound hears: the mix of all channels, or one on its own (left, right, centre, the subwoofer, rear or side). A sound input in the Metrics dialog can pick a channel of its own instead.",
+        "sound_response" => "How quickly sound inputs follow the sound: short times jump with every beat, long ones glide with the music's swell. The halo, colours and lights keep their own pace.",
+        "sound_gate" => "Sound quieter than this is taken as silence, so background hiss or a fan by the microphone doesn't drive anything. Off: everything is heard.",
+        "sound_bass" => "How much the bass (below 250 Hz) counts, in the sound's spectrum: for the halo, the colours, the lights and the sound inputs. 0%: left out.",
+        "sound_mid" => "How much the mids (250 Hz to 4 kHz) count, in the sound's spectrum. 0%: left out.",
+        "sound_treble" => "How much the treble (above 4 kHz) counts, in the sound's spectrum. 0%: left out.",
+        "sound_left" => "The left channel's gain, before the channels are mixed or heard on their own. 0%: silent.",
+        "sound_right" => "The right channel's gain, before the channels are mixed or heard on their own. 0%: silent.",
+        "sound_other" => "The gain of every channel past left and right (centre, subwoofer, rear, side), before the channels are mixed or heard on their own. 0%: silent.",
         "dyn_lights" => "Small coloured lights (0 to 10) that move among the solids, lighting and tinting whatever the camera sees, with soft shadows; looking straight at one shows its glow. Each light costs about one more shadow ray per sample, so many of them slow rendering (the governor makes up for it).",
         "dyn_motion" => "How the dynamic lights move. Random: each wanders smoothly over and among the solids. Orbit: each circles a solid of its own (solids are shared out evenly), on its own tilted orbit. Pogo: each hops from spot to spot in high arcs, touching down near the floor. Trailing: each follows behind a solid of its own along its way. Leading: each runs ahead of one. In layouts that stand still, a solid's way is round the centre.",
         "dyn_style" => "How the dynamic lights themselves look (what they light is the same). Gradient: a soft radial glow, brightest at the light and fading out, reaching further the higher the light intensity. Circle: a solid disc. Invisible: not drawn at all, only their light and shadows show. The solar layout's sun is always a disc.",
         "dyn_intensity" => "How bright the dynamic lights are, x1 (standard) to x15: light falls off with distance, so x4 lights a surface twice as far away as brightly, and a gradient light's glow reaches further. With light reactivity on, this is their brightness at full loudness.",
-        "dyn_react" => "Light reactivity: the dynamic lights follow what the computer is playing. Loudness sets their brightness (dim in silence, the full light intensity when loud) and pitch their colour: bass red, through yellow, green and blue, to treble violet, each light a shade of its own. Off: the light colours and intensity as set.",
+        "dyn_react" => "Light reactivity: the dynamic lights follow the sound (what is listened to is in the Inputs dialog). Loudness sets their brightness (dim in silence, the full light intensity when loud) and pitch their colour: bass red, through yellow, green and blue, to treble violet, each light a shade of its own. Off: the light colours and intensity as set.",
         "dyn_palette" => "The dynamic lights' colours, spread evenly along the palette: a colour preset (Rainbow gives every light its own hue), White, or Match (the solids' colour). Each is used at full brightness.",
         "floor_clearance" => "Keep the solids off the floor so nothing clips into it: they float high enough that even the largest sound halo clears the floor (the camera aims higher with them). Off, they rest just above the floor at any size: lower and grounded, but a big halo can dip into the floor.",
         "far_ground" => "Draw the floor 8 times further out, toward the horizon. Past the normal distance it is shaded cheaply (averaged pattern, exact lighting, no sampling), so it costs little.",
         "tag_fixed" => "For tags beside, below or trailing their solids. On: placed for each solid's current size, so the leader line keeps one length as it grows and shrinks. Off: placed for the solid at full size, so tags hold still.",
         "tag_place" => "Circle: on a circle 80% of the picture's height across, each gliding round to the point nearest its solid. Beside: next to each solid, toward the picture's nearest corner. Fixed corner: stacked in the corner on its solid's side. Below: centred under each solid. Trailing: behind each solid as it moves.",
         "tag_font_random" => "Draw block-letter tags in a randomly chosen font each run: strokes, or pixel letters of #, o, *, @ or [] bricks. Off: the stroke letters.",
-        "auto_distance" => "The camera moves in and out so every solid stays in frame: closer when they are small or bunched up, further back as they grow or spread. Not with the focus camera.",
+        "auto_distance" => "The camera follows the solids' average position and moves in and out so every solid stays in frame (exploding ones as far as their faces fly): closer when they are small or bunched up, further back as they grow or spread. Not with the focus camera.",
         "tags" => "A label with each solid's metric, joined to it by a short line.",
         "tag_color" => "Tag colour with a gradient on: complementary to the theme, a tint of the theme, or white. Always kept readable.",
         "tag_text" => "Auto: one line from 10 px text up; finer text gets three-row block letters, drawn 2x or 3x as large on the finest. Line: always one line. Blocks to Blocks 4x: always block letters at that size, for fine pitch resolutions.",
@@ -1317,6 +1513,58 @@ pub fn dyn_palettes() -> Vec<(String, String)> {
     v.extend(color::PRESETS.iter().map(|(id, _, _)| (id.to_string(), capitalized(id))));
     v
 }
+/// INI key of the sound source.
+pub const SOUND_SOURCE_KEY: &str = "sound_source";
+/// The sound levels' multipliers offered.
+pub const SOUND_GAINS: [u8; 4] = [1, 2, 4, 8];
+/// How quickly sound inputs can follow the sound, ms.
+pub const SOUND_RESPONSES: [u16; 6] = [30, 60, 120, 250, 500, 1000];
+/// The noise gates offered, dB below full scale (0: none).
+pub const SOUND_GATES: [u8; 6] = [0, 70, 60, 50, 40, 30];
+/// The band and channel gains offered, percent.
+pub const SOUND_PERCENTS: [u16; 6] = [0, 25, 50, 100, 200, 400];
+/// The Inputs dialog's metric check boxes: (INI key, metric, shown text);
+/// one per [`MetricKind::family`] (Sound covers its bass, mid, treble and
+/// pitch).
+pub const METRIC_SWITCHES: [(&str, MetricKind, &str); 15] = [
+    ("use_cpu", MetricKind::Cpu, "CPU load"),
+    ("use_ram", MetricKind::Ram, "RAM"),
+    ("use_disk", MetricKind::Disk, "Disks (all)"),
+    ("use_net", MetricKind::Net, "Network (all)"),
+    ("use_gpu", MetricKind::Gpu, "GPU load"),
+    ("use_nic", MetricKind::Nic, "Network adapter"),
+    ("use_disk_dev", MetricKind::DiskDev, "Disk device"),
+    ("use_cpu_temp", MetricKind::CpuTemp, "CPU temperature"),
+    ("use_gpu_temp", MetricKind::GpuTemp, "GPU temperature"),
+    ("use_cpu_freq", MetricKind::CpuFreq, "CPU frequency"),
+    ("use_gpu_freq", MetricKind::GpuFreq, "GPU frequency"),
+    ("use_cpu_volt", MetricKind::CpuVolt, "CPU voltage"),
+    ("use_gpu_volt", MetricKind::GpuVolt, "GPU voltage"),
+    ("use_disk_temp", MetricKind::DiskTemp, "Disk temperature"),
+    ("use_sound", MetricKind::Sound, "Sound"),
+];
+
+/// The solids with the metrics in `off` switched off: an input reading one
+/// is off, and a solid left without inputs isn't shown. With none left, the
+/// first metric still on has one.
+pub fn solids_without(solids: &[Binding], off: &[MetricKind]) -> Vec<Binding> {
+    let left: Vec<Binding> = solids
+        .iter()
+        .filter_map(|b| {
+            let mut b = b.clone();
+            for i in b.inputs.iter_mut().filter(|i| i.metric.as_ref().is_some_and(|m| off.contains(&m.kind.family()))) {
+                *i = Input::OFF;
+            }
+            b.primary().is_some().then_some(b)
+        })
+        .collect();
+    match METRIC_SWITCHES.iter().find(|m| !off.contains(&m.1)) {
+        Some(&(_, kind, _)) if left.is_empty() => vec![Binding::of(MetricSpec::new(kind))],
+        Some(_) => left,
+        None => solids.to_vec(),
+    }
+}
+
 /// INI keys of the Metrics dialog's solids, in order (unused ones unset).
 pub const SOLID_KEYS: [&str; MAX_SOLIDS] =
     ["solid1", "solid2", "solid3", "solid4", "solid5", "solid6", "solid7", "solid8", "solid9", "solid10", "solid11", "solid12"];
@@ -1325,16 +1573,62 @@ pub const DELTA_PERIOD_KEY: &str = "delta_period";
 /// INI key of the Metrics dialog's Split CPU.
 pub const SPLIT_CPU_KEY: &str = "split_cpu";
 
-/// The solids before any are chosen: one each for CPU, RAM, disk, network
-/// and GPU, each metric driving its solid's size, spin and colour.
+/// The default solids' metrics, one component each, in the solids' order.
+pub const DEFAULT_METRICS: [MetricKind; MAX_SOLIDS] = [
+    MetricKind::Cpu,
+    MetricKind::Ram,
+    MetricKind::Gpu,
+    MetricKind::Disk,
+    MetricKind::Net,
+    MetricKind::CpuTemp,
+    MetricKind::GpuTemp,
+    MetricKind::CpuFreq,
+    MetricKind::GpuFreq,
+    MetricKind::DiskTemp,
+    MetricKind::CpuVolt,
+    MetricKind::GpuVolt,
+];
+/// What a default solid's curvature and truncation inputs reach at full
+/// load (a solid that is a truncation of a simpler one instead starts
+/// truncated and loses it under load).
+pub const DEFAULT_CURVATURE: f32 = 5.0;
+pub const DEFAULT_TRUNCATION: f32 = 0.5;
+
+/// The solids before any are chosen: the 12 simplest shapes, simplest
+/// first, each with its own component ([`DEFAULT_METRICS`]) driving its
+/// size, spin, colour, curvature and truncation (complexity off). A
+/// truncated shape is its parent with inverted truncation, so at rest
+/// each is its own shape.
 pub fn default_solids() -> Vec<Binding> {
+    crate::drive::ladder()
+        .into_iter()
+        .zip(DEFAULT_METRICS)
+        .map(|(shape, kind)| {
+            let i = Input::abs(MetricSpec::new(kind));
+            let mut b = Binding::of(MetricSpec::new(kind));
+            b.inputs[Drive::Curvature as usize] = i.clone();
+            b.inputs[Drive::Truncation as usize] = i;
+            b.curvature = DEFAULT_CURVATURE;
+            match shape.truncation_of() {
+                // (to the hundredth, as saved)
+                Some((parent, t)) => (b.solid, b.truncation, b.trunc_invert) = (Some(parent), (t * 100.0).round() / 100.0, true),
+                None => (b.solid, b.truncation) = (Some(shape), DEFAULT_TRUNCATION),
+            }
+            b
+        })
+        .collect()
+}
+
+/// The five classic solids: CPU, RAM, disk, network and GPU, each driving
+/// its solid's size, spin and colour.
+fn classic_solids() -> Vec<Binding> {
     ["cpu", "ram", "disk", "net", "gpu"].map(|m| Binding::of(MetricSpec::parse(m).expect("built-in metric"))).to_vec()
 }
 
 /// Solids from settings written before the Metrics dialog: the five main
 /// metrics plus the former Extra metrics choice (`nic`, `disk` or `both`).
 fn solids_from_extras(v: Option<&str>) -> Vec<Binding> {
-    let mut s = default_solids();
+    let mut s = classic_solids();
     let (nic, disk) = match v {
         Some("nic") => (true, false),
         Some("disk") => (false, true),
@@ -1396,11 +1690,9 @@ pub fn choices() -> Vec<Choice> {
     let always = |key, label, options| Choice { key, label, options, look: false, appearance: false, panel: None };
     // background settings, in the Background options dialog
     let bg_look = |key, label, options| Choice { key, label, options, look: true, appearance: false, panel: Some(Panel::Background) };
-    let tuning_styled =
-        |key, label, options| Choice { key, label, options, look: false, appearance: false, panel: Some(Panel::Tuning) };
     let in_panel =
         |panel, key, label, options| Choice { key, label, options, look: false, appearance: false, panel: Some(panel) };
-    vec![
+    let mut v = vec![
         look("layout", "Layout", Layout::ALL.iter().map(|l| opt(l.id(), &capitalized(l.id()))).collect()),
         in_panel(
             Panel::Layout,
@@ -1414,7 +1706,7 @@ pub fn choices() -> Vec<Choice> {
             ],
         ),
         in_panel(Panel::Layout, "orbit_center", "Orbit centre", OrbitCenter::ALL.iter().map(|c| opt(c.id(), c.label())).collect()),
-        in_panel(Panel::Layout, "solar_sun", "Dynamic sun", on_off()),
+        in_panel(Panel::Layout, "bounce_mode", "Bounce path", BounceMode::ALL.iter().map(|m| opt(m.id(), m.label())).collect()),
         in_panel(
             Panel::Rendering,
             "renderer",
@@ -1431,6 +1723,10 @@ pub fn choices() -> Vec<Choice> {
                 opt("focus", "Focus on busiest"),
                 opt("tilt", "Tilt: orbit, rising 20-80 degrees and back"),
                 opt("resonance", "Resonance: orbit, 3 waves of 20 degrees per turn"),
+                opt("pendulum", "Pendulum: swings side to side in front"),
+                opt("figure8", "Figure 8: a figure eight in front"),
+                opt("swoop", "Swoop: orbit, low and close, then high and far"),
+                opt("ellipse", "Ellipse: orbit, close past two sides"),
             ],
         ),
         look("color", "Colour", colors),
@@ -1448,9 +1744,12 @@ pub fn choices() -> Vec<Choice> {
         look("bg_pattern", "Background pattern", patterns),
         bg_look("bg_lum", "Background luminosity", lums),
         bg_look("bg_waves", "Quasicrystal waves", waves),
+        bg_look("bg_fractal", "Fractal", FractalKind::ALL.iter().map(|k| opt(k.id(), k.label())).collect()),
+        bg_look("bg_zoom", "Infinite zoom", on_off()),
         bg_look("bg_wave_speed", "Pattern flow", speeds),
         bg_look("bg_invert_half", "Invert half", on_off()),
         bg_look("bg_rotate", "Floor turn", vec![opt("off", "Off"), opt("cw", "Clockwise"), opt("ccw", "Anticlockwise")]),
+        in_panel(Panel::Background, "bg_sound", "Sound colouring", FloorSound::ALL.iter().map(|m| opt(m.id(), m.label())).collect()),
         look("wireframe", "Wireframe overlay", on_off()),
         look("stats", "Stats bar", on_off()),
         look("fps_invert", "Inverted frame rate", on_off()),
@@ -1481,24 +1780,29 @@ pub fn choices() -> Vec<Choice> {
             "Palette size",
             color::PALETTE_SIZES.iter().map(|n| opt(&n.to_string(), &format!("{n} colours"))).collect(),
         ),
-        always("dyn_lights", "Dynamic lights", (0..=MAX_DYN_LIGHTS).map(|n| opt(&n.to_string(), &n.to_string())).collect()),
-        always("dyn_motion", "Light movement", vec![opt("random", "Random"), opt("orbit", "Orbit"), opt("pogo", "Pogo"), opt("trailing", "Trailing"), opt("leading", "Leading")]),
-        always("dyn_style", "Light style", vec![opt("gradient", "Gradient"), opt("circle", "Circle"), opt("invisible", "Invisible")]),
-        always(
+        in_panel(Panel::Lights, "dyn_lights", "Number of lights", (0..=MAX_DYN_LIGHTS).map(|n| opt(&n.to_string(), &n.to_string())).collect()),
+        in_panel(Panel::Lights, "dyn_palette", "Light colours", dyn_palettes()),
+        in_panel(Panel::Lights, "dyn_motion", "Light movement", vec![opt("random", "Random"), opt("orbit", "Orbit"), opt("pogo", "Pogo"), opt("trailing", "Trailing"), opt("leading", "Leading")]),
+        in_panel(Panel::Lights, "dyn_style", "Light style", vec![opt("gradient", "Gradient"), opt("circle", "Circle"), opt("invisible", "Invisible")]),
+        in_panel(
+            Panel::Lights,
             "dyn_intensity",
             "Light intensity",
             (INTENSITY_RANGE.0 as u32..=INTENSITY_RANGE.1 as u32).map(|n| opt(&n.to_string(), &format!("x{n}"))).collect(),
         ),
-        always("dyn_react", "Light reactivity", on_off()),
-        styled("dynamic", "Dynamic mode", on_off()),
+        in_panel(Panel::Lights, "dyn_react", "Light reactivity", on_off()),
+        in_panel(Panel::Lights, "solar_sun", "Dynamic sun (Solar layout)", on_off()),
+        always("dynamic", "Dynamic mode", on_off()),
         styled("sound", "Sound halo", on_off()),
-        tuning_styled(
+        in_panel(
+            Panel::Halo,
             "halo_swing",
             "Halo size swing",
             HALO_SWING_PCT.iter().map(|p| opt(&p.to_string(), &format!("\u{b1}{p}%"))).collect(),
         ),
-        styled("halo_bands", "Halo bounce by frequency", on_off()),
-        styled(
+        in_panel(Panel::Halo, "halo_bands", "Halo bounce by frequency", on_off()),
+        in_panel(
+            Panel::Halo,
             "halo_color",
             "Halo colour",
             vec![
@@ -1509,7 +1813,6 @@ pub fn choices() -> Vec<Choice> {
             ],
         ),
         always("auto_distance", "Dynamic camera distance", on_off()),
-        styled("dyn_palette", "Light colours", dyn_palettes()),
         styled("far_ground", "Extended floor distance", on_off()),
         styled("floor_clearance", "Minimum floor distance", on_off()),
         styled("tag_fixed", "Fixed tag length", on_off()),
@@ -1549,10 +1852,83 @@ pub fn choices() -> Vec<Choice> {
             "Burn-in shift range",
             (1..=SHIFT_RADIUS_MAX).map(|r| opt(&r.to_string(), &format!("\u{b1}{r} px"))).collect(),
         ),
-    ]
+    ];
+    v.extend(METRIC_SWITCHES.iter().map(|&(key, _, label)| in_panel(Panel::Inputs, key, label, on_off())));
+    v.push(in_panel(
+        Panel::Inputs,
+        "sound_channel",
+        "Channel",
+        SoundChannel::ALL.iter().map(|c| opt(c.id(), c.name())).collect(),
+    ));
+    v.push(in_panel(
+        Panel::Inputs,
+        "sound_gain",
+        "Sensitivity",
+        SOUND_GAINS.iter().map(|g| opt(&g.to_string(), &format!("x{g}"))).collect(),
+    ));
+    v.push(in_panel(
+        Panel::Inputs,
+        "sound_response",
+        "Response",
+        SOUND_RESPONSES.iter().map(|r| opt(&r.to_string(), &format!("{r} ms"))).collect(),
+    ));
+    v.push(in_panel(
+        Panel::Inputs,
+        "sound_gate",
+        "Noise gate",
+        SOUND_GATES
+            .iter()
+            .map(|&g| opt(&g.to_string(), &if g == 0 { "Off".to_string() } else { format!("-{g} dB") }))
+            .collect(),
+    ));
+    let percents = || SOUND_PERCENTS.iter().map(|p| opt(&p.to_string(), &format!("{p}%"))).collect::<Vec<_>>();
+    for (key, label) in SOUND_PERCENT_KEYS {
+        v.push(in_panel(Panel::Inputs, key, label, percents()));
+    }
+    v
 }
 
+/// The Inputs dialog's band and channel gains: (INI key, shown text).
+pub const SOUND_PERCENT_KEYS: [(&str, &str); 6] = [
+    ("sound_bass", "Bass"),
+    ("sound_mid", "Mid"),
+    ("sound_treble", "Treble"),
+    ("sound_left", "Left channel"),
+    ("sound_right", "Right channel"),
+    ("sound_other", "Other channels"),
+];
+
 impl ScrSettings {
+    /// What the Inputs dialog's sound tuning does to what is heard: the
+    /// sensitivity, noise gate and band gains.
+    pub fn sound_tuning(&self) -> SoundTuning {
+        let p = |v: u16| v as f32 / 100.0;
+        SoundTuning {
+            gain: self.sound_gain as f32,
+            gate: SoundTuning::gate_of_db(self.sound_gate),
+            parts: [p(self.sound_bass), p(self.sound_mid), p(self.sound_treble)],
+        }
+    }
+
+    /// Each channel's gain, in WASAPI order (left, right, then the rest).
+    pub fn channel_gains(&self) -> [f32; MAX_CHANNELS] {
+        let mut g = [self.sound_other as f32 / 100.0; MAX_CHANNELS];
+        g[0] = self.sound_left as f32 / 100.0;
+        g[1] = self.sound_right as f32 / 100.0;
+        g
+    }
+
+    /// How quickly the sound inputs follow the sound: their smoothing's
+    /// time constant, seconds.
+    pub fn sound_response_tau(&self) -> f32 {
+        self.sound_response as f32 / 1000.0
+    }
+
+    /// The sound halo shows: it is on, and there is something to listen to.
+    pub fn halo_shows(&self) -> bool {
+        self.sound && self.sound_source != SoundSource::Off
+    }
+
     /// The rendering CPU budget, share of wall time: the slider's, or all
     /// of it with overdrive on.
     pub fn budget(&self) -> f32 {
@@ -1587,6 +1963,9 @@ impl ScrSettings {
             ("bg_waves", self.bg_waves.to_string()),
             ("bg_wave_speed", self.bg_wave_speed.to_string()),
             ("bg_invert_half", on_off(self.bg_invert_half)),
+            ("bg_fractal", self.bg_fractal.id().into()),
+            ("bg_zoom", on_off(self.bg_zoom)),
+            ("bg_sound", self.bg_sound.id().into()),
             ("bg_rotate", match self.bg_rotate { Spin::Off => "off", Spin::Cw => "cw", Spin::Ccw => "ccw" }.into()),
             ("wireframe", on_off(self.wireframe)),
             ("stats", on_off(self.stats)),
@@ -1603,12 +1982,24 @@ impl ScrSettings {
             // the INI file and the log
             ("ramp", format!("\"{}\"", self.ramp)),
             ("colors", self.colors.to_string()),
+            (SOUND_SOURCE_KEY, self.sound_source.id()),
+            ("sound_gain", self.sound_gain.to_string()),
+            ("sound_channel", self.sound_channel.id().to_string()),
+            ("sound_response", self.sound_response.to_string()),
+            ("sound_gate", self.sound_gate.to_string()),
+            ("sound_bass", self.sound_bass.to_string()),
+            ("sound_mid", self.sound_mid.to_string()),
+            ("sound_treble", self.sound_treble.to_string()),
+            ("sound_left", self.sound_left.to_string()),
+            ("sound_right", self.sound_right.to_string()),
+            ("sound_other", self.sound_other.to_string()),
             ("sound", on_off(self.sound)),
             ("halo_swing", self.halo_swing.to_string()),
             ("halo_bands", on_off(self.halo_bands)),
             ("halo_color", self.halo_color.id().into()),
             ("ordering", self.ordering.id().into()),
             ("orbit_center", self.orbit_center.id().into()),
+            ("bounce_mode", self.bounce_mode.id().into()),
             ("adaptive", on_off(self.adaptive)),
             ("renderer", self.renderer_id().into()),
             ("auto_distance", on_off(self.auto_distance)),
@@ -1632,6 +2023,7 @@ impl ScrSettings {
             ("shift_max_frames", self.shift_max_frames.to_string()),
             ("shift_radius", self.shift_radius.to_string()),
         ];
+        v.extend(METRIC_SWITCHES.iter().map(|&(key, kind, _)| (key, on_off(!self.metrics_off.contains(&kind)))));
         // the Metrics dialog: every solid key, empty (unset) past the last solid
         for (k, key) in SOLID_KEYS.iter().enumerate() {
             v.push((key, self.solids.get(k).map(Binding::text).unwrap_or_default()));
@@ -1648,6 +2040,7 @@ impl ScrSettings {
         let val = |k: &str| get(k).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
         let flag = |k: &str, def: bool| val(k).and_then(|v| parse_on_off(&v)).unwrap_or(def);
         let num = |k: &str| val(k).and_then(|v| v.parse::<u32>().ok());
+        let percent = |k: &str, d: u16| num(k).and_then(|p| SOUND_PERCENTS.into_iter().find(|&x| x as u32 == p)).unwrap_or(d);
         let shift_min = num("shift_min_frames").filter(|v| (1..=SHIFT_FRAMES_MAX).contains(v)).unwrap_or(d.shift_min_frames);
         let shift_max = num("shift_max_frames")
             .filter(|v| (1..=SHIFT_FRAMES_MAX).contains(v))
@@ -1665,7 +2058,7 @@ impl ScrSettings {
                 .filter(|v| ["auto", "off", "match", CUSTOM].contains(&v.as_str()) || color::PRESETS.iter().any(|(id, _, _)| id == v))
                 .unwrap_or(d.bg_color.clone()),
             bg_pattern: val("bg_pattern")
-                .and_then(|v| Pattern::ALL.into_iter().find(|p| p.id() == v))
+                .and_then(|v| v.parse().ok())
                 .unwrap_or(d.bg_pattern),
             bg_lum: num("bg_lum").filter(|l| *l <= 10).map_or(d.bg_lum, |l| l as u8),
             bg_waves: num("bg_waves").filter(|n| (WAVES_CHOICE_MIN..=WAVES_CHOICE_MAX).contains(n)).unwrap_or(d.bg_waves),
@@ -1674,6 +2067,9 @@ impl ScrSettings {
                 .filter(|v| v.is_finite() && (-20.0..=20.0).contains(v))
                 .unwrap_or(d.bg_wave_speed),
             bg_invert_half: flag("bg_invert_half", d.bg_invert_half),
+            bg_fractal: val("bg_fractal").and_then(|v| v.parse().ok()).unwrap_or(d.bg_fractal),
+            bg_zoom: flag("bg_zoom", d.bg_zoom),
+            bg_sound: val("bg_sound").and_then(|v| v.parse().ok()).unwrap_or(d.bg_sound),
             bg_rotate: val("bg_rotate").and_then(|v| v.parse().ok()).unwrap_or(d.bg_rotate),
             custom_gradient: get(CUSTOM_GRADIENT_KEY).and_then(|v| parse_gradient(&v)).unwrap_or(d.custom_gradient.clone()),
             wireframe: flag("wireframe", d.wireframe),
@@ -1684,8 +2080,10 @@ impl ScrSettings {
             solids: if SOLID_KEYS.iter().any(|k| get(k).is_some_and(|v| !v.trim().is_empty())) {
                 let s: Vec<Binding> = SOLID_KEYS.iter().filter_map(|k| Binding::parse(get(k)?.trim()).ok()).collect();
                 if s.is_empty() { d.solids.clone() } else { s }
+            } else if let Some(extras) = val("extras") {
+                solids_from_extras(Some(&extras))
             } else {
-                solids_from_extras(val("extras").as_deref())
+                d.solids.clone()
             },
             delta_period: num(DELTA_PERIOD_KEY)
                 .filter(|p| (DELTA_PERIOD_RANGE.0 as u32..=DELTA_PERIOD_RANGE.1 as u32).contains(p))
@@ -1703,6 +2101,24 @@ impl ScrSettings {
             custom_ramp: flag("custom_ramp", d.custom_ramp),
             ramp: get("ramp").and_then(|v| parse_ramp(&v)).unwrap_or(d.ramp.clone()),
             colors: num("colors").map(|n| n as usize).filter(|n| color::PALETTE_SIZES.contains(n)).unwrap_or(d.colors),
+            metrics_off: {
+                let off: Vec<MetricKind> = METRIC_SWITCHES.iter().filter(|m| !flag(m.0, true)).map(|m| m.1).collect();
+                if off.len() == METRIC_SWITCHES.len() { Vec::new() } else { off }
+            },
+            // (a device's id as it is, capitals and all)
+            sound_source: get(SOUND_SOURCE_KEY).and_then(|v| SoundSource::parse(&v)).unwrap_or(d.sound_source.clone()),
+            sound_gain: num("sound_gain").and_then(|g| SOUND_GAINS.into_iter().find(|&x| x as u32 == g)).unwrap_or(d.sound_gain),
+            sound_channel: val("sound_channel").and_then(|v| SoundChannel::parse(&v)).unwrap_or(d.sound_channel),
+            sound_response: num("sound_response")
+                .and_then(|r| SOUND_RESPONSES.into_iter().find(|&x| x as u32 == r))
+                .unwrap_or(d.sound_response),
+            sound_gate: num("sound_gate").and_then(|g| SOUND_GATES.into_iter().find(|&x| x as u32 == g)).unwrap_or(d.sound_gate),
+            sound_bass: percent("sound_bass", d.sound_bass),
+            sound_mid: percent("sound_mid", d.sound_mid),
+            sound_treble: percent("sound_treble", d.sound_treble),
+            sound_left: percent("sound_left", d.sound_left),
+            sound_right: percent("sound_right", d.sound_right),
+            sound_other: percent("sound_other", d.sound_other),
             sound: flag("sound", d.sound),
             halo_swing: num("halo_swing")
                 .and_then(|p| HALO_SWING_PCT.into_iter().find(|&q| q as u32 == p))
@@ -1722,6 +2138,7 @@ impl ScrSettings {
             halo_color: val("halo_color").and_then(|v| color::HaloColor::parse(&v)).unwrap_or(d.halo_color),
             ordering: val("ordering").and_then(|v| v.parse().ok()).unwrap_or(d.ordering),
             orbit_center: val("orbit_center").and_then(|v| v.parse().ok()).unwrap_or(d.orbit_center),
+            bounce_mode: val("bounce_mode").and_then(|v| v.parse().ok()).unwrap_or(d.bounce_mode),
             adaptive: flag("adaptive", d.adaptive),
             // (renderer=; before it, two switches: space_heater, space_heater_pixels)
             space_heater: match val("renderer").as_deref() {
@@ -1798,6 +2215,8 @@ impl ScrSettings {
         c.bg_waves = self.bg_waves;
         c.bg_wave_speed = self.bg_wave_speed;
         c.bg_invert_half = self.bg_invert_half;
+        c.bg_fractal = self.bg_fractal;
+        c.bg_zoom = self.bg_zoom;
         c.bg_rotate = self.bg_rotate;
         c.wireframe = self.wireframe;
         c.show_stats = self.stats;
@@ -1809,9 +2228,14 @@ impl ScrSettings {
     /// free (so a random look still shuffles the shapes), else whatever the
     /// config picks.
     fn apply_solids(&self, c: &mut Config) {
-        let mut taken: Vec<SolidKind> = self.solids.iter().filter_map(|b| b.solid).collect();
-        c.bindings = self
-            .solids
+        // nothing to hear: as sound switched off
+        let mut off = self.metrics_off.clone();
+        if self.sound_source == SoundSource::Off && !off.contains(&MetricKind::Sound) {
+            off.push(MetricKind::Sound);
+        }
+        let solids = solids_without(&self.solids, &off);
+        let mut taken: Vec<SolidKind> = solids.iter().filter_map(|b| b.solid).collect();
+        c.bindings = solids
             .iter()
             .take(MAX_SOLIDS)
             .map(|b| {
@@ -1839,7 +2263,7 @@ pub const DYNAMIC_SECS: (f32, f32) = (5.0, 15.0);
 
 /// The settings Dynamic mode changes: what the picture looks like (not its
 /// size, speed, cost, or what it shows).
-pub const DYNAMIC_KEYS: [&str; 17] = [
+pub const DYNAMIC_KEYS: [&str; 19] = [
     "layout",
     "camera",
     "color",
@@ -1850,6 +2274,8 @@ pub const DYNAMIC_KEYS: [&str; 17] = [
     "bg_waves",
     "bg_wave_speed",
     "bg_invert_half",
+    "bg_fractal",
+    "bg_zoom",
     "bg_rotate",
     "wireframe",
     "halo_color",
@@ -1891,7 +2317,7 @@ impl Dynamic {
             .map(|(v, _)| v)
             // (no floor, or no colour, would hide most of the rest for good)
             .filter(|v| !matches!((key, v.as_str()), ("bg_lum", "0") | ("color", "off")))
-            .filter(|v| !(key == "color_by" && v == "sound" && !s.sound))
+            .filter(|v| !(key == "color_by" && v == "sound" && !s.halo_shows()))
             .filter(|v| set_value(key, v, c, s).0 != now)
             .collect();
         let v = others.get(self.rng.usize(..others.len().max(1)))?.clone();
@@ -1912,8 +2338,9 @@ fn shows(key: &str, c: &Config, s: &ScrSettings) -> bool {
         "bg_waves" => floor && c.bg_pattern == Pattern::Quasicrystal,
         "bg_wave_speed" => floor && c.bg_pattern.animated(),
         "bg_invert_half" => floor && c.bg_pattern == Pattern::Polka,
+        "bg_fractal" | "bg_zoom" => floor && c.bg_pattern == Pattern::Fractal,
         "bg_rotate" => floor && c.bg_pattern != Pattern::Solid,
-        "halo_color" => s.sound && coloured,
+        "halo_color" => s.halo_shows() && coloured,
         "dyn_palette" | "dyn_motion" | "dyn_style" => lights,
         "tag_color" => s.tags && coloured,
         _ => true,
@@ -1933,6 +2360,8 @@ fn look_value(key: &str, c: &Config, s: &ScrSettings) -> String {
         "bg_waves" => c.bg_waves.to_string(),
         "bg_wave_speed" => c.bg_wave_speed.to_string(),
         "bg_invert_half" => c.bg_invert_half.to_string(),
+        "bg_fractal" => c.bg_fractal.id().into(),
+        "bg_zoom" => c.bg_zoom.to_string(),
         "bg_rotate" => format!("{:?}", c.bg_rotate),
         "wireframe" => c.wireframe.to_string(),
         "halo_color" => c.halo_color.id().into(),
@@ -1963,6 +2392,8 @@ fn set_value(key: &str, v: &str, c: &Config, s: &ScrSettings) -> (String, Config
         "bg_waves" => c.bg_waves = one.bg_waves,
         "bg_wave_speed" => c.bg_wave_speed = one.bg_wave_speed,
         "bg_invert_half" => c.bg_invert_half = one.bg_invert_half,
+        "bg_fractal" => c.bg_fractal = one.bg_fractal,
+        "bg_zoom" => c.bg_zoom = one.bg_zoom,
         "bg_rotate" => c.bg_rotate = one.bg_rotate,
         "wireframe" => c.wireframe = one.wireframe,
         "halo_color" => c.halo_color = one.halo_color,
@@ -2025,6 +2456,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_that_do_nothing_with_their_dialog_as_set_are_idle() {
+        let with = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map_or(String::new(), |p| p.1.to_string());
+        assert!(idle_in_dialog("bounce_offset", with(&[("bounce_mode", "centre")])));
+        assert!(!idle_in_dialog("bounce_offset", with(&[("bounce_mode", "both")])));
+        assert!(idle_in_dialog("dyn_motion", with(&[("dyn_lights", "0")])));
+        assert!(!idle_in_dialog("dyn_motion", with(&[("dyn_lights", "3")])));
+        assert!(!idle_in_dialog("solar_sun", with(&[("dyn_lights", "0")])), "the sun needs no lights");
+        for k in ["sound_gate", "sound_bass", "sound_other"] {
+            assert!(idle_in_dialog(k, with(&[(SOUND_SOURCE_KEY, "off")])), "{k}");
+            assert!(!idle_in_dialog(k, with(&[(SOUND_SOURCE_KEY, "output")])), "{k}");
+        }
+        assert!(!idle_in_dialog("spacing_exp", with(&[])));
+    }
+
+    #[test]
     fn overdrive_takes_the_whole_cpu() {
         let d = Display { width: 2560, height: 1440, refresh: 60 };
         let s = ScrSettings { random: false, budget_pct: 10, ..ScrSettings::default() };
@@ -2076,6 +2522,122 @@ mod tests {
     }
 
     #[test]
+    fn default_solids_are_the_simplest_twelve_each_with_its_own_component() {
+        let s = default_solids();
+        assert_eq!(s.len(), MAX_SOLIDS);
+        // at rest (inputs idle) each is its own shape: a truncated one starts
+        // truncated, and they climb the complexity ladder
+        let rest: Vec<SolidKind> = s
+            .iter()
+            .map(|b| {
+                let parent = b.solid.unwrap();
+                match SolidKind::ALL.iter().find(|k| k.truncation_of().is_some_and(|(p, t)| p == parent && (t - b.truncation).abs() < 0.01)) {
+                    Some(&k) if b.trunc_invert => k,
+                    _ => parent,
+                }
+            })
+            .collect();
+        assert_eq!(rest, crate::drive::ladder()[..MAX_SOLIDS]);
+        let mut seen = Vec::new();
+        for b in &s {
+            let m = b.primary().unwrap().clone();
+            assert!(!seen.contains(&m), "{m:?}: each its own component");
+            seen.push(m.clone());
+            for d in Drive::ALL {
+                let want = if d == Drive::Complexity { None } else { Some(&m) };
+                assert_eq!(b.input(d).metric.as_ref(), want, "{d:?}");
+            }
+            assert!(b.curvature > 0.0 && b.truncation > 0.0);
+            // and they survive the settings file
+            assert_eq!(Binding::parse(&b.text()).unwrap(), *b, "{}", b.text());
+        }
+        // nothing saved: these; settings from before the Metrics dialog keep theirs
+        assert_eq!(ScrSettings::from_lookup(|_| None).solids, s);
+    }
+
+    #[test]
+    fn metrics_switched_off_leave_the_solids() {
+        let solid = |t: &str| Binding::parse(t).unwrap();
+        let all = [solid("cube|cpu|cpu|cpu"), solid("auto|gpu|gpu|gpu"), solid("auto|cpu:2|gpu-temp|gpu|off|-6@gpu@both")];
+        let texts = |off: &[MetricKind]| solids_without(&all, off).iter().map(Binding::text).collect::<Vec<_>>();
+        assert_eq!(texts(&[]), all.iter().map(Binding::text).collect::<Vec<_>>());
+        // inputs go off one by one; a solid with none left goes too
+        assert_eq!(texts(&[MetricKind::Gpu]), ["cube|cpu|cpu|cpu|off", "auto|cpu:2|gpu-temp|off|off|-6"]);
+        // every core is the CPU's
+        assert_eq!(texts(&[MetricKind::Cpu]), ["auto|gpu|gpu|gpu|off", "auto|off|gpu-temp|gpu|off|-6@gpu@both"]);
+        // none left: the first metric still on
+        assert_eq!(texts(&[MetricKind::Cpu, MetricKind::Gpu, MetricKind::GpuTemp]), ["auto|ram|ram|ram|off"]);
+        // and whatever is left can be shown
+        let mut s = ScrSettings { metrics_off: vec![MetricKind::Cpu, MetricKind::Gpu], ..ScrSettings::default() };
+        for random in [true, false] {
+            s.random = random;
+            let c = plan_config(&Display { width: 1920, height: 1080, refresh: 60 }, 3, &s);
+            // (of the 12 default solids, the CPU's and the GPU's go)
+            assert_eq!(c.bindings.len(), MAX_SOLIDS - 2);
+            assert_eq!(c.resolve_slots().unwrap().len(), MAX_SOLIDS - 2);
+        }
+        // all off (by hand) is as none
+        let none = ScrSettings::from_lookup(|k| k.starts_with("use_").then(|| "off".into()));
+        assert!(none.metrics_off.is_empty());
+        let families: Vec<MetricKind> = MetricKind::ALL.into_iter().filter(|k| k.family() == *k).collect();
+        assert_eq!(METRIC_SWITCHES.map(|m| m.1).to_vec(), families);
+    }
+
+    #[test]
+    fn without_a_sound_source_nothing_follows_sound() {
+        let d = Display { width: 1920, height: 1080, refresh: 60 };
+        let mut s = ScrSettings { random: false, color_by: ColorBy::Sound, dyn_react: true, dyn_lights: 2, ..ScrSettings::default() };
+        assert!(s.halo_shows());
+        let c = plan_config(&d, 1, &s);
+        assert!(c.dyn_react && c.color_by == ColorBy::Sound);
+        s.sound_source = SoundSource::Off;
+        assert!(!s.halo_shows());
+        let c = plan_config(&d, 1, &s);
+        assert!(!c.dyn_react && c.color_by == ColorBy::Load);
+        for junk in ["", "loud", "input:"] {
+            assert_eq!(ScrSettings::from_lookup(|k| (k == SOUND_SOURCE_KEY).then(|| junk.into())).sound_source, SoundSource::Output);
+        }
+        assert_eq!(ScrSettings::from_lookup(|k| (k == "sound_gain").then(|| "3".into())).sound_gain, 1);
+        // with nothing to hear, a solid driven by sound alone gives way
+        s.solids = vec![Binding::parse("auto|sound|sound-bass:left").unwrap(), Binding::parse("auto|cpu").unwrap()];
+        let c = plan_config(&d, 1, &s);
+        assert!(!c.bindings.is_empty() && c.bindings.iter().all(|b| !b.contains("sound")), "{:?}", c.bindings);
+    }
+
+    #[test]
+    fn sound_tuning_settings() {
+        let d = ScrSettings::default();
+        let t = d.sound_tuning();
+        assert_eq!((t.gain, t.gate, t.parts), (1.0, 0.0, [1.0; 3]));
+        assert_eq!(d.channel_gains(), [1.0; MAX_CHANNELS]);
+        let pairs: Vec<(&str, String)> = [
+            ("sound_channel", "Right"),
+            ("sound_response", "500"),
+            ("sound_gate", "50"),
+            ("sound_bass", "200"),
+            ("sound_treble", "0"),
+            ("sound_left", "25"),
+            ("sound_other", "400"),
+            ("sound_mid", "33"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+        let s = ScrSettings::from_lookup(|k| pairs.iter().find(|p| p.0 == k).map(|p| p.1.clone()));
+        assert_eq!(s.sound_channel, SoundChannel::Ch(1));
+        assert_eq!(s.sound_response_tau(), 0.5);
+        let t = s.sound_tuning();
+        assert!((t.gate - 10f32.powf(-2.5)).abs() < 1e-6);
+        // 33% is not offered: the default
+        assert_eq!(t.parts, [2.0, 1.0, 0.0]);
+        let g = s.channel_gains();
+        assert_eq!((g[0], g[1], g[2], g[7]), (0.25, 1.0, 4.0, 4.0));
+        // written back as read
+        let back = ScrSettings::from_lookup(|k| s.look_pairs().into_iter().find(|p| p.0 == k).map(|p| p.1));
+        assert!(back == s);
+    }
+
+    #[test]
     fn dynamic_mode_changes_one_setting_at_a_time() {
         let d = Display { width: 1920, height: 1080, refresh: 60 };
         let mut seen = std::collections::BTreeSet::new();
@@ -2123,7 +2685,7 @@ mod tests {
         for k in DYNAMIC_KEYS {
             assert!(choices().iter().any(|x| x.key == k), "{k}");
         }
-        assert!(is_flag("dynamic") && choices().iter().any(|x| x.key == "dynamic" && x.appearance && !x.look));
+        assert!(is_flag("dynamic") && choices().iter().any(|x| x.key == "dynamic" && !x.appearance && !x.look && x.panel.is_none()));
     }
 
     #[test]
@@ -2362,6 +2924,9 @@ mod tests {
             bg_waves: 5,
             bg_wave_speed: 0.0,
             bg_invert_half: true,
+            bg_fractal: FractalKind::BurningShip,
+            bg_zoom: true,
+            bg_sound: FloorSound::Beat,
             bg_rotate: Spin::Ccw,
             wireframe: true,
             stats: false,
@@ -2382,6 +2947,18 @@ mod tests {
             // a leading space and a quote inside: both must survive
             ramp: " .:\"=x@".into(),
             colors: 64,
+            metrics_off: vec![MetricKind::Gpu, MetricKind::DiskTemp],
+            sound_source: SoundSource::InputDevice("{0.0.1.00000000}.{AB-cd}".into()),
+            sound_gain: 4,
+            sound_channel: SoundChannel::Ch(3),
+            sound_response: 60,
+            sound_gate: 40,
+            sound_bass: 400,
+            sound_mid: 0,
+            sound_treble: 50,
+            sound_left: 25,
+            sound_right: 200,
+            sound_other: 0,
             sound: false,
             halo_swing: 60,
             tuning: vec![("orbit_period", 45.0), ("max_spin", 2.5)],
@@ -2390,6 +2967,7 @@ mod tests {
             halo_color: crate::color::HaloColor::Size,
             ordering: Ordering::Complex,
             orbit_center: OrbitCenter::Spin,
+            bounce_mode: BounceMode::Both,
             adaptive: false,
             space_heater: true,
             space_heater_pixels: true,
@@ -2496,7 +3074,7 @@ mod tests {
         // settings from before the Metrics dialog
         assert_eq!(keys(&ScrSettings::from_lookup(lookup(&[("extras", "both")]))), ["cpu", "ram", "disk", "net", "gpu", "nic", "disk-dev"]);
         assert_eq!(keys(&ScrSettings::from_lookup(lookup(&[("extras", "disk")]))), ["cpu", "ram", "disk", "net", "gpu", "disk-dev"]);
-        assert_eq!(ScrSettings::from_lookup(lookup(&[("extras", "none")])).solids, default_solids());
+        assert_eq!(ScrSettings::from_lookup(lookup(&[("extras", "none")])).solids, classic_solids());
         // solid keys win over it; gaps and junk rows are skipped
         let s = ScrSettings::from_lookup(lookup(&[("extras", "both"), ("solid2", "auto|gpu"), ("solid5", "auto|blob"), ("solid7", "cube|ram")]));
         assert_eq!(keys(&s), ["gpu", "ram"]);
@@ -2521,7 +3099,7 @@ mod tests {
         let looks: Vec<&str> = choices().iter().filter(|c| c.look).map(|c| c.key).collect();
         assert_eq!(
             looks,
-            ["layout", "camera", "color", "color_by", "bg_color", "bg_pattern", "bg_lum", "bg_waves", "bg_wave_speed", "bg_invert_half", "bg_rotate", "wireframe", "stats", "fps_invert"]
+            ["layout", "camera", "color", "color_by", "bg_color", "bg_pattern", "bg_lum", "bg_waves", "bg_fractal", "bg_zoom", "bg_wave_speed", "bg_invert_half", "bg_rotate", "wireframe", "stats", "fps_invert"]
         );
         for c in choices() {
             assert!(keys.contains(&c.key), "{} is a settings key", c.key);

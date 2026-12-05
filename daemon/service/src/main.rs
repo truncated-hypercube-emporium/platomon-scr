@@ -1,6 +1,8 @@
 //! platomon's sensor service: the CPU's temperature and (on motherboards
 //! known well enough, see vcore.rs) its measured core voltage through the
-//! PawnIO driver, which opens only for administrators and the system. The
+//! PawnIO driver, which opens only for administrators and the system, and
+//! the temperatures of disks only they can read (RAID members, disks behind
+//! USB; see disks.rs). The
 //! only part of platomon that runs with such rights; it takes no settings
 //! and answers two readings over a local pipe ([`platomon_proto`]).
 //!
@@ -19,6 +21,8 @@ fn main() {
     std::process::exit(2);
 }
 
+#[cfg(windows)]
+mod disks;
 #[cfg(windows)]
 mod pawnio;
 #[cfg(windows)]

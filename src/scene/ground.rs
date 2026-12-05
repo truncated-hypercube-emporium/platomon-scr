@@ -6,6 +6,7 @@
 //! toward the camera's starting view, which is the frame they were designed
 //! in. [`floor_frame`] maps world points into it.
 
+use super::fractal::{Fractal, FractalKind, FractalParams, cycle_tone};
 use glam::{Vec2, Vec3A};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
@@ -50,8 +51,10 @@ pub enum Pattern {
     /// Ocean: a sum of wind-driven waves, long ones faster and taller
     /// (deep-water dispersion), with sharpened crests.
     Ocean,
-    /// Julia set (fractal) whose constant drifts round a circle.
-    Julia,
+    /// A fractal ([`FractalKind`]: a Julia set whose constant drifts round a
+    /// circle, the Mandelbrot set...), optionally diving into it forever.
+    #[serde(alias = "julia")]
+    Fractal,
     /// Sierpinski carpet (fractal): squares cut out at five scales.
     Carpet,
     /// Clouds (fractal noise): five octaves of value noise, drifting.
@@ -76,7 +79,7 @@ impl Pattern {
         Pattern::Quasicrystal,
         Pattern::Rain,
         Pattern::Ocean,
-        Pattern::Julia,
+        Pattern::Fractal,
         Pattern::Carpet,
         Pattern::Clouds,
         Pattern::Polka,
@@ -85,7 +88,7 @@ impl Pattern {
 
     /// Moves by itself (its speed is the flow, `wave_speed`).
     pub fn animated(self) -> bool {
-        matches!(self, Pattern::Quasicrystal | Pattern::Rain | Pattern::Ocean | Pattern::Julia | Pattern::Clouds | Pattern::Voronoi)
+        matches!(self, Pattern::Quasicrystal | Pattern::Rain | Pattern::Ocean | Pattern::Fractal | Pattern::Clouds | Pattern::Voronoi)
     }
 
     pub fn id(self) -> &'static str {
@@ -100,7 +103,7 @@ impl Pattern {
             Pattern::Quasicrystal => "quasicrystal",
             Pattern::Rain => "rain",
             Pattern::Ocean => "ocean",
-            Pattern::Julia => "julia",
+            Pattern::Fractal => "fractal",
             Pattern::Carpet => "carpet",
             Pattern::Clouds => "clouds",
             Pattern::Polka => "polka",
@@ -120,7 +123,7 @@ impl Pattern {
             Pattern::Quasicrystal => "quasicrystal: interfering plane waves, animated (--bg-waves, --bg-wave-speed)",
             Pattern::Rain => "raindrops: random drops sending out spreading rings of ripples (--bg-drops, --bg-wave-speed)",
             Pattern::Ocean => "ocean: wind-driven waves, long ones faster, sharpened crests (--bg-wave-speed)",
-            Pattern::Julia => "Julia set fractal, its constant drifting round a circle (--bg-wave-speed)",
+            Pattern::Fractal => "fractal: a Julia set, the Mandelbrot set, the Burning Ship, Newton's or the Sierpinski triangle, optionally zooming in forever (--bg-fractal, --bg-zoom)",
             Pattern::Carpet => "Sierpinski carpet fractal: squares cut out at five scales",
             Pattern::Clouds => "fractal noise: five octaves of value noise, drifting (--bg-wave-speed)",
             Pattern::Polka => "polka dots, sizes and places varied at will, one half optionally inverted (--bg-dot-*, --bg-invert-half)",
@@ -133,12 +136,76 @@ impl FromStr for Pattern {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         let s = s.trim().to_ascii_lowercase();
+        // (the Fractal floor was the Julia floor)
+        if s == "julia" {
+            return Ok(Pattern::Fractal);
+        }
         Pattern::ALL
             .into_iter()
             .find(|p| p.id() == s)
             .ok_or_else(|| format!("unknown background pattern '{s}' (see --list patterns)"))
     }
 }
+
+/// How the floor's colours follow the sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FloorSound {
+    /// They don't.
+    #[default]
+    Off,
+    /// The pattern's contrast swells with the loudness: faint when quiet,
+    /// vivid on every beat.
+    Pulse,
+    /// Loudness pushes the colour cycle on: the colours surge with the beat.
+    Beat,
+    /// The sound's pitch sets the colours: bass one end of the cycle, treble
+    /// the other.
+    Pitch,
+}
+
+impl FloorSound {
+    pub const ALL: [FloorSound; 4] = [FloorSound::Off, FloorSound::Pulse, FloorSound::Beat, FloorSound::Pitch];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            FloorSound::Off => "off",
+            FloorSound::Pulse => "pulse",
+            FloorSound::Beat => "beat",
+            FloorSound::Pitch => "pitch",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FloorSound::Off => "Off",
+            FloorSound::Pulse => "Pulse: contrast swells with the loudness",
+            FloorSound::Beat => "Beat: loudness pushes the colours round",
+            FloorSound::Pitch => "Pitch: bass to treble across the colours",
+        }
+    }
+}
+
+impl FromStr for FloorSound {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim().to_ascii_lowercase();
+        FloorSound::ALL.into_iter().find(|m| m.id() == s).ok_or_else(|| format!("unknown floor sound '{s}' (off|pulse|beat|pitch)"))
+    }
+}
+
+/// Colour cycling's range, cycles a minute.
+pub const CYCLE_MAX: f32 = 60.0;
+/// Floor sound: the contrast from silence to full loudness (Pulse), the
+/// turns a second at full loudness (Beat), the share of the cycle from bass
+/// to treble and how fast the pitch is followed, seconds (Pitch).
+const PULSE: (f32, f32) = (0.35, 1.6);
+const BEAT_TURNS: f32 = 0.6;
+const PITCH_SPAN: f32 = 0.5;
+const PITCH_TAU: f32 = 0.6;
+/// How far round the focal point the camera sees the floor well, world
+/// units: the fractal keeps its edge within it.
+const VIEW_WORLD: f32 = 6.0;
 
 /// Rotation direction, seen from above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -205,6 +272,11 @@ pub struct GroundParams {
     pub drops: u32,
     /// Seeds the raindrops' places and the ocean's waves.
     pub seed: u64,
+    /// Colour cycling, cycles a minute (0 = off): every pattern's tones
+    /// travel round, so its colours do.
+    pub cycle: f32,
+    /// How the colours follow the sound.
+    pub sound: FloorSound,
     /// The patterns' own settings.
     pub shape: PatternShape,
 }
@@ -224,6 +296,11 @@ pub struct PatternShape {
     pub julia_iter: u32,
     /// Julia set: radius of the circle its constant drifts round.
     pub julia_shape: f32,
+    /// Fractal: which, whether it zooms in forever, and how fast (doublings
+    /// of magnification a minute).
+    pub fractal: FractalKind,
+    pub zoom: bool,
+    pub zoom_rate: f32,
     /// Sierpinski carpet: scales holes are cut at.
     pub carpet_levels: u32,
     /// Clouds: octaves of noise, and how strong each finer one is.
@@ -257,6 +334,9 @@ impl Default for PatternShape {
             chop: 0.6,
             julia_iter: 28,
             julia_shape: 0.7885,
+            fractal: FractalKind::Julia,
+            zoom: false,
+            zoom_rate: super::fractal::ZOOM_RATE_DEFAULT,
             carpet_levels: 5,
             octaves: 5,
             roughness: 0.5,
@@ -284,6 +364,9 @@ impl PatternShape {
             chop: f(self.chop, d.chop, 0.0, 2.0),
             julia_iter: self.julia_iter.clamp(4, 128),
             julia_shape: f(self.julia_shape, d.julia_shape, 0.3, 1.2),
+            fractal: self.fractal,
+            zoom: self.zoom,
+            zoom_rate: f(self.zoom_rate, d.zoom_rate, super::fractal::ZOOM_RATE_MIN, super::fractal::ZOOM_RATE_MAX),
             carpet_levels: self.carpet_levels.clamp(1, 8),
             octaves: self.octaves.clamp(1, 10),
             roughness: f(self.roughness, d.roughness, 0.1, 0.9),
@@ -323,10 +406,6 @@ const OCEAN_LONGEST: f32 = 4.0;
 const OCEAN_RATIO: f32 = 0.76;
 const OCEAN_G: f32 = 1.6;
 const OCEAN_SPREAD: f32 = 1.1;
-/// Julia set: tiles per unit of the complex plane, iterations, and the
-/// constant's circle (radius, turns per second at the natural pace).
-const JULIA_SCALE: f32 = 4.0;
-const JULIA_TURN: f32 = 0.006;
 /// Clouds: the drift in tiles per second at the natural pace.
 const CLOUD_DRIFT: f32 = 0.25;
 
@@ -346,6 +425,8 @@ impl Default for GroundParams {
             wave_speed: WAVE_SPEED_DEFAULT,
             drops: DROPS_DEFAULT,
             seed: 0,
+            cycle: 0.0,
+            sound: FloorSound::Off,
             shape: PatternShape::default(),
         }
     }
@@ -395,6 +476,9 @@ pub struct GroundShade {
     pub cos: f32,
     pub offset: Vec2,
     pub shape: PatternShape,
+    /// Colour cycling's phase (turns) and the sound's contrast gain.
+    pub phase: f32,
+    pub gain: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -441,10 +525,20 @@ pub struct Ground {
     ocean: [OceanWave; OCEAN_WAVES],
     ocean_sum: f32,
     frame_ocean: [f32; OCEAN_WAVES],
-    /// This frame's Julia constant and cloud drift.
-    frame_julia: Vec2,
+    /// The fractal (Fractal floor), and this frame's cloud drift.
+    fractal: Option<Fractal>,
     frame_drift: Vec2,
     shape: PatternShape,
+    /// Colour cycling: turns a second, how far it has gone; the sound: how
+    /// the colours follow it, its loudness (0..=1) and pitch (0 bass ..= 1
+    /// treble, smoothed); this frame's phase and contrast gain.
+    cycle_rate: f32,
+    cycled: f32,
+    sound: FloorSound,
+    loud: f32,
+    pitch: f32,
+    frame_phase_turns: f32,
+    frame_gain: f32,
 }
 
 impl Ground {
@@ -485,10 +579,29 @@ impl Ground {
             ocean: [OceanWave::default(); OCEAN_WAVES],
             ocean_sum: 1.0,
             frame_ocean: [0.0; OCEAN_WAVES],
-            frame_julia: Vec2::ZERO,
+            fractal: None,
             frame_drift: Vec2::ZERO,
             shape: p.shape.sanitized(),
+            cycle_rate: if p.cycle.is_finite() { p.cycle.clamp(-CYCLE_MAX, CYCLE_MAX) / 60.0 } else { 0.0 },
+            cycled: 0.0,
+            sound: p.sound,
+            loud: 0.0,
+            pitch: 0.5,
+            frame_phase_turns: 0.0,
+            frame_gain: 1.0,
         };
+        if g.pattern == Pattern::Fractal {
+            let s = &g.shape;
+            g.fractal = Some(Fractal::new(FractalParams {
+                kind: s.fractal,
+                iterations: s.julia_iter,
+                julia_shape: s.julia_shape,
+                zoom: s.zoom,
+                zoom_rate: s.zoom_rate,
+                view: VIEW_WORLD / p.scale.max(1e-3),
+                seed: p.seed,
+            }));
+        }
         if g.pattern == Pattern::Polka {
             g.fade_rate /= g.shape.dot_size.min(g.shape.dot_spacing).min(1.0);
         }
@@ -531,6 +644,9 @@ impl Ground {
 
     fn refresh_frame(&mut self) {
         (self.frame_sin, self.frame_cos) = (-self.angle).sin_cos();
+        let pitch = if self.sound == FloorSound::Pitch { PITCH_SPAN * self.pitch } else { 0.0 };
+        self.frame_phase_turns = (self.cycled + pitch).rem_euclid(1.0);
+        self.frame_gain = if self.sound == FloorSound::Pulse { PULSE.0 + (PULSE.1 - PULSE.0) * self.loud } else { 1.0 };
         self.frame_offset = self.offset();
         self.frame_phase = (self.wave_speed * self.time).rem_euclid(TAU);
         let t = self.flow_time;
@@ -548,13 +664,28 @@ impl Ground {
                     *p = (w.phase - w.omega * t).rem_euclid(1.0);
                 }
             }
-            Pattern::Julia => {
-                let a = TAU * JULIA_TURN * t;
-                self.frame_julia = Vec2::new(a.cos(), a.sin()) * self.shape.julia_shape;
-            }
             Pattern::Clouds => self.frame_drift = Vec2::new(0.8, 0.6) * CLOUD_DRIFT * t,
             _ => {}
         }
+    }
+
+    /// This frame's sound: its loudness (0..=1) and place on the spectrum
+    /// (0 bass ..= 1 treble), for [`FloorSound`].
+    pub fn hear(&mut self, loud: f32, place: f32, dt: f32) {
+        self.loud = if loud.is_finite() { loud.clamp(0.0, 1.0) } else { 0.0 };
+        if place.is_finite() {
+            self.pitch += (place.clamp(0.0, 1.0) - self.pitch) * (1.0 - (-dt.max(0.0) / PITCH_TAU).exp());
+        }
+    }
+
+    /// Whether the floor listens to the sound.
+    pub fn listens(&self) -> bool {
+        self.enabled && self.pattern != Pattern::Solid && self.sound != FloorSound::Off
+    }
+
+    /// The fractal (Fractal floor).
+    pub fn fractal(&self) -> Option<&Fractal> {
+        self.fractal.as_ref()
     }
 
     pub fn mean_albedo(&self) -> f32 {
@@ -566,11 +697,15 @@ impl Ground {
     /// quasicrystal: wave directions (x, y); parameters phase in turns,
     /// count. Rain: drops (x, y, radius, strength); ripple spacing, count.
     /// Ocean: waves (kx, ky, height, phase in turns); height sum, chop,
-    /// count. Julia: constant x, y, iterations. Clouds: drift x, y,
-    /// octaves, roughness. Carpet: levels. Radial: sectors.
-    pub fn shader_pattern(&self) -> (Vec<[f32; 4]>, [f32; 4]) {
+    /// count. Fractal: [`Fractal::shader`]. Clouds: drift x, y,
+    /// octaves, roughness. Carpet: levels. Radial: sectors. Then (the
+    /// fractal's) three more numbers and its kind.
+    pub fn shader_pattern(&self) -> (Vec<[f32; 4]>, [f32; 4], [f32; 3], u32) {
         let s = &self.shape;
-        match self.pattern {
+        if let Some(f) = &self.fractal {
+            return f.shader();
+        }
+        let (items, pat) = match self.pattern {
             Pattern::Quasicrystal => (
                 self.wave_dirs[..self.n_waves].iter().map(|d| [d.x, d.y, 0.0, 0.0]).collect(),
                 [self.frame_phase / TAU, self.n_waves as f32, 0.0, 0.0],
@@ -583,14 +718,14 @@ impl Ground {
                 self.ocean.iter().zip(&self.frame_ocean).map(|(w, p)| [w.k.x, w.k.y, w.amp, *p]).collect(),
                 [self.ocean_sum, s.chop, OCEAN_WAVES as f32, 0.0],
             ),
-            Pattern::Julia => (Vec::new(), [self.frame_julia.x, self.frame_julia.y, s.julia_iter as f32, 0.0]),
             Pattern::Clouds => (Vec::new(), [self.frame_drift.x, self.frame_drift.y, s.octaves as f32, s.roughness]),
             Pattern::Carpet => (Vec::new(), [s.carpet_levels as f32, 0.0, 0.0, 0.0]),
             Pattern::Radial => (Vec::new(), [s.sectors as f32, 0.0, 0.0, 0.0]),
             Pattern::Triangles => (Vec::new(), [s.tri_colors as f32, 0.0, 0.0, 0.0]),
             Pattern::Voronoi => (Vec::new(), [self.flow_time, s.cell_edge, s.cell_cycle, 0.0]),
             _ => (Vec::new(), [0.0; 4]),
-        }
+        };
+        (items, pat, [0.0; 3], 0)
     }
 
     /// This frame's floor as [`Ground::albedo`] sees it, for the GPU renderer.
@@ -607,6 +742,8 @@ impl Ground {
             cos: self.frame_cos,
             offset: self.frame_offset,
             shape: self.shape,
+            phase: self.frame_phase_turns,
+            gain: self.frame_gain,
         }
     }
 
@@ -622,6 +759,11 @@ impl Ground {
         self.travelled = old.travelled;
         self.angle = old.angle;
         self.flow_time = old.flow_time;
+        (self.cycled, self.loud, self.pitch) = (old.cycled, old.loud, old.pitch);
+        self.refresh_frame();
+        if let (Some(f), Some(o)) = (&mut self.fractal, &old.fractal) {
+            f.carry(o, self.flow_time, self.frame_phase_turns);
+        }
         if self.pattern == old.pattern && self.drops.len() == old.drops.len() {
             self.drops.clone_from(&old.drops);
         }
@@ -635,6 +777,13 @@ impl Ground {
         // the animated patterns' own time runs at the flow's pace
         let pace = self.wave_speed / WAVE_SPEED_DEFAULT;
         self.flow_time += dt * pace;
+        // colour cycling, pushed on by the beat
+        let beat = if self.sound == FloorSound::Beat { BEAT_TURNS * self.loud } else { 0.0 };
+        self.cycled = (self.cycled + dt * (self.cycle_rate + beat)).rem_euclid(1.0);
+        self.refresh_frame();
+        if let Some(f) = &mut self.fractal {
+            f.advance(dt, self.flow_time, self.frame_phase_turns);
+        }
         if self.pattern == Pattern::Rain {
             let step = dt * pace.abs();
             for k in 0..self.drops.len() {
@@ -680,6 +829,7 @@ impl Ground {
         if self.pattern == Pattern::Polka && self.shape.invert_half && self.on_inverted_half(p.x, p.y) {
             k = -k;
         }
+        k *= self.frame_gain;
         (self.base * (1.0 + self.contrast * fade * k)).clamp(0.0, 0.95)
     }
 
@@ -692,14 +842,22 @@ impl Ground {
         v.y * self.frame_cos - v.x * self.frame_sin < 0.0
     }
 
-    /// The pattern's tone in −1..=1 at `uv` (tile units) this frame.
+    /// The pattern's tone in −1..=1 at `uv` (tile units) this frame,
+    /// colour cycling included.
     #[inline]
     pub fn tone_at(&self, uv: Vec2) -> f32 {
+        let k = self.raw_tone(uv);
+        // (the fractal cycles its own: its bands flow, its inside stays dark)
+        if self.pattern == Pattern::Fractal { k } else { cycle_tone(k, self.frame_phase_turns) }
+    }
+
+    #[inline]
+    fn raw_tone(&self, uv: Vec2) -> f32 {
         match self.pattern {
             Pattern::Quasicrystal => quasicrystal(uv, &self.wave_dirs[..self.n_waves], self.frame_phase),
             Pattern::Rain => rain(uv, &self.frame_drops, self.shape.ripple),
             Pattern::Ocean => ocean(uv, &self.ocean, &self.frame_ocean, self.ocean_sum, self.shape.chop),
-            Pattern::Julia => julia(uv, self.frame_julia, self.shape.julia_iter),
+            Pattern::Fractal => self.fractal.as_ref().map_or(0.0, |f| f.tone(uv)),
             Pattern::Clouds => clouds(uv + self.frame_drift, self.shape.octaves, self.shape.roughness),
             Pattern::Carpet => carpet(uv, self.shape.carpet_levels),
             Pattern::Radial => radial(uv, self.shape.sectors),
@@ -746,23 +904,6 @@ fn ocean(uv: Vec2, waves: &[OceanWave; OCEAN_WAVES], phase: &[f32; OCEAN_WAVES],
     // peaked crests, flat troughs
     let s = if h > 0.0 { h + chop * h * h } else { (1.0 - 0.5 * chop).max(0.3) * h };
     s.clamp(-1.0, 1.0)
-}
-
-/// The Julia set of `c` in −1..=1: inside dark, outside in bands by how
-/// fast points escape (smoothed), the set [`JULIA_SCALE`] tiles per unit.
-#[inline]
-fn julia(uv: Vec2, c: Vec2, iterations: u32) -> f32 {
-    let (mut x, mut y) = (uv.x / JULIA_SCALE, uv.y / JULIA_SCALE);
-    for n in 0..iterations {
-        let (xx, yy) = (x * x, y * y);
-        if xx + yy > 16.0 {
-            // smooth escape count
-            let nu = n as f32 + 1.0 - ((xx + yy).ln() * 0.5).ln() / std::f32::consts::LN_2;
-            return cos_turns(nu / 6.0);
-        }
-        (x, y) = (xx - yy + c.x, 2.0 * x * y + c.y);
-    }
-    -1.0
 }
 
 /// Polar checkerboard: unit rings × `sectors` sectors round the origin.
@@ -939,7 +1080,7 @@ const COS_LUT: usize = 1024;
 /// 1e-5), several times cheaper than `f32::cos` in the quasicrystal's
 /// per-pixel wave sum.
 #[inline(always)]
-fn cos_turns(x: f32) -> f32 {
+pub(crate) fn cos_turns(x: f32) -> f32 {
     static T: std::sync::OnceLock<Box<[f32]>> = std::sync::OnceLock::new();
     let t = T.get_or_init(|| (0..=COS_LUT).map(|k| (TAU * k as f32 / COS_LUT as f32).cos()).collect());
     let f = (x - x.floor()) * COS_LUT as f32;
@@ -1038,7 +1179,7 @@ pub fn tone(pattern: Pattern, uv: Vec2) -> f32 {
             polka_placed(uv, d.dot_size, d.dot_spacing, d.dot_variability)
         }
         // the moving patterns as they start, with the default settings
-        Pattern::Rain | Pattern::Ocean | Pattern::Julia | Pattern::Clouds | Pattern::Voronoi => {
+        Pattern::Rain | Pattern::Ocean | Pattern::Fractal | Pattern::Clouds | Pattern::Voronoi => {
             Ground::new(&GroundParams { pattern, ..GroundParams::default() }, Vec2::ZERO).tone_at(uv)
         }
     }
@@ -1098,6 +1239,55 @@ mod tests {
         let c0 = voronoi(p, 0.0, 0.0, 4.0);
         assert!((voronoi(p, 0.5, 0.0, 4.0) - c0).abs() > 1e-3, "colour drifts");
         assert_eq!(voronoi(p, 0.0, 0.0, 0.0), c0, "the same at the start either way");
+    }
+
+    #[test]
+    fn colours_cycle_and_follow_the_sound() {
+        let pts: Vec<Vec3A> = (0..400).map(|i| Vec3A::new((i % 20) as f32 * 0.37, (i / 20) as f32 * 0.37, 0.0)).collect();
+        let look = |g: &Ground| pts.iter().map(|&p| g.albedo(p, 0.0)).collect::<Vec<f32>>();
+        let changed = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| (*x - *y).abs() > 1e-3).count();
+        for pattern in [Pattern::Checker, Pattern::Hex, Pattern::Triangles, Pattern::Radial, Pattern::Fractal] {
+            let p = GroundParams { pattern, contrast: 0.8, scale: 1.0, wave_speed: 0.0, ..Default::default() };
+            // cycling: a quarter turn in 15 s at a cycle a minute changes the
+            // tones; a whole turn brings them back
+            let mut g = ground(GroundParams { cycle: 1.0, ..p });
+            let a = look(&g);
+            g.advance(15.0);
+            assert!(changed(&a, &look(&g)) > 100, "{pattern:?} cycles");
+            g.advance(45.0);
+            assert!(changed(&a, &look(&g)) < 20, "{pattern:?}: a whole cycle");
+            // no cycling, no sound: still
+            let mut still = ground(p);
+            still.advance(10.0);
+            assert_eq!(look(&still), a, "{pattern:?} still");
+            assert!(!still.listens());
+            // pulse: brighter when loud, dimmer when quiet
+            let mut pulse = ground(GroundParams { sound: FloorSound::Pulse, ..p });
+            assert!(pulse.listens());
+            pulse.hear(1.0, 0.5, 0.1);
+            pulse.advance(0.0);
+            let loud = look(&pulse);
+            pulse.hear(0.0, 0.5, 0.1);
+            pulse.advance(0.0);
+            let quiet = look(&pulse);
+            let spread = |v: &[f32]| v.iter().copied().fold(0f32, f32::max) - v.iter().copied().fold(1f32, f32::min);
+            assert!(spread(&loud) > spread(&quiet) * 2.0, "{pattern:?} pulses");
+            // beat: loudness pushes the cycle on, silence doesn't
+            let mut beat = ground(GroundParams { sound: FloorSound::Beat, ..p });
+            beat.hear(0.0, 0.5, 0.1);
+            beat.advance(1.0);
+            assert_eq!(look(&beat), a, "{pattern:?}: silent beat");
+            beat.hear(1.0, 0.5, 0.1);
+            beat.advance(0.5);
+            assert!(changed(&a, &look(&beat)) > 100, "{pattern:?} beats");
+            // pitch: bass and treble colour it differently
+            let mut pitch = ground(GroundParams { sound: FloorSound::Pitch, ..p });
+            pitch.hear(0.5, 1.0, 10.0);
+            pitch.advance(0.0);
+            assert!(changed(&a, &look(&pitch)) > 100, "{pattern:?} by pitch");
+        }
+        assert!(!ground(GroundParams { sound: FloorSound::Beat, ..Default::default() }).listens(), "solid: nothing to colour");
+        assert_eq!("pitch".parse::<FloorSound>().unwrap(), FloorSound::Pitch);
     }
 
     #[test]
@@ -1223,7 +1413,7 @@ mod tests {
     #[test]
     fn new_patterns_are_bounded_move_with_the_flow_and_hold_at_zero() {
         let pts: Vec<Vec2> = (0..900).map(|i| Vec2::new((i % 30) as f32 * 0.43 - 6.0, (i / 30) as f32 * 0.39 - 5.5)).collect();
-        for p in [Pattern::Rain, Pattern::Ocean, Pattern::Julia, Pattern::Clouds, Pattern::Carpet, Pattern::Voronoi] {
+        for p in [Pattern::Rain, Pattern::Ocean, Pattern::Fractal, Pattern::Clouds, Pattern::Carpet, Pattern::Voronoi] {
             let params = GroundParams { pattern: p, contrast: 1.0, ..Default::default() };
             let mut g = ground(params);
             let before: Vec<f32> = pts.iter().map(|&uv| g.tone_at(uv)).collect();
@@ -1254,8 +1444,10 @@ mod tests {
         assert_eq!(carpet(Vec2::new(1.1, 1.1), 5), -1.0, "the 3x larger hole");
         assert_eq!(carpet(Vec2::new(1.1, 1.1), 1), 1.0, "one level: only the smallest holes");
         // the Julia set: the origin's orbit stays bounded for a small constant
-        assert_eq!(julia(Vec2::ZERO, Vec2::new(-0.1, 0.1), 28), -1.0);
-        assert!(julia(Vec2::splat(40.0), Vec2::ZERO, 28) > -1.0, "far points escape");
+        use super::super::fractal::julia;
+        assert_eq!(julia(Vec2::ZERO, Vec2::new(-0.1, 0.1), 28, 0.0), -1.0);
+        assert!(julia(Vec2::splat(10.0), Vec2::ZERO, 28, 0.0) > -1.0, "far points escape");
+        assert_eq!("julia".parse::<Pattern>().unwrap(), Pattern::Fractal, "the Julia floor's old name");
     }
 
     #[test]
@@ -1270,8 +1462,11 @@ mod tests {
             (Pattern::Rain, PatternShape { ripple: 1.6, ..d }),
             (Pattern::Ocean, PatternShape { wind: 120.0, ..d }),
             (Pattern::Ocean, PatternShape { chop: 0.0, ..d }),
-            (Pattern::Julia, PatternShape { julia_shape: 0.65, ..d }),
-            (Pattern::Julia, PatternShape { julia_iter: 8, ..d }),
+            (Pattern::Fractal, PatternShape { julia_shape: 0.65, ..d }),
+            (Pattern::Fractal, PatternShape { julia_iter: 8, ..d }),
+            (Pattern::Fractal, PatternShape { fractal: FractalKind::Mandelbrot, ..d }),
+            (Pattern::Fractal, PatternShape { fractal: FractalKind::Sierpinski, ..d }),
+            (Pattern::Fractal, PatternShape { fractal: FractalKind::Mandelbrot, zoom: true, ..d }),
             (Pattern::Carpet, PatternShape { carpet_levels: 1, ..d }),
             (Pattern::Clouds, PatternShape { octaves: 2, ..d }),
             (Pattern::Clouds, PatternShape { roughness: 0.8, ..d }),

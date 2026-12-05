@@ -7,7 +7,9 @@
 //! asleep, and when nothing has read or written it since the last reading:
 //! asking must not keep it from sleeping.
 //!
-//! Disks behind a RAID controller or most USB adapters give none.
+//! Disks behind a RAID controller or most USB adapters give none here; the
+//! sensor service (run as administrator) may read them, and its readings
+//! (by disk number) fill in for those ([`DiskTemps::set_elevated`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -27,31 +29,7 @@ const REMAP: Duration = Duration::from_secs(60);
 /// Reading goes on this long after someone last asked.
 const LINGER: Duration = Duration::from_secs(5);
 
-fn plausible(c: f32) -> Option<f32> {
-    // (0 is how some say they don't know)
-    (1.0..=125.0).contains(&c).then_some(c)
-}
-
-/// The temperature in a STORAGE_TEMPERATURE_DATA_DESCRIPTOR: the drive's own
-/// (its first sensor), else its hottest.
-pub fn from_descriptor(b: &[u8]) -> Option<f32> {
-    let word = |at: usize| b.get(at..at + 2).map(|w| i16::from_le_bytes([w[0], w[1]]));
-    let count = (word(12)? as u16).min(64) as usize;
-    let sensors: Vec<(i16, f32)> =
-        (0..count).filter_map(|n| Some((word(24 + 16 * n)?, plausible(f32::from(word(26 + 16 * n)?))?))).collect();
-    sensors.iter().find(|s| s.0 == 0).map(|s| s.1).or_else(|| sensors.iter().map(|s| s.1).reduce(f32::max))
-}
-
-/// The temperature in a disk's 512 bytes of SMART data.
-pub fn from_smart(b: &[u8]) -> Option<f32> {
-    // (the last byte makes them add up to 0)
-    if b.len() < 512 || b[..512].iter().fold(0u8, |a, &x| a.wrapping_add(x)) != 0 {
-        return None;
-    }
-    let of = |id: u8| b[2..362].as_chunks::<12>().0.iter().find(|a| a[0] == id).and_then(|a| plausible(f32::from(a[5])));
-    // temperature, else airflow temperature
-    of(194).or_else(|| of(190))
-}
+pub use platomon_proto::smart::{from_descriptor, from_smart};
 
 /// A disk, opened.
 pub trait Drive {
@@ -150,6 +128,10 @@ struct State {
     wanted: Vec<String>,
     asked: Option<Instant>,
     temps: HashMap<String, f32>,
+    /// The disks each volume is on.
+    on: HashMap<String, Vec<u32>>,
+    /// The sensor service's readings, by disk number.
+    elevated: HashMap<u32, f32>,
     /// When `temps` was last gone through, and for which volumes.
     done: Option<Instant>,
     done_for: Vec<String>,
@@ -206,9 +188,18 @@ impl DiskTemps {
         s.asked = Some(now);
         s.wanted = list.iter().map(mount).collect();
         for d in list {
-            d.temp = s.temps.get(&mount(d)).copied();
+            let m = mount(d);
+            // (else the service's, of the disks it is on: their hottest)
+            let elevated = || s.on.get(&m)?.iter().filter_map(|n| s.elevated.get(n)).copied().reduce(f32::max);
+            d.temp = s.temps.get(&m).copied().or_else(elevated);
         }
         self.shared.news.notify_all();
+    }
+
+    /// The sensor service's latest readings, by disk number: what a volume
+    /// whose disks give nothing here takes.
+    pub fn set_elevated(&self, temps: HashMap<u32, f32>) {
+        self.shared.lock().elevated = temps;
     }
 
     /// Whether every disk last asked about has been looked at.
@@ -241,6 +232,7 @@ fn run(shared: &Shared, disks: &dyn Disks) {
         let temps = book.refresh(disks, &wanted, Instant::now());
         let mut s = shared.lock();
         s.temps = temps;
+        s.on = book.volumes.iter().map(|(v, (on, _))| (v.clone(), on.clone())).collect();
         s.done = Some(Instant::now());
         s.done_for = wanted;
         // a second, or less when stopped or asked about other disks
@@ -560,6 +552,13 @@ mod tests {
         }
         d.fill(&mut list);
         assert_eq!(list.each_ref().map(|x| x.temp), [Some(30.0), Some(50.0), None]);
+        // the service's reading of disk 3 (the usb volume's), not over a disk's own
+        d.set_elevated([(3, 23.0), (1, 99.0)].into());
+        d.fill(&mut list);
+        assert_eq!(list.each_ref().map(|x| x.temp), [Some(30.0), Some(50.0), Some(23.0)]);
+        d.set_elevated(HashMap::new());
+        d.fill(&mut list);
+        assert_eq!(list[2].temp, None, "gone with the service");
     }
 
     #[test]

@@ -41,7 +41,7 @@ const PATTERNS: [Pattern; 15] = [
     Pattern::Quasicrystal,
     Pattern::Rain,
     Pattern::Ocean,
-    Pattern::Julia,
+    Pattern::Fractal,
     Pattern::Clouds,
     Pattern::Carpet,
     Pattern::Voronoi,
@@ -106,6 +106,8 @@ struct FrameData {
     halo: [f32; 4],
     /// dynamic lights, unused x3
     dyn_lights: [u32; 4],
+    /// floor: colour cycle phase (turns), sound contrast gain, unused x2
+    ground4: [f32; 4],
 }
 
 
@@ -130,6 +132,7 @@ struct SolidData {
     rot1: [f32; 4],
     rot2: [f32; 4],
     planes: [u32; 4],
+    burst: [f32; 4],
 }
 
 fn v4(v: glam::Vec3A, w: f32) -> [f32; 4] {
@@ -535,6 +538,33 @@ impl GpuRenderer {
             // truncation: the vertex cuts last
             let (cut_axes, cut_offs) = s.poly.cut_planes();
             planes.extend(cut_axes.iter().zip(cut_offs).map(|(a, o)| v4(*a, *o)));
+            // exploding: the pieces last: how many groups they are in, then
+            // per group two rows (its ball; its run of pieces: start,
+            // length), then four rows per piece (its ball where it has flown
+            // to, and the ball's radius; its face's normal over its offset,
+            // and where its cone's sides start; its unit normal, and how many
+            // sides, -1 for every other face; its face's offset and dish,
+            // radius 0 for none), then the sides
+            let first_group = planes.len();
+            let groups: Vec<_> = s.poly.piece_groups().collect();
+            planes.push([groups.len() as f32, 0.0, 0.0, 0.0]);
+            for &((c, r), (start, len)) in &groups {
+                planes.push(v4(c, r));
+                planes.push([start as f32, len as f32, 0.0, 0.0]);
+            }
+            let first_piece = planes.len();
+            let pieces = s.poly.pieces();
+            let (cones, cone_at) = s.poly.cone_sides();
+            let first_cone = first_piece + 4 * pieces.len();
+            let b = s.poly.burst();
+            for (((w, &(h, r)), &(start, len)), (o, (cd, dr))) in pieces.iter().zip(s.poly.piece_balls()).zip(cone_at).zip(s.poly.piece_plates()) {
+                let n = w.normalize_or_zero();
+                planes.push(v4(n * (h + b), r));
+                planes.push(v4(*w, (first_cone + start as usize) as f32));
+                planes.push(v4(n, if s.poly.cone_all() { -1.0 } else { len as f32 }));
+                planes.push([o, cd, dr, 0.0]);
+            }
+            planes.extend(cones.iter().map(|a| v4(*a, 0.0)));
             let r = s.inv_rot;
             solids.push(SolidData {
                 centre: v4(s.center, s.scale),
@@ -543,6 +573,7 @@ impl GpuRenderer {
                 rot1: v4(r.y_axis, 0.0),
                 rot2: v4(r.z_axis, 0.0),
                 planes: [first, axes.len() as u32, symmetric as u32, cut_axes.len() as u32],
+                burst: [s.poly.burst(), first_group as f32, pieces.len() as f32, s.poly.reach()],
             });
         }
         if planes.is_empty() {
@@ -556,7 +587,7 @@ impl GpuRenderer {
             Some(o) => pixel_fields(&o, 2),
             None => ([0; 4], [0; 4], [0; 4], &[][..]),
         };
-        let (items, pat) = scene.ground.shader_pattern();
+        let (items, pat, fractal, fractal_kind) = scene.ground.shader_pattern();
         let cam = scene.camera;
         let t = &rs.trace;
         let frame = FrameData {
@@ -572,10 +603,10 @@ impl GpuRenderer {
             ground0: [g.base, g.contrast, g.inv_scale, g.fade_rate],
             ground1: [g.pivot.x, g.pivot.y, g.sin, g.cos],
             ground2: [g.offset.x, g.offset.y, g.shape.dot_size, g.shape.dot_spacing],
-            ground3: [g.shape.dot_variability, 0.0, 0.0, 0.0],
+            ground3: [g.shape.dot_variability, fractal[0], fractal[1], fractal[2]],
             dims: [w as u32, h as u32, rs.spp.max(1), t.bounces],
             misc: [t.max_steps, scene.solids.len() as u32, self.frame, ramp_len.max(1) as u32],
-            groundi: [pattern, g.enabled as u32, g.shape.invert_half as u32, 0],
+            groundi: [pattern, g.enabled as u32, g.shape.invert_half as u32, fractal_kind],
             pix,
             pix2,
             pix3,
@@ -591,6 +622,7 @@ impl GpuRenderer {
                 scene.dyn_lights.moving() as u32,
                 0,
             ],
+            ground4: [g.phase, g.gain, 0.0, 0.0],
         };
         // dynamic lights: centre, radius; colour, emission; the solids each is inside (16 bits a float)
         let lights: Vec<[f32; 4]> = scene
@@ -1101,6 +1133,139 @@ mod tests {
             for (&lv, &l) in gv.glyphs.unwrap().iter().zip(gl) {
                 assert!((lv as i32 - ((l * ramp as f32) as i32).min(ramp as i32 - 1)).abs() <= 1);
             }
+        }
+    }
+
+    /// Every fractal, still and partway down its dive (the escape-time ones
+    /// past where single precision alone would give out), as the CPU draws it.
+    #[test]
+    fn fractals_match_cpu() {
+        use crate::scene::{FractalKind, PatternShape};
+        let mut g = match GpuRenderer::new() {
+            Ok(g) => g,
+            Err(e) => return eprintln!("no GPU here ({e}): skipped"),
+        };
+        let ramp = 16;
+        for fractal in FractalKind::ALL {
+            for (zoom, secs) in [(false, 2.5), (true, 7.3), (true, 26.0)] {
+                let shape = PatternShape { fractal, zoom, zoom_rate: 60.0, ..PatternShape::default() };
+                let params = GroundParams { pattern: Pattern::Fractal, lum: 6.0, contrast: 0.9, scale: 0.5, shape, ..Default::default() };
+                let mut scene = Scene::demo(&AnimParams::default()).with_ground(&params);
+                scene.ground.advance(secs);
+                let (w, h) = (80, 30);
+                let rs = RenderSettings { spp: 48, ..RenderSettings::default() };
+                g.render(&scene, w, h, &rs, 1.0, ramp).unwrap();
+                let gv = g.view().unwrap();
+                let mut cpu = Renderer::new();
+                cpu.render(&scene, w, h, &rs);
+                let mut cl = Vec::new();
+                crate::ascii::tone_buffer(cpu.view().unwrap().radiance, 1.0, &mut cl);
+                let gl = gv.lum.unwrap();
+                let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+                let what = format!("{fractal:?} zoom {zoom} at {secs} s");
+                assert!((mean(gl) - mean(&cl)).abs() < 0.01, "{what}: mean {} vs {}", mean(gl), mean(&cl));
+                let close = gl.iter().zip(&cl).filter(|(a, b)| (*a - *b).abs() < 1.5 / ramp as f32).count();
+                assert!(close as f32 > 0.95 * (w * h) as f32, "{what}: {close} of {} cells close", w * h);
+            }
+        }
+    }
+
+    #[test]
+    fn exploding_solids_match_cpu() {
+        let mut g = match GpuRenderer::new() {
+            Ok(g) => g,
+            Err(e) => return eprintln!("no GPU here ({e}): skipped"),
+        };
+        let ramp = 16;
+        for (burst, curve, trunc) in [(0.8, 0.0, 0.0), (3.0, 4.0, 0.0), (1.5, -5.0, 0.4)] {
+            let mut scene = Scene::demo(&AnimParams::default());
+            for s in &mut scene.solids {
+                s.poly.set_curvature(curve);
+                s.poly.set_truncation(trunc);
+                s.poly.set_burst(burst);
+            }
+            scene.refresh_transforms();
+            let (w, h) = (80, 30);
+            let rs = RenderSettings { spp: 48, ..RenderSettings::default() };
+            g.render(&scene, w, h, &rs, 1.0, ramp).unwrap();
+            let gv = g.view().unwrap();
+            let mut cpu = Renderer::new();
+            cpu.render(&scene, w, h, &rs);
+            let mut cl = Vec::new();
+            crate::ascii::tone_buffer(cpu.view().unwrap().radiance, 1.0, &mut cl);
+            let gl = gv.lum.unwrap();
+            let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+            let what = format!("burst {burst}, curvature {curve}, truncation {trunc}");
+            assert!((mean(gl) - mean(&cl)).abs() < 0.01, "{what}: mean {} vs {}", mean(gl), mean(&cl));
+            let close = gl.iter().zip(&cl).filter(|(a, b)| (*a - *b).abs() < 1.5 / ramp as f32).count();
+            assert!(close as f32 > 0.95 * (w * h) as f32, "{what}: {close} of {} cells close", w * h);
+        }
+    }
+
+    /// `cargo test --release --features gpu --lib gpu_explode_cost -- --ignored --nocapture`:
+    /// GPU frame time with every solid whole, and exploding.
+    #[test]
+    #[ignore]
+    fn gpu_explode_cost() {
+        let Ok(mut g) = GpuRenderer::new() else { return };
+        let (w, h) = (320, 120);
+        let rs = RenderSettings { spp: 4, ..RenderSettings::default() };
+        for kind in [crate::scene::sdf::SolidKind::Cube, crate::scene::sdf::SolidKind::Icosidodecahedron] {
+            for burst in [0.0, crate::scene::sdf::BURST_DEFAULT] {
+                let mut scene = Scene::demo(&AnimParams::default());
+                for s in &mut scene.solids {
+                    s.poly = crate::scene::sdf::Polyhedron::new(kind).with_curvature(3.0).with_burst(burst);
+                }
+                scene.refresh_transforms();
+                for _ in 0..3 {
+                    g.render(&scene, w, h, &rs, 1.0, 16).unwrap();
+                    g.view().unwrap();
+                }
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    g.render(&scene, w, h, &rs, 1.0, 16).unwrap();
+                    g.view().unwrap();
+                }
+                println!("{kind:?} burst {burst}: {:.2} ms a frame", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cycled_and_sounding_floors_match_cpu() {
+        use crate::scene::{FloorSound, FractalKind, PatternShape};
+        let mut g = match GpuRenderer::new() {
+            Ok(g) => g,
+            Err(e) => return eprintln!("no GPU here ({e}): skipped"),
+        };
+        let ramp = 16;
+        let cases = [
+            (Pattern::Checker, FloorSound::Pulse),
+            (Pattern::Hex, FloorSound::Pitch),
+            (Pattern::Triangles, FloorSound::Beat),
+            (Pattern::Radial, FloorSound::Off),
+            (Pattern::Fractal, FloorSound::Pulse),
+        ];
+        for (pattern, sound) in cases {
+            let shape = PatternShape { fractal: FractalKind::Mandelbrot, zoom: true, zoom_rate: 30.0, ..PatternShape::default() };
+            let params = GroundParams { pattern, lum: 6.0, contrast: 0.9, scale: 0.5, shape, cycle: 7.0, sound, ..Default::default() };
+            let mut scene = Scene::demo(&AnimParams::default()).with_ground(&params);
+            scene.ground.hear(0.8, 0.9, 1.0);
+            scene.ground.advance(3.3);
+            let (w, h) = (80, 30);
+            let rs = RenderSettings { spp: 48, ..RenderSettings::default() };
+            g.render(&scene, w, h, &rs, 1.0, ramp).unwrap();
+            let gv = g.view().unwrap();
+            let mut cpu = Renderer::new();
+            cpu.render(&scene, w, h, &rs);
+            let mut cl = Vec::new();
+            crate::ascii::tone_buffer(cpu.view().unwrap().radiance, 1.0, &mut cl);
+            let gl = gv.lum.unwrap();
+            let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+            let what = format!("{pattern:?} {sound:?}");
+            assert!((mean(gl) - mean(&cl)).abs() < 0.01, "{what}: mean {} vs {}", mean(gl), mean(&cl));
+            let close = gl.iter().zip(&cl).filter(|(a, b)| (*a - *b).abs() < 1.5 / ramp as f32).count();
+            assert!(close as f32 > 0.95 * (w * h) as f32, "{what}: {close} of {} cells close", w * h);
         }
     }
 

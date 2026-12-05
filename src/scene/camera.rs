@@ -1,6 +1,8 @@
 //! Camera, and the rig that places it: static, orbiting the layout's
 //! centroid, gliding toward the busiest solid, orbiting while tilting
-//! between 20° and 80°, or orbiting on a three-wave resonance.
+//! between 20° and 80°, orbiting on a three-wave resonance, or one of the
+//! looping tracks (pendulum, figure eight, swoop, ellipse), each closing on
+//! itself after one period so it repeats without a seam.
 
 use glam::Vec3A;
 use serde::{Deserialize, Serialize};
@@ -22,11 +24,42 @@ pub enum CameraMode {
     /// falls sinusoidally over 20° three times per turn, with the distance
     /// breathing in step, tracing a closed three-lobed rosette.
     Resonance,
+    /// Swing from side to side in front of the solids, ±[`PENDULUM_SWING`],
+    /// once per period.
+    Pendulum,
+    /// Trace a figure eight in front of the solids: side to side once and
+    /// up and down twice per period.
+    Figure8,
+    /// Orbit while swooping: down low and close on one side, up high and
+    /// further back on the other.
+    Swoop,
+    /// Orbit on an ellipse: close past two sides, far past the other two.
+    Ellipse,
 }
 
 impl CameraMode {
-    pub const ALL: [CameraMode; 5] =
-        [CameraMode::Static, CameraMode::Orbit, CameraMode::Focus, CameraMode::Tilt, CameraMode::Resonance];
+    pub const ALL: [CameraMode; 9] = [
+        CameraMode::Static,
+        CameraMode::Orbit,
+        CameraMode::Focus,
+        CameraMode::Tilt,
+        CameraMode::Resonance,
+        CameraMode::Pendulum,
+        CameraMode::Figure8,
+        CameraMode::Swoop,
+        CameraMode::Ellipse,
+    ];
+
+    /// Moves round (or to and fro) once per orbit period.
+    pub fn moving(self) -> bool {
+        !matches!(self, CameraMode::Static | CameraMode::Focus)
+    }
+
+    /// On a track of its own: placed by azimuth, elevation and distance
+    /// ([`CameraRig::track`]) rather than the overview's orbit.
+    fn tracked(self) -> bool {
+        !matches!(self, CameraMode::Static | CameraMode::Orbit | CameraMode::Focus)
+    }
 
     pub fn id(self) -> &'static str {
         match self {
@@ -35,6 +68,10 @@ impl CameraMode {
             CameraMode::Focus => "focus",
             CameraMode::Tilt => "tilt",
             CameraMode::Resonance => "resonance",
+            CameraMode::Pendulum => "pendulum",
+            CameraMode::Figure8 => "figure8",
+            CameraMode::Swoop => "swoop",
+            CameraMode::Ellipse => "ellipse",
         }
     }
 }
@@ -48,7 +85,11 @@ impl FromStr for CameraMode {
             "focus" => Ok(Self::Focus),
             "tilt" | "lift" | "arc" => Ok(Self::Tilt),
             "resonance" | "sine" | "wave" => Ok(Self::Resonance),
-            _ => Err(format!("unknown camera '{s}' (static|orbit|focus|tilt|resonance)")),
+            "pendulum" | "swing" => Ok(Self::Pendulum),
+            "figure8" | "figure-8" | "eight" | "lemniscate" => Ok(Self::Figure8),
+            "swoop" | "dive" => Ok(Self::Swoop),
+            "ellipse" | "elliptic" | "oval" => Ok(Self::Ellipse),
+            _ => Err(format!("unknown camera '{s}' (static|orbit|focus|tilt|resonance|pendulum|figure8|swoop|ellipse)")),
         }
     }
 }
@@ -108,8 +149,11 @@ pub struct CameraParams {
     pub focus_zoom: f32,
     /// Focus mode: glide time constant, seconds.
     pub focus_tau: f32,
-    /// Move in and out so every solid stays in frame (all modes but focus).
+    /// Move in and out so every solid stays in frame, looking at their
+    /// average position (all modes but focus).
     pub auto_distance: bool,
+    /// Vertical field of view, degrees (the horizontal one widens with it).
+    pub fov: f32,
 }
 
 impl Default for CameraParams {
@@ -125,6 +169,7 @@ impl Default for CameraParams {
             focus_zoom: 0.6,
             focus_tau: 1.5,
             auto_distance: false,
+            fov: VFOV_DEG,
         }
     }
 }
@@ -139,6 +184,17 @@ const HEIGHT_PER_EXTENT: f32 = 1.4;
 const TARGET_Z: f32 = 0.55;
 const HFOV_DEG: f32 = 50.0;
 const VFOV_DEG: f32 = 30.0;
+/// The vertical fields of view offered, degrees.
+pub const FOV_RANGE: (f32, f32) = (10.0, 120.0);
+
+/// Horizontal and vertical fields of view (degrees) for a vertical `fov`:
+/// the horizontal widens in step, keeping the standard 50° by 30° shape.
+pub fn fovs(fov: f32) -> (f32, f32) {
+    let v = if fov.is_finite() { fov.clamp(FOV_RANGE.0, FOV_RANGE.1) } else { VFOV_DEG };
+    let k = (0.5 * HFOV_DEG).to_radians().tan() / (0.5 * VFOV_DEG).to_radians().tan();
+    let h = 2.0 * ((0.5 * v).to_radians().tan() * k).atan().to_degrees();
+    (h.min(170.0), v)
+}
 /// Tilt mode: lowest and highest camera elevation above the look-at
 /// point, radians (20° and 80°: never straight down at the floor).
 pub const TILT_LOW: f32 = 20.0 * PI / 180.0;
@@ -149,10 +205,20 @@ pub const TILT_HIGH: f32 = 80.0 * PI / 180.0;
 pub const RESONANCE_SWING: f32 = 20.0 * PI / 180.0;
 pub const RESONANCE_ORDER: f32 = 3.0;
 pub const RESONANCE_BREATH: f32 = 0.08;
+/// Pendulum: how far it swings to either side of the front, radians.
+pub const PENDULUM_SWING: f32 = 70.0 * PI / 180.0;
+/// Figure eight: its swing to either side and its rise and fall, radians.
+pub const FIGURE8_SWING: f32 = 50.0 * PI / 180.0;
+pub const FIGURE8_RISE: f32 = 12.0 * PI / 180.0;
+/// Swoop: its rise and fall either way, radians, and its distance's.
+pub const SWOOP_RISE: f32 = 20.0 * PI / 180.0;
+pub const SWOOP_BREATH: f32 = 0.25;
+/// Ellipse: how far its distance stretches and shrinks either way.
+pub const ELLIPSE_STRETCH: f32 = 0.3;
 
 /// Dynamic distance: the camera's distance as a multiple of its normal one.
 pub const ZOOM_MIN: f32 = 0.35;
-pub const ZOOM_MAX: f32 = 3.0;
+pub const ZOOM_MAX: f32 = 6.0;
 /// Dynamic distance: share of the half field of view a solid may reach
 /// (a little room around the edges).
 pub const FIT_MARGIN: f32 = 0.9;
@@ -160,6 +226,9 @@ pub const FIT_MARGIN: f32 = 0.9;
 /// (backing out follows the fit at once, so no solid is ever clipped; the
 /// fit itself moves smoothly with the solids and the camera).
 const ZOOM_IN_TAU: f32 = 1.5;
+/// Dynamic distance: how quickly the look-at point follows the solids'
+/// average position, seconds.
+const FOLLOW_TAU: f32 = 1.0;
 
 /// Whether a sphere (`c`, `r`) lies inside `cam`'s guaranteed view (both
 /// half-angles, scaled by [`FIT_MARGIN`]).
@@ -205,6 +274,14 @@ pub struct CameraRig {
     auto_distance: bool,
     zoom: f32,
     fitted: bool,
+    /// Dynamic distance: whether the look-at point has met the solids yet
+    /// (the first follow snaps), and how far it may wander from the
+    /// layout's centre.
+    followed: bool,
+    slack: f32,
+    /// Fields of view, degrees.
+    hfov: f32,
+    vfov: f32,
 }
 
 impl CameraRig {
@@ -219,6 +296,11 @@ impl CameraRig {
             self.look = old.look;
             self.zoom = old.zoom;
             self.fitted = old.fitted;
+        }
+        // (following the solids, from where it was looking)
+        if self.auto_distance && old.auto_distance && old.followed {
+            self.centroid = old.centroid;
+            self.followed = true;
         }
     }
 
@@ -250,6 +332,10 @@ impl CameraRig {
             auto_distance: p.auto_distance && p.mode != CameraMode::Focus,
             zoom: 1.0,
             fitted: false,
+            followed: false,
+            slack: extent.max(0.0),
+            hfov: fovs(p.fov).0,
+            vfov: fovs(p.fov).1,
         };
         (rig.eye, rig.look) = rig.overview();
         // Tilt starts on its way up, at the overview's elevation (clamped to
@@ -273,13 +359,17 @@ impl CameraRig {
     /// The furthest the eye ever gets from the look-at point, in any mode,
     /// with dynamic distance at its widest. Focus mode's eye stays between
     /// the overview eye and a solid, so the overview bounds it too.
+    /// Following the solids, the look-at point may also wander up to the
+    /// layout's extent from where it started.
     pub fn reach(&self) -> f32 {
         let d = match self.mode {
             CameraMode::Orbit => self.radius.hypot(self.height + self.bob.abs() - TARGET_Z),
             CameraMode::Resonance => self.overview_distance() * (1.0 + RESONANCE_BREATH),
+            CameraMode::Swoop => self.overview_distance() * (1.0 + SWOOP_BREATH),
+            CameraMode::Ellipse => self.overview_distance() * (1.0 + ELLIPSE_STRETCH),
             _ => self.overview_distance(),
         };
-        if self.auto_distance { d * ZOOM_MAX } else { d }
+        if self.auto_distance { d * ZOOM_MAX + self.slack } else { d }
     }
 
     /// The point the overview, tilt and resonance cameras look at.
@@ -296,7 +386,8 @@ impl CameraRig {
     /// [`TILT_LOW`] up to [`TILT_HIGH`] in one orbital period (easing in and
     /// out), half a period held, back down, half a period held. Resonance:
     /// the overview elevation ± half of [`RESONANCE_SWING`], three waves per
-    /// orbit. Other modes: the overview's.
+    /// orbit. The looping tracks: see [`Self::track`]. Other modes: the
+    /// overview's.
     pub fn elevation(&self) -> f32 {
         match self.mode {
             CameraMode::Tilt => {
@@ -317,25 +408,46 @@ impl CameraRig {
                 let mid = self.overview_elevation().clamp(TILT_LOW + 0.5 * RESONANCE_SWING, TILT_HIGH - 0.5 * RESONANCE_SWING);
                 mid + 0.5 * RESONANCE_SWING * (RESONANCE_ORDER * self.angle).sin()
             }
+            CameraMode::Figure8 => self.middle(FIGURE8_RISE) + FIGURE8_RISE * (2.0 * self.angle).sin(),
+            CameraMode::Swoop => self.middle(SWOOP_RISE) + SWOOP_RISE * self.angle.cos(),
+            CameraMode::Pendulum | CameraMode::Ellipse => self.middle(0.0),
             _ => self.overview_elevation(),
         }
     }
 
-    /// Tilt and resonance cameras: at `elevation()` above the look-at point,
-    /// in the vertical plane through the orbit position, at the overview's
-    /// distance (resonance: breathing ±[`RESONANCE_BREATH`] with the waves).
+    /// The overview's elevation, kept `swing` inside the tilt range.
+    fn middle(&self, swing: f32) -> f32 {
+        self.overview_elevation().clamp(TILT_LOW + swing, TILT_HIGH - swing)
+    }
+
+    /// A tracked camera's place round the look-at point: its azimuth (0 =
+    /// in front, on -y, as the overview starts), and its distance as a
+    /// multiple of the overview's. Each is a function of the orbit angle
+    /// alone, so a track closes on itself after one period.
+    fn track(&self) -> (f32, f32) {
+        let a = self.angle;
+        match self.mode {
+            CameraMode::Pendulum => (PENDULUM_SWING * a.sin(), 1.0),
+            CameraMode::Figure8 => (FIGURE8_SWING * a.sin(), 1.0),
+            CameraMode::Resonance => (a, 1.0 + RESONANCE_BREATH * (RESONANCE_ORDER * a).cos()),
+            // (high and far at the start, low and close half a turn on)
+            CameraMode::Swoop => (a, 1.0 + SWOOP_BREATH * a.cos()),
+            CameraMode::Ellipse => (a, 1.0 + ELLIPSE_STRETCH * (2.0 * a).cos()),
+            _ => (a, 1.0),
+        }
+    }
+
+    /// Tilt, resonance and the looping tracks' cameras: at `elevation()`
+    /// above the look-at point, at the track's azimuth and distance (tilt:
+    /// the orbit position, at the overview's distance).
     fn arc_camera(&self) -> Camera {
         let e = self.elevation();
-        let (s, c) = self.angle.sin_cos();
+        let (az, breath) = self.track();
+        let (s, c) = az.sin_cos();
         let h = Vec3A::new(s, -c, 0.0);
-        let target = self.centroid + Vec3A::new(0.0, 0.0, TARGET_Z);
-        let breath = if self.mode == CameraMode::Resonance {
-            1.0 + RESONANCE_BREATH * (RESONANCE_ORDER * self.angle).cos()
-        } else {
-            1.0
-        };
+        let target = self.target();
         let pos = target + (h * e.cos() + Vec3A::Z * e.sin()) * (self.overview_distance() * breath);
-        Camera::look_at(pos, target, HFOV_DEG, VFOV_DEG)
+        Camera::look_at(pos, target, self.hfov, self.vfov)
     }
 
     pub fn direction(&self) -> f32 {
@@ -368,7 +480,7 @@ impl CameraRig {
     /// Advance by wall-clock `dt`. `focus`: centre of the solid focus mode
     /// should move toward (`None` = overview).
     pub fn advance(&mut self, dt: f32, focus: Option<Vec3A>) {
-        if matches!(self.mode, CameraMode::Orbit | CameraMode::Tilt | CameraMode::Resonance) {
+        if self.mode.moving() {
             self.angle = (self.angle + self.dir * self.omega * dt).rem_euclid(TAU);
         }
         if self.mode == CameraMode::Tilt {
@@ -380,6 +492,21 @@ impl CameraRig {
             self.eye += (eye - self.eye) * a;
             self.look += (look - self.look) * a;
         }
+    }
+
+    /// Dynamic distance: glide the look-at point toward `mean`, the solids'
+    /// average position (the first call snaps), so the camera follows them
+    /// as they move; [`Self::fit`] then backs it out to frame them all.
+    pub fn follow(&mut self, mean: Vec3A, dt: f32) {
+        if !self.auto_distance || !mean.is_finite() {
+            return;
+        }
+        if !self.followed {
+            self.centroid = mean;
+            self.followed = true;
+            return;
+        }
+        self.centroid += (mean - self.centroid) * (1.0 - (-dt.max(0.0) / FOLLOW_TAU).exp());
     }
 
     /// The current distance factor (1 = the mode's own distance).
@@ -394,7 +521,7 @@ impl CameraRig {
     /// `base` moved along its line to the look-at point to `k` times its
     /// distance.
     fn scaled(&self, base: &Camera, k: f32) -> Camera {
-        let target = self.centroid + Vec3A::new(0.0, 0.0, TARGET_Z);
+        let target = self.target();
         Camera { pos: target + (base.pos - target) * k, ..*base }
     }
 
@@ -446,11 +573,11 @@ impl CameraRig {
 
     /// The mode's camera before any dynamic distance.
     fn base_camera(&self) -> Camera {
-        if matches!(self.mode, CameraMode::Tilt | CameraMode::Resonance) {
+        if self.mode.tracked() {
             return self.arc_camera();
         }
         let (pos, target) = if self.mode == CameraMode::Focus { (self.eye, self.look) } else { self.overview() };
-        Camera::look_at(pos, target, HFOV_DEG, VFOV_DEG)
+        Camera::look_at(pos, target, self.hfov, self.vfov)
     }
 }
 
@@ -648,12 +775,97 @@ mod tests {
     }
 
     #[test]
+    fn looping_tracks_close_on_themselves_smoothly() {
+        let c = Vec3A::new(1.0, -2.0, 0.5);
+        let target = c + Vec3A::new(0.0, 0.0, TARGET_Z);
+        let period = 12.0;
+        for mode in [CameraMode::Pendulum, CameraMode::Figure8, CameraMode::Swoop, CameraMode::Ellipse] {
+            let mut r = CameraRig::new(&CameraParams { period, ..params(mode, OrbitDir::Ccw) }, c, 3.7);
+            let start = r.camera();
+            let dt = 0.005f32;
+            let mut prev = start;
+            let (mut far, mut near) = (0.0f32, f32::MAX);
+            let mut sides = (false, false);
+            for _ in 0..(period / dt).round() as usize {
+                r.advance(dt, None);
+                let cam = r.camera();
+                let rel = cam.pos - target;
+                assert!(cam.forward.dot(-rel.normalize()) > 0.9999 && cam.up.z > 0.0, "{mode:?}: looks at the solids, upright");
+                assert!((cam.pos - prev.pos).length() < 0.2 && cam.right.dot(prev.right) > 0.999, "{mode:?}: smooth");
+                let e = r.elevation();
+                assert!((TILT_LOW - 1e-5..=TILT_HIGH + 1e-5).contains(&e), "{mode:?}: {}", e.to_degrees());
+                assert!(rel.length() <= r.reach() + 1e-3, "{mode:?}: within its reach");
+                far = far.max(rel.length());
+                near = near.min(rel.length());
+                sides = (sides.0 || rel.x > 1.0, sides.1 || rel.x < -1.0);
+                prev = cam;
+            }
+            assert!((r.camera().pos - start.pos).length() < 1e-2, "{mode:?}: back where it started after one period");
+            assert!(sides.0 && sides.1, "{mode:?}: goes to both sides");
+            match mode {
+                CameraMode::Swoop | CameraMode::Ellipse => assert!(far / near > 1.4, "{mode:?}: in and out ({near}..{far})"),
+                _ => {
+                    assert!((far - near).abs() < 1e-3, "{mode:?}: keeps its distance");
+                    // (stays in front: never behind the solids)
+                    assert!(r.camera().pos.y < target.y && prev.pos.y < target.y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_field_of_view_widens_both_ways_and_stays_in_range() {
+        assert_eq!(fovs(30.0), (fovs(30.0).0, 30.0));
+        assert!((fovs(30.0).0 - HFOV_DEG).abs() < 1e-3, "the standard shape");
+        let (h60, v60) = fovs(60.0);
+        assert!(v60 == 60.0 && h60 > HFOV_DEG && h60 < 170.0);
+        assert_eq!(fovs(500.0).1, FOV_RANGE.1);
+        assert_eq!(fovs(f32::NAN).1, VFOV_DEG);
+        let wide = CameraRig::new(&CameraParams { fov: 60.0, ..params(CameraMode::Static, OrbitDir::Ccw) }, Vec3A::ZERO, 3.7).camera();
+        assert!((wide.vfov - 60f32.to_radians()).abs() < 1e-5 && (wide.hfov - h60.to_radians()).abs() < 1e-5);
+        // a wider view frames the same solids from closer in
+        let spheres: Vec<(Vec3A, f32)> = (0..6).map(|i| (Vec3A::new(6.0 * (i as f32).cos(), 6.0 * (i as f32).sin(), 1.0), 1.0)).collect();
+        let fit = |fov: f32| CameraRig::new(&CameraParams { fov, auto_distance: true, ..params(CameraMode::Static, OrbitDir::Ccw) }, Vec3A::ZERO, 3.7).fit_factor(&spheres);
+        assert!(fit(60.0) < fit(30.0));
+    }
+
+    #[test]
+    fn the_dynamic_camera_follows_the_solids_and_frames_them_all() {
+        let home = Vec3A::new(0.0, 0.0, 1.0);
+        for mode in [CameraMode::Static, CameraMode::Orbit, CameraMode::Figure8, CameraMode::Ellipse] {
+            let mut r = CameraRig::new(&CameraParams { auto_distance: true, bob: 0.0, ..params(mode, OrbitDir::Ccw) }, home, 4.0);
+            // the solids drift off to one side and spread apart
+            for k in 0..600 {
+                let t = k as f32 * 0.02;
+                let off = Vec3A::new(3.0 * (0.3 * t).sin(), 2.0 * (0.2 * t).cos(), 0.0);
+                let spread = 4.0 + 3.0 * (0.5 * t).sin().abs();
+                let spheres: Vec<(Vec3A, f32)> =
+                    (0..5).map(|i| (home + off + Vec3A::new(spread * (i as f32 * 1.256).cos(), spread * (i as f32 * 1.256).sin(), 0.0), 1.3)).collect();
+                let mean = spheres.iter().map(|s| s.0).sum::<Vec3A>() / spheres.len() as f32;
+                r.advance(0.02, None);
+                r.follow(mean, 0.02);
+                r.fit(&spheres, 0.02);
+                let cam = r.camera();
+                assert!(spheres.iter().all(|&(c, rad)| sphere_in_view(&cam, c, rad)), "{mode:?} step {k}: every solid in view");
+                assert!((r.target() - (mean + Vec3A::Z * TARGET_Z)).length() < 1.0, "{mode:?} step {k}: looking near their average");
+                assert!((cam.pos - r.target()).length() <= r.reach() + 1e-3);
+            }
+        }
+        // off: the look-at point stays put
+        let mut r = CameraRig::new(&params(CameraMode::Orbit, OrbitDir::Ccw), home, 4.0);
+        let before = r.target();
+        r.follow(Vec3A::new(5.0, 5.0, 0.0), 1.0);
+        assert_eq!(r.target(), before);
+    }
+
+    #[test]
     fn parse_enums() {
         for m in CameraMode::ALL {
             assert_eq!(m.id().parse::<CameraMode>().unwrap(), m);
         }
         assert_eq!("focus".parse::<CameraMode>().unwrap(), CameraMode::Focus);
         assert_eq!("ORBIT".parse::<CameraMode>().unwrap(), CameraMode::Orbit);
+        assert_eq!("figure-8".parse::<CameraMode>().unwrap(), CameraMode::Figure8);
         assert_eq!("cw".parse::<OrbitDir>().unwrap(), OrbitDir::Cw);
         assert!("sideways".parse::<OrbitDir>().is_err());
     }

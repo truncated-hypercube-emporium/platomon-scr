@@ -31,7 +31,7 @@ platomon [OPTIONS]
 | `--curvature` | -10..10: the curvature of every solid that sets none of its own (-10 dished faces, hyperboloid-like; 0 flat; 10 spherical) | `0` |
 | `--truncation` | 0..1: the truncation of every solid that sets none of its own (0 none; 1 every corner cut down to its edges' midpoints) | `0` |
 | `--split-cpu` | one solid per logical core for each solid the whole CPU drives (32 solids at most) | off |
-| `--layout` | `rings` (on the ground), `sphere` (concentric spherical shells), `line` (one evenly spaced row), `stack` (one above another in the centre), `orbit` (one solid in the centre, the others orbiting it) or `solar` (a solar system: a sun, planets and moons; see *Solar layout*) | `rings` |
+| `--layout` | `rings` (on the ground), `sphere` (concentric spherical shells), `line` (one evenly spaced row), `stack` (one above another in the centre), `orbit` (one solid in the centre, the others orbiting it) `solar` (a solar system: a sun, planets and moons; see *Solar layout*) or `bounce` (every solid hopping back and forth on an arc; see *Bounce layout*) | `rings` |
 | `--ordering` | which solid takes which place: `listed` (metric order), `simple` (simplest first), `complex` (most complex first) or `random` | `listed` |
 | `--spacing` | neighbour spacing as a multiple of the standard, 0.25–4 (orbits: 10% × this of their radius apart) | `1` |
 | `--distance-scale` | each solid's size times 1 + N × (nearest neighbour's distance ÷ standard spacing − 1), −2–2; 0 = off | `0` |
@@ -41,6 +41,14 @@ platomon [OPTIONS]
 | `--orbit-inclination` | orbit layout: tilt of the orbits, degrees, 0–90 | `15` |
 | `--orbit-eccentricity` | orbit layout: 0 = circles, up to 0.8 = long ellipses | `0.15` |
 | `--orbit-variation` | orbit layout: how much each orbit's spacing, speed, tilt, shape and direction differ, 0–1 | `0.3` |
+| `--solar-planet-inner` | solar layout: the innermost planet's size, as a share of the sun's, 0.1–1 | `0.85` |
+| `--solar-planet-outer` | solar layout: the outermost planet's size, as a share of the sun's, 0.1–1 | `0.45` |
+| `--solar-moon` | solar layout: a moon's size, as a share of its planet's, 0.1–1 | `0.6` |
+| `--bounce-mode` | bounce layout: the paths `centre` (through the middle), `offset` (beside it, at right angles to the centre) or `both` (alternately); or straight up and down in place, `wave` (one after another round the circle) or `together` | `centre` |
+| `--bounce-height` | bounce layout: how high a hop rises above where it lands, world units, 0.5–12 | `4` |
+| `--bounce-period` | bounce layout: seconds per hop, 0.5–8 | `2.5` |
+| `--bounce-offset` | bounce layout: an offset path's distance from the centre, as a share of the circle's radius, 0.1–0.9 | `0.5` |
+| `--bounce-response` | bounce layout: how much a solid's load sets its hops' height, 0–1 (0 = all full height) | `0.5` |
 | **Rendering** | | |
 | `--spp` | `N` (1–64) | 2 |
 | `--bounces` | `N` (0–8) | 2 |
@@ -53,7 +61,8 @@ platomon [OPTIONS]
 | `--aspect` | `fill`, preset or `W:H` | `fill` |
 | `--aspect-mode` | `letterbox\|crop` | `letterbox` |
 | **Camera** | | |
-| `--camera` | `static\|orbit\|focus\|tilt\|resonance` (focus: glide toward the busiest solid; tilt: orbit while rising 20–80° and back; resonance: orbit with three 20° waves per turn) | `static` |
+| `--camera` | `static\|orbit\|focus\|tilt\|resonance\|pendulum\|figure8\|swoop\|ellipse` (focus: glide toward the busiest solid; tilt: orbit while rising 20–80° and back; resonance: orbit with three 20° waves per turn; the last four are looping tracks, see *Looping camera tracks*) | `static` |
+| `--camera-fov` | the camera's vertical field of view, degrees, 10–120 (the horizontal widens with it) | 30 |
 | `--dyn-lights` | 0..10 small coloured lights moving among the solids (see *Dynamic lights*) | `0` |
 | `--light-motion` | `random`, `orbit`, `pogo`, `trailing` or `leading`: how the dynamic lights move | `random` |
 | `--light-colors` | the dynamic lights' colours: `rainbow` or another gradient preset, `white`, or `match` (the solids' gradient) | `rainbow` |
@@ -63,9 +72,10 @@ platomon [OPTIONS]
 | `--far-ground` | flag: extended floor, drawn 8x further out toward the horizon; past the normal distance it is shaded in closed form (averaged pattern, exact light, no sampling), about +0–0.4 ms per frame | off |
 | `--tag-fixed-length` | flag (beside, below and trailing tags): tag leader lines keep one length, following each solid as it grows and shrinks, and only lengthen to keep a tag off another solid | off |
 | `--tag-place` | where tags go: `circle` (round the picture's centre, nearest each solid), `beside`, `corner` (stacked in the corners), `below` or `trailing` (behind moving solids) | `circle` |
-| `--auto-distance` | flag: dynamic camera distance, moving in and out so every solid stays in frame (all cameras but focus) | off |
+| `--auto-distance` | flag: dynamic camera, following the solids' average position and moving in and out so every solid stays in frame (all cameras but focus) | off |
 | `--focus-zoom` | `0..1`: 0 = only turn toward the busiest solid, 1 = close-up | 0.6 |
 | `--focus-tau` | glide time constant, seconds | 1.5 |
+| `--explode-radius` | how far exploding solids' faces fly at full size, as a share of the solid's diameter, 0–2 | 0.75 |
 | `--orbit-period` | seconds per revolution | 60 |
 | `--orbit-dir` | `random\|cw\|ccw` (seen from above) | `random` |
 | `--orbit-radius` | world units | fit to layout |
@@ -74,7 +84,7 @@ platomon [OPTIONS]
 | `--seed` | `U64`, makes `random` repeatable | random |
 | **Background** | | |
 | `--bg-lum` | `0..10`: 5 = original, **0 = no background surface** | 5 |
-| `--bg-pattern` | `solid\|checker\|diamond\|brick\|triangles\|hex\|radial\|quasicrystal\|rain\|ocean\|julia\|carpet\|clouds\|polka\|voronoi` | `solid` |
+| `--bg-pattern` | `solid\|checker\|diamond\|brick\|triangles\|hex\|radial\|quasicrystal\|rain\|ocean\|fractal\|carpet\|clouds\|polka\|voronoi` (`julia`, the old name of `fractal`, still works) | `solid` |
 | `--bg-contrast` | `0..1`, tile tone spread around `--bg-lum` | 0.5 |
 | `--bg-scale` | tile size, world units (a full-size solid is 2 across) | 1.0 |
 | `--bg-scroll` | `DX:DY` world units/s across the floor (the x, y plane; z is up, +y away from the camera's starting view), e.g. `0.5:0` or `-0.2:0.3` | `0:0` |
@@ -83,11 +93,15 @@ platomon [OPTIONS]
 | `--bg-rotate` | `off\|cw\|ccw`, about the camera's focal point (seen from above) | `off` |
 | `--bg-rotate-period` | seconds per revolution | 60 |
 | `--bg-waves` | quasicrystal: plane waves, 3..24 (its rotational symmetry) | 7 |
-| `--bg-wave-speed` | flow of the moving patterns: the quasicrystal's wave phase speed, radians/s (0 = still, negative = reverse); rain, ocean, julia and clouds move in proportion (0.6 = their natural pace) | 0.6 |
+| `--bg-wave-speed` | flow of the moving patterns: the quasicrystal's wave phase speed, radians/s (0 = still, negative = reverse); rain, ocean, the fractal's Julia set and clouds move in proportion (0.6 = their natural pace) | 0.6 |
 | `--bg-drops` | rain: raindrops rippling at once, 1..48 | 12 |
 | `--bg-ripple`, `--bg-drop-life` | rain: distance between ripples (tiles); seconds a drop's rings last | 0.9, 4.5 |
 | `--bg-wind`, `--bg-chop` | ocean: wind direction (degrees); crest sharpness (0 = plain sine waves) | 30, 0.6 |
-| `--bg-julia-shape`, `--bg-julia-iter` | julia: radius of the circle the constant drifts round; iterations (edge detail) | 0.7885, 28 |
+| `--bg-fractal` | fractal: `julia\|mandelbrot\|burningship\|newton\|sierpinski` | `julia` |
+| `--bg-zoom`, `--bg-zoom-rate` | fractal: zoom into it forever; how fast, doublings of magnification a minute (0.5–60) | off, 6 |
+| `--bg-cycle` | colour cycling of any pattern but solid: cycles a minute through the palette (negative: backwards; up to 60) | 0 (off) |
+| `--bg-sound` | how the pattern's colours follow the sound (screensaver, with a sound source): `off\|pulse\|beat\|pitch` | `off` |
+| `--bg-julia-shape`, `--bg-julia-iter` | fractal: radius of the circle the Julia set's constant drifts round; iterations at the top (edge detail; the zoom adds 5 a doubling) | 0.7885, 28 |
 | `--bg-carpet-levels` | carpet: sizes of square cut out | 5 |
 | `--bg-tri-colors` | triangles: how many tones (colours of the palette) the triangles take, 2–8; triangles sharing an edge never match | 2 |
 | `--bg-cell-edge` | voronoi: width of the dark edges between cells, tiles 0–0.3 (0 = none) | 0.06 |
@@ -135,7 +149,7 @@ the orbit carries on, then travels back. It starts on its way up at the overview
 
 ### Dynamic lights
 
-`--dyn-lights N` (0–10; the screensaver's *Dynamic lights* slider in *Performance & Features*) adds
+`--dyn-lights N` (0–10; the screensaver's *Number of lights* slider in *Dynamic lights…*, like the rest below) adds
 N small coloured lights that move among the solids, beside the scene's one big light. They light
 whatever the camera sees first, with soft shadows from their small spheres, and a camera ray that
 meets one sees its glow. Their colour tints what they light: each cell's colour (from the colour
@@ -150,7 +164,7 @@ costs about one more shadow ray per sample.
   each behind a solid of its own along its way and `leading` ahead of it, swaying a little (a solid
   that stands still counts as heading round the centre, anticlockwise). Every solid gets a light
   before any gets a second.
-- `--light-colors` (the *Light colours* drop-down in *Appearance*): the lights' colours, spread
+- `--light-colors` (the *Light colours* drop-down): the lights' colours, spread
   evenly along a gradient (`rainbow`, the default, gives each its own hue; any preset from `--list
   gradients`), `white`, or `match` (the solids' gradient). Each is used at full brightness.
 - `--light-style` (the *Light style* drop-down): how the lights themselves look; what they light is
@@ -164,8 +178,8 @@ costs about one more shadow ray per sample.
 - `--light-intensity` (the *Light intensity* slider, x1–x15): the lights' radiance as a multiple of
   the standard one. Light falls off with the square of distance, so x4 lights a surface twice as
   far away as brightly.
-- *Light reactivity* (a check box; screensaver only, it listens to the default output device like
-  the sound halo): loudness sets the lights' brightness, from 15% of the light intensity in silence
+- *Light reactivity* (a check box; screensaver only, it listens to what the sound
+  halo does): loudness sets the lights' brightness, from 15% of the light intensity in silence
   to all of it when loud, and pitch their colour: the sound's place on the spectrum (the
   tilt-corrected bands' centre of mass, smoothed over a third of a second and held through
   silence) picks a hue from red (bass) through yellow, green, cyan and blue to violet (treble),
@@ -197,12 +211,13 @@ angles, which removes the moiré and flicker where tiles shrink below a cell tow
 seen from high up.
 ### Dynamic camera distance
 
-`--auto-distance` (*Dynamic camera distance* in the screensaver) keeps every solid in frame by
-moving the camera in and out along its line to the look-at point. Each frame it finds the closest
-distance (0.35x to 3x the camera's own) at which every solid's bounding sphere, at its current size,
-fits inside the view with 10% to spare, and backs out at once when a solid would leave the frame but
-comes back in gently (1.5 s). It works with the static, orbit, tilt and resonance cameras; the focus
-camera keeps its own close-ups.
+`--auto-distance` (*Dynamic camera distance* in the screensaver) keeps every solid in frame. The
+camera looks at the solids' average position, gliding after it as they move (1 s), and moves in and
+out along its line to that point. Each frame it finds the closest distance (0.35x to 6x the camera's
+own) at which every solid's bounding sphere, at its current size (an exploding solid's as far as its
+faces fly), fits inside the view with 10% to spare, and backs out at once when a solid would leave
+the frame but comes back in gently (1.5 s). It works with every camera but focus, which keeps its own
+close-ups.
 
 ### Resonance camera
 
@@ -210,6 +225,19 @@ camera keeps its own close-ups.
 elevation rises and falls sinusoidally three times over a 20° range centred on the overview's
 elevation, and its distance breathes ±8% in step, so the closed path is a three-lobed rosette that
 repeats every orbit.
+
+### Looping camera tracks
+
+Four more cameras follow closed tracks that repeat seamlessly once per `--orbit-period`, always
+looking at the solids and staying between 20° and 80° above them:
+
+- `pendulum` (*Pendulum*): swings 70° to either side of the front and back, easing at each end.
+- `figure8` (*Figure 8*): a figure eight in front of the solids, 50° to either side and 12° up and
+  down, twice up and down per swing.
+- `swoop` (*Swoop*): orbits while swooping, 20° lower and 25% closer on one side, as much higher and
+  further back on the other.
+- `ellipse` (*Ellipse*): orbits on an ellipse, 30% closer past two sides and 30% further past the
+  other two.
 
 ### Line and stack layouts, ordering and spacing
 
@@ -236,23 +264,62 @@ heights and camera framing allow for the largest size it can give.
 the centre as the sun. The larger half of the others orbit it as planets, the largest innermost,
 on circular orbits that widen outward and slow as their radius to the power 1.5 (Kepler's third
 law). The smaller half circle the planets as moons, about 2.4 times quicker, the largest moons
-round the largest planets. Roles follow the solids' sizes (their size inputs): a solid that has
+round the largest planets. The bodies get progressively smaller outward: the sun is full size, the
+planets go evenly from 85% of it (the innermost) down to 45% (the outermost), and each moon is 60% of its
+planet's size, 15% less again for each moon ring further out (never under 15% of the sun). The three
+shares are the Layout dialog's *Inner planet size*, *Outer planet size* and *Moon size* sliders
+(`--solar-planet-inner`, `--solar-planet-outer`, `--solar-moon`, 0.1 to 1 each; an outer size above the
+inner one makes the planets grow outward), and the rings are spaced for them. A solid
+that changes role glides to its new size. Roles follow the solids' sizes (their size inputs): a solid that has
 outgrown another by a clear margin for 1.5 s swaps roles with it and glides to its new place on a
 critically damped spring, so nothing jumps. Each moon's ring clears its planet and the ring inside
 it, and a planet never meets the sun, another planet or its own moons while the roles hold (the
-rings are spaced for solids three quarters of full size, so the moons of neighbouring planets can
+rings are spaced for each body at three quarters of its role's size, so the moons of neighbouring planets can
 pass close, as crossing orbits do in the orbit layout). The orbit settings apply: `--orbit-velocity` (the innermost planet's speed),
 `--orbit-inclination` (moons tilt half as much again) and `--orbit-variation` (each orbit's own
 tilt, speed and starting point; above 0.5 every third planet goes the other way). Eccentricity
 doesn't apply (the orbits are circles), nor does distance scaling (the rings are spaced for every
 solid at full size).
 
-`--solar-sun` (the Layout dialog's *Dynamic sun*) puts a glowing sun light inside the busiest
+`--solar-sun` (*Dynamic sun* in *Dynamic lights…*) puts a glowing sun light inside the busiest
 solid (it glides over when another becomes the busiest), and every solid then orbits the empty
 centre as a planet or a moon. The sun shines through its own solid's surface, lights what the
 camera sees with soft shadows and tints it its warm colour, as the dynamic lights do (see *Dynamic
 lights*). It swells and brightens with the system's mean activity, and the scene's own light dims
 to half so the sun leads.
+
+### Bounce layout
+
+`--layout bounce` (*Bounce* in the Layout drop-down) sets every solid hopping back and forth
+across the floor on a parabolic arc: it lands at one end of its path, leaves again at once and lands
+at the other end, and so on. Seen from above, each path is a straight chord of a circle round the
+centre of the floor, and the paths are spread evenly round it. `--bounce-mode` (*Bounce path* in
+the Layout dialog) says where they run:
+
+- `centre` (*Through the centre*): every path is a diameter, so every arc tops out right above the
+  middle of the floor.
+- `offset` (*Offset to the side*): every path is moved to the side of the centre by
+  `--bounce-offset` (*Bounce offset*, a share of the circle's radius), still at right angles to the
+  line from the centre, so every arc faces the middle.
+- `both` (*Both (alternating)*): alternately one and the other.
+- `wave` (*Vert. wave*): no path at all; every solid bounces straight up and down over its own
+  spot round the circle (spaced a solid's width apart; one alone sits in the middle), one after
+  another so a wave runs round the circle.
+- `together` (*Vert. sync*): the same, all hopping at once.
+
+Every hop takes the same time, `--bounce-period` seconds (*Bounce period* in *Tuning…*), so the
+solids keep their places in the rhythm. Their timing is worked out when the layout is made so that
+no two ever come within a solid's width of each other seen from above, wherever their paths cross
+(the solids through the centre cross it one after another). The circle is widened until that
+holds, so many solids through the centre need a wider floor than the same number offset.
+`--bounce-height` (*Bounce height* in the Layout dialog) is how high a hop rises above where the
+solid lands. `--bounce-response` (*Bounce response* in *Tuning…*) lets each solid's load set its
+hops' height: at 0 every hop is the full height; at 1 an idle solid's hops rise only a fifth of it
+and a busy one's the full height. Each hop takes its height as it leaves the floor, so a solid never
+jumps in mid-air, and since the timing keeps the solids apart seen from above, any heights are
+safe. The solids land with their largest halo clear of the floor (as the rings float), and
+distance scaling doesn't apply. The path is the Layout dialog's choice every run; a random look
+rolls its own height, period and offset unless those sliders are set.
 
 ### Orbit layout
 
@@ -301,8 +368,8 @@ them. The solids' colour comes from one of these sources:
 - `--color-by spin`: each solid by its spin as seen from the camera. The middle of the gradient is
   still (or spinning edge-on), toward the last stop is faster counter-clockwise, toward the first
   stop faster clockwise; shaded by brightness.
-- `sound` (screensaver only): each solid by the loudness of its own frequency band of the default
-  output device, low frequencies on the simplest solids and high frequencies on the most complex
+- `sound` (screensaver only): each solid by the loudness of its own frequency band of the sound
+  listened to, low frequencies on the simplest solids and high frequencies on the most complex
   (the same placement as *Halo bounce by frequency*); shaded by brightness.
 
 For the shaded sources the palette is positions along the gradient × brightness shades: 16 colours
@@ -381,10 +448,48 @@ each other. With `--bg-pattern solid` (the default) motion has nothing visible t
 | `quasicrystal` | `--bg-waves` plane waves at evenly spaced angles, summed and folded into bands: a never-repeating, many-fold symmetric tiling that flows (`--bg-wave-speed`) |
 | `rain` | a raindrop simulation: `--bg-drops` drops land at random places, each sending out a ring of ripples (a short wave train behind a front spreading at about 1.4 tiles/s, ripples 0.9 tiles apart) that weakens as it spreads and fades over its 3–6 s life, when a new drop lands somewhere else; overlapping rings add up |
 | `ocean` | an approximate ocean surface: 12 waves round a random wind direction, wavelengths from 4 tiles down by a factor 0.76, taller the longer, each moving at its deep-water speed (√(g/k): long swells overtake short chop), with sharpened crests and flat troughs |
-| `julia` | the Julia set fractal (4 tiles per unit), in bands by how fast points escape, its constant drifting slowly round a circle of radius 0.7885 so the set keeps changing shape |
+| `fractal` | a fractal (`--bg-fractal`, 4 tiles per unit of the complex plane): the **Julia set** (the default; the old `julia` pattern), in bands by how fast points escape, its constant drifting slowly round a circle of radius 0.7885 so the set keeps changing shape; the **Mandelbrot set**; the **Burning Ship** (the Mandelbrot iteration on the absolute values of z's parts); **Newton**'s fractal of z³ − 1 (three tones by the root each point runs to, banded by how many steps it took); or the **Sierpinski triangle** (light triangles, dark holes, the largest 16 tiles across, repeating). See *Infinite zoom* below |
 | `carpet` | the Sierpinski carpet fractal: squares cut out at five scales, the smallest a third of a tile |
 | `clouds` | fractal (Brownian) noise: five octaves of value noise, each twice as fine and half as strong, drifting |
 | `polka` | polka dots `--bg-dot-size` across on a triangular lattice `--bg-dot-spacing` apart (rows offset half a spacing, each dot with six equidistant neighbours); `--bg-dot-variability` spreads both (random sizes, dots nudged off the lattice); `--bg-invert-half` inverts one half of the floor, dark dots on light. Dots much smaller than a tile fade to the floor's mean tone sooner with distance, so they don't flicker |
+
+**Infinite zoom** (`--bg-zoom`; *Infinite zoom* in Background options). The fractal floor dives
+toward a point whose detail never runs out, its magnification doubling `--bg-zoom-rate` times a
+minute (*Zoom speed*, 0.5–60; 6 = twice as close every 10 seconds), about the floor's centre. Its
+iterations grow with the depth (5 more a doubling, up to 1000), so the set's edge stays sharp all the
+way down. The points: for the Mandelbrot set, Misiurewicz points (a branch tip at i, where three
+branches meet, the antenna, two on the main bulb's edge), whose orbits land on a strongly repelling
+cycle so the set is self-similar there ever deeper; for the Burning Ship its antenna, the armada of
+small ships beside it and its bow; for a Julia set its repelling fixed point, which drifts with the
+constant; for Newton's fractal 0, where every scale holds the three basins' meeting again. Single
+precision runs out about 20 doublings in, so these are iterated as a small difference from a reference
+orbit of the point computed in double precision (perturbation, restarted from the orbit's beginning
+whenever the difference outgrows the point: rebasing), on the CPU and the GPU alike. Each dive goes
+40 doublings (a trillion times closer), fades through grey and starts again at the next point. The
+Sierpinski triangle repeats itself exactly: its dive closes in on the point its right, top and left
+sub-triangles fix in turn, so every 3 doublings the view is the same again and it never stops.
+
+**Keeping the edge in view.** The camera sees only so much of the floor round its centre (about 6
+world units, a fraction of a tile when the tiles are big), and the set's edge must run through that
+part. The Julia set is always centred on its fixed point, which lies on the edge. A still Mandelbrot
+set or Burning Ship is centred on the liveliest place near the set's middle, judged over the view:
+the one whose tones vary most, the more the nearer the set it reaches, and the less the more they
+speckle (the Burning Ship's dust, only noise on screen). Diving, the zoom **steers**: about every
+second (every half doubling at high speeds) it looks over the view for the liveliest place and
+glides there, faster than the zoom closes in, so it keeps diving into the busiest parts of the
+edge instead of a smooth band beside it; when nothing in view is lively it looks up to 256 times
+further afield and glides over. Each dive starts at one of the points above and wanders from it.
+
+**Colour cycling and sound colouring** (`--bg-cycle`, `--bg-sound`; *Colour cycling* and *Sound
+colouring* in Background options, for every pattern but plain). Cycling moves every tone round the
+palette at `--bg-cycle` cycles a minute: each tone travels round the cosine it sits on, so a
+checker's squares swap light and dark through the colours between, and the fractals' escape bands
+flow outward from the set (the set itself, Newton's basins and the Sierpinski triangle cycle like
+the tiles). Sound colouring, with a sound source in the screensaver's Inputs dialog: **pulse**, the
+pattern's contrast swells with the loudness (0.35 to 1.6 times) and fades in quiet; **beat**, loud
+sounds push the colour cycle on (up to 0.6 cycles a second at full loudness), so the colours lurch
+with the beat, on top of any steady cycling; **pitch**, the colours shift round the palette with the
+sound's place on the spectrum (half a cycle from bass to treble, smoothed over 0.6 s).
 
 ### Legend and wireframe
 
@@ -415,10 +520,21 @@ another solid, are hidden.
 | `cpu-freq`, `gpu-freq` | clock ÷ the most it reaches (the CPU's nominal clock, the GPU's rated maximum, else 1 GHz, raised by any higher clock seen) | clock | cuboctahedron, icosidodecahedron |
 | `cpu-volt`, `gpu-volt` | core voltage across the range seen since the start (at least 0.25 V wide) | voltage | truncated-octahedron, rhombic-triacontahedron |
 | `disk-temp[:NAME]` | one disk's temperature (without a name, the hottest's), 30 °C → 0 to 95 °C → 1 | temperature | rhombicuboctahedron |
+| `sound[:CHANNEL]` | the sound's level, auto-gained to the last few seconds | level | truncated-icosahedron |
+| `sound-bass`, `sound-mid`, `sound-treble` `[:CHANNEL]` | one part of the spectrum (below 250 Hz, to 4 kHz, above), auto-gained | level | cube, octahedron, icosahedron |
+| `sound-pitch[:CHANNEL]` | where the sound sits on the spectrum, 0 = bass to 1 = treble | pitch | dodecahedron |
 
 `nic` and `disk-dev` without a name follow the busiest instance and can appear several times with
 different names. `platomon --list sensors` shows the names this machine has. Disks also match by
-mount point, e.g. `disk-dev:C:\` or `disk-dev:/home`, and `disk-temp` takes the same names.
+mount point, e.g. `disk-dev:C:\` or `disk-dev:/home`, and `disk-temp` takes the same names. The
+*Metrics* dialog offers each disk it finds by name, on its own, as well as the busiest.
+
+The sound metrics hear what the Inputs dialog's *Listen to* picks, so solids can be driven by
+sound alone, with no performance metric. Without a channel they hear the Inputs dialog's
+*Channel*; `CHANNEL` picks one of their own: `mix`, `left`, `right`, `centre`, `lfe`,
+`rear-left`, `rear-right`, `side-left`, `side-right`, or `1` to `8`. They follow the sound at the
+Inputs dialog's *Response*, not `--smoothing`, and need a sound device (Windows only for now): with
+*Listen to* off they count as switched off.
 
 The first seven work on Linux, macOS and Windows with any GPU vendor. The temperatures, clocks and
 voltages depend on what the machine reports:
@@ -430,12 +546,13 @@ voltages depend on what the machine reports:
 | CPU voltage | LibreHardwareMonitor / OpenHardwareMonitor only (the CPU's core voltage, else the motherboard's Vcore) | hwmon `Vcore` |
 | GPU temperature, clock | NVIDIA: NVML. AMD: the driver's ADL (Overdrive 8 on Navi and later, 5/6 on older GCN such as the HD 7000s). Else the hardware monitor | `amdgpu` hwmon |
 | GPU voltage | NVIDIA: NVAPI (an undocumented call: not every card and driver answers it). AMD: ADL. Else the hardware monitor | `amdgpu` hwmon |
-| Disk temperature | the storage driver's (NVMe, some SATA), else the disk's SMART data; none behind RAID controllers or most USB adapters | none yet |
+| Disk temperature | the storage driver's (NVMe, some SATA), else the disk's SMART data; behind a RAID controller or USB adapter, the sensor service's (see below) | none yet |
 
 With several GPUs the GPU metrics are all the busiest one's, never a mix: each NVIDIA card has its
 own readings, and an AMD or Intel GPU beside it has its own.
 
-Disk temperatures need no administrator rights. A solid-state disk is read every 5 seconds and a
+Disk temperatures need no administrator rights, except behind a RAID controller or a USB adapter,
+which give theirs only to the sensor service (below). A solid-state disk is read every 5 seconds and a
 spinning one once a minute, but a spinning disk is left alone while it is asleep, or when nothing has
 read or written it since the last reading, so that asking doesn't keep it awake; after 10 minutes
 like that its reading becomes `n/a` until it is used again.
@@ -455,13 +572,23 @@ administrators and the system. Install PawnIO, put `IntelMSR.bin` from
 and run `platomon-service install` as administrator, once. It copies itself and the module to
 `Program Files\platomon-service` and registers a service that runs as the system with one
 privilege. `platomond` has Windows start it when needed, and it stops after a minute without
-questions. All it does is answer those two readings, to whoever is logged in at this machine.
+questions. All it does is answer those readings, to whoever is logged in at this machine.
 The core voltage is measured by the motherboard's monitoring chip, and which of the chip's inputs it
 is differs from board to board, so it is only read on boards it was tried on (so far the MSI X99A
 RAIDER, MS-7885; `daemon/service/src/vcore.rs`) and needs `LpcIO.bin` beside `platomon-service.exe`
 too. Reading that chip means selecting its registers through its ports, which the service does
 holding the mutex monitoring programs share; it changes none of the chip's settings, and leaves a
-locked one alone. `platomon-service status` shows what it reads; `platomon-service uninstall` (as administrator)
+locked one alone.
+
+The service also reads the temperatures of the disks no normal user can: a RAID volume's member
+disks, through the RAID driver's CSMI interface (Intel RST and others that have it; the volume's
+temperature is its hottest member's), and a disk behind a USB adapter that passes ATA commands
+through (SAT). It sends them only SMART READ DATA and IDENTIFY DEVICE, which read, and with the same
+care for spinning disks as above. NVMe disks inside a RAID volume, and USB adapters that pass nothing
+through, still give none. Update an installed service by running the new `platomon-service install`
+as administrator.
+
+`platomon-service status` shows what it reads; `platomon-service uninstall` (as administrator)
 removes it.
 
 The readings are in `daemon/driver`, the protocol in `daemon/proto`. `daemon/fake` plays waves or a
@@ -610,7 +737,10 @@ platomon --bg-pattern quasicrystal --bg-lum 7 --bg-contrast 1 --bg-scale 3   # f
 platomon --bg-pattern quasicrystal --bg-waves 5 --bg-wave-speed 0 --bg-rotate ccw  # still Penrose-like 5-fold floor, turning
 platomon --bg-pattern rain --bg-lum 7 --bg-contrast 1 --bg-drops 20        # a shower of ripples
 platomon --bg-pattern ocean --bg-lum 6 --bg-contrast 0.9 --bg-scale 2      # rolling swell
-platomon --bg-pattern julia --bg-lum 7 --bg-contrast 1 --bg-wave-speed 2   # a Julia set changing shape quickly
+platomon --bg-pattern fractal --bg-lum 7 --bg-contrast 1 --bg-wave-speed 2   # a Julia set changing shape quickly
+platomon --bg-pattern fractal --bg-fractal mandelbrot --bg-zoom --bg-zoom-rate 12 --bg-contrast 1   # dive into the Mandelbrot set
+platomon --bg-pattern fractal --bg-fractal sierpinski --bg-zoom --bg-scale 2   # a dive into the Sierpinski triangle that never ends
+platomon --bg-pattern hex --bg-contrast 1 --bg-cycle 6   # hexagons cycling slowly through the palette
 platomon --bg-pattern triangles --bg-scale 0.6 --bg-contrast 1 --bg-scroll -0.5:0
 platomon --bg-pattern radial --bg-rotate ccw --bg-rotate-period 20 --camera orbit --orbit-dir cw   # floor and camera turn against each other
 platomon --bg-pattern diamond --bg-rotate cw --bg-rotate-period 30 --bg-scroll 0.4:0 --bg-sway 0.5 # rotate, scroll and sway at once
@@ -687,8 +817,8 @@ To install, copy `platomon.scr`, `platomon-config.exe` and `platomond.exe` to
 and right-click `platomon.scr` › Install, then choose **platomon** in Settings › Personalization › Lock screen ›
 Screen saver. `platomon-config.exe` opens the same settings dialog as the Settings… button there.
 The `install` folder has the three files and `install-platomon-scr.bat`, which moves them there
-(asking for administrator rights) and then adds Windows Defender exclusions for the screensaver and
-the settings utility, not the daemon (remove them later in Windows Security › Virus & threat protection › Exclusions).
+(asking for administrator rights; a running screensaver or daemon is stopped first, and a running
+settings utility must be closed) and then adds Windows Defender exclusions for the three files (remove them later in Windows Security › Virus & threat protection › Exclusions).
 
 **New in 1.4:**
 
@@ -734,7 +864,7 @@ the settings utility, not the daemon (remove them later in Windows Security › 
 
 **New in 1.3.1:**
 
-- **Dynamic mode** (off by default, in *Appearance*): while it runs, the screensaver changes one
+- **Dynamic mode** (off by default, in *Performance & Features*): while it runs, the screensaver changes one
   setting of its look at random every 5 to 15 seconds: layout, camera, colours, the floor, wireframe,
   halo colour, the dynamic lights or tag colour, of those that make a difference at the moment. It
   starts from the chosen look (or the random one), changes glide where settings do, and nothing is
@@ -757,7 +887,7 @@ the settings utility, not the daemon (remove them later in Windows Security › 
 Each run:
 
 - reads the primary display's resolution and refresh rate, and caps the frame rate at the refresh rate;
-- picks a random look: solids (shuffled shapes for the *Metrics* dialog's Auto rows), layout, static/orbit/focus/tilt/resonance camera, background luminosity, pattern and motion, colour
+- picks a random look: solids (shuffled shapes for the *Metrics* dialog's Auto rows), layout, static/orbit/focus/tilt/resonance/pendulum/figure 8/swoop/ellipse camera, background luminosity, pattern and motion, colour
   gradient, wireframe and inverted fps (the corner legend is never shown);
 - keeps rendering cheap: 1 sample per pixel, 1 bounce, adaptive quality on. A short render test
   measures this machine's speed for the chosen scene, and the text size (Consolas) is chosen so
@@ -780,28 +910,69 @@ default), picks the look anew every run; turn it off to use the look chosen in t
 layout, camera, colour gradient and source, background colour and pattern, wireframe, stats bar
 and inverted frame rate, plus *Background options*'s background colour, luminosity, quasicrystal waves
 and pattern flow (all greyed out while Random start is on). The **Randomize** button beside it rolls
-random values into every *Appearance* setting, every *Background options* setting and every *Tuning* slider now, and turns Random
+random values into every *Appearance* setting, the *Light colours*, every *Background options* setting and every *Tuning* slider now, and turns Random
 start off so they are kept (saved with OK or *Apply*). The rest of *Appearance* always applies,
 Random start or not (Randomize still rolls it): halo colour, tag colour, *Tag positions*, *Tag size*, sound halo, halo bounce by frequency,
-*Light colours* (the dynamic lights'), extended floor distance, the minimum floor distance, *Tags*, *Fixed tag length* and *Random font*. The *Performance & Features* group always applies too: the frame-rate cap (the
+extended floor distance, the minimum floor distance, *Tags*, *Fixed tag length* and *Random font*. The *Performance & Features* group always applies too: the frame-rate cap (the
 display's refresh rate by default), the CPU budget used to size the text, the *Rendering resolution*
-with its *Manual* box, the number of luminosity levels, the palette size, the *Dynamic lights* slider (0–10) with
-its *Light movement* drop-down (Random, Orbit, Pogo, Trailing, Leading), *Light style* drop-down (Gradient, Circle,
-Invisible), *Light intensity* slider (x1–x15) and *Light reactivity* box, and dynamic camera distance, with
+with its *Manual* box, the number of luminosity levels, the palette size, *Dynamic mode* and dynamic camera distance, with
 the OLED burn-in shift (on/off, frame interval, range) nested at its bottom. On/off settings are
 check boxes, settings with three or more numeric steps are sliders showing their value (the main
-dialog's are the CPU budget, luminosity levels, palette size, dynamic lights and burn-in range; the rest are in
-*Tuning*), and drop-downs show each option by its leading word, capitalised
+dialog's are the CPU budget, luminosity levels, palette size and burn-in range; the rest are in
+the secondary dialogs), and drop-downs show each option by its leading word, capitalised
 (the settings file keeps the lowercase names).
 
-**Layout and Rendering.** *Layout…* (beside *Tuning…*) opens the layout settings that apply every
+**Dynamic lights.** *Dynamic lights…* (in *Performance & Features*; it shows how many of its
+settings are set) opens everything about the lights that move among the solids: *Number of lights*
+(0–10), *Light colours*, *Light movement* (Random, Orbit, Pogo, Trailing, Leading), *Light style*
+(Gradient, Circle, Invisible), *Light intensity* (x1–x15), *Light reactivity*, and the Solar layout's
+*Dynamic sun*. They apply every run, random look or not (see *Dynamic lights* above).
+
+**Inputs.** *Inputs…* (between *Tuning…* and *Metrics…*) has a check box for each kind of
+performance metric, saved as `use_cpu`, `use_gpu_temp` and so on. An input reading one that is
+unticked counts as off, and a solid with nothing else to read isn't shown (with no solid left, the
+first metric still ticked has one); the *Metrics* dialog marks it "(off)". At least one stays
+ticked. The metrics daemon reads the same things either way: it may be answering other programs.
+
+Below them, *Listen to* (`sound_source`) is what the sound halo, the *Sound* colour source and *Light
+reactivity* follow: what is playing on the default output device (the default), or on one of the
+output devices; the default microphone or line in, or one of the input devices; or *Off*, which
+leaves the halo undrawn. An output device that is gone gives way to the default one, a microphone
+that is gone to silence. A microphone is listened to only while the screensaver or a preview runs
+with one of those features on; nothing is recorded or sent. Windows' microphone privacy settings
+must allow desktop apps. *Sensitivity* (`sound_gain`, x1 to x8) multiplies the level first, for a
+quiet microphone.
+
+How it is heard: *Channel* (`sound_channel`) is the mix of all channels (the default) or one on
+its own, for everything that follows the sound; a sound metric can pick its own (see *Metrics*
+above). *Response* (`sound_response`, 30 ms to 1 s, 120 ms by default) is how quickly the sound
+metrics follow it. *Noise gate* (`sound_gate`, off, or −70 dB to −30 dB) takes anything quieter as
+silence. *Bass*, *Mid* and *Treble* (`sound_bass`, `sound_mid`, `sound_treble`, 0% to 400%) weigh
+the parts of the spectrum, and *Left channel*, *Right channel* and *Other channels*
+(`sound_left`, `sound_right`, `sound_other`, 0% to 400%) each channel before they are mixed or
+heard alone. The *Sound* check box among the metrics switches every sound metric off at once.
+
+**Layout and Rendering.** *Layout…* (beside the *Layout* drop-down) opens the layout settings that apply every
 run: *Ordering* (as listed, simple to complex, complex to simple, or random; see *Line and stack
-layouts* above), *Orbit centre* (CPU, RAM, Network, Disk, Size or Spin) and the sliders *Spacing* (−2 to 2 on a doubling scale, centred on 0 = standard: each step of 1
+layouts* above), *Orbit centre* (CPU, RAM, Network, Disk, Size or Spin), *Bounce path* (through the centre,
+offset to the side, both, or vertical: in place as a wave or all together; see *Bounce layout* above) and the sliders *Spacing* (−2 to 2 on a doubling scale, centred on 0 = standard: each step of 1
 doubles or halves the gaps, from a quarter to four times; orbits are 10% of their radius apart at 0,
 2.5% to 40% across the range),
 *Distance scaling* (−2 to 2, centred on 0 = off; see *Line and stack layouts* above), *Orbit velocity*, *Orbital inclination*, *Orbital eccentricity* and *Orbital variation* (see *Orbit
 layout* above; the orbit settings only matter with the Orbit layout, and a random look rolls its own
-orbit sliders unless they are set). *Rendering…* (in the frame-rate cap's row) opens the rendering
+orbit sliders unless they are set), *Inner planet size*, *Outer planet size* and *Moon size* (see *Solar layout* above), *Bounce height* and
+*Bounce offset* (see *Bounce layout* above). Like *Background options* with the floor pattern, the
+secondary dialogs show only the settings that do something with the layout and camera chosen in
+the main dialog (every one with Random start on): the Layout dialog the chosen layout's (Rings,
+Line, Sphere and Stack only ordering, spacing and distance scaling; Orbit the orbit settings; Solar
+the orbit velocity, inclination and variation and the sizes; Bounce its path, height and offset),
+*Tuning…* the orbit period with every moving camera (all but static and focus), the field of view
+and explosion radius always, the orbit bob with the orbit
+camera, the focus zoom and glide with the focus camera and the bounce period and response with the
+Bounce layout, and *Dynamic lights…* the dynamic sun with the Solar layout. Settings that do nothing
+with the rest of their own dialog as set are greyed out: *Bounce offset* while the paths run through
+the centre, the lights' colours, movement and style with no lights, and the Inputs dialog's sound
+settings while nothing is listened to. Hidden settings keep their values. *Rendering…* (in the frame-rate cap's row) opens the rendering
 settings: first the *Renderer* drop-down (CPU, or Space heater on the GPU as characters or as
 discrete pixels; below), then samples per cell, light bounces, march steps and render distance (auto:
 the screensaver's own 1 sample and 1 bounce), adaptive quality and the **character ramp**: its *Custom ramp…* button
@@ -811,10 +982,10 @@ for black). *Start from* fills in the 8, 16 or 32-level ramp to edit, and the li
 counts its glyphs or says what is wrong with it. The Rendering dialog shows whether it is on, and
 the ramp is saved, on or off, with the other settings (`custom_ramp=on|off`, `ramp="..."`, quoted so
 a leading space survives) and in log entries. Their sliders work like *Tuning*'s and are saved the
-same way (`tune_spacing_exp`, `tune_distance_scale`, `tune_orbit_velocity`, `tune_spp`, ...); `ordering`, `orbit_center` and
-`adaptive` are plain keys.
+same way (`tune_spacing_exp`, `tune_distance_scale`, `tune_orbit_velocity`, `tune_spp`, ...); `ordering`, `orbit_center`,
+`bounce_mode` and `adaptive` are plain keys.
 
-**Metrics.** *Metrics…* (between *Layout…* and *Preview*; it shows how many solids there are)
+**Metrics.** *Metrics…* (between *Inputs…* and *Preview*; it shows how many solids there are)
 replaces the former *Extra metrics* drop-down. Its dialog has a row for each of up to 12 solids:
 a check box to use the row, the *Shape* (Auto or one of 10 solids: the five truncated solids
 are left out, since they are their parent at a truncation, and a row set to one shows its parent
@@ -828,11 +999,23 @@ at full load, and its **±** box inverts that (the slider's truncation idle, non
 The drop-downs offer Off, CPU, RAM, Disk, Network, GPU, Adapter
 (the busiest network adapter), Disk dev (the busiest disk), CPU temp, GPU temp, CPU freq, GPU freq,
 CPU volts, GPU volts or Disk temp (the hottest disk), plus any named adapter, disk or core the settings already use. *Split CPU
-into cores* (beside *Defaults*) turns each solid the whole CPU drives into one per logical core;
+into cores* (beside *Reset to defaults*) turns each solid the whole CPU drives into one per logical core;
 the button then reads *Metrics (5, cores)*. The **Δ** box beside each input uses the metric's change over the *Δ period*
-(seconds, 1–600, below the rows) instead of its value; see *Per-solid inputs* above. *Defaults*
-brings back the five standard solids (CPU, RAM, disk, network and GPU, each driving its own size,
-spin and colour). The solids apply every run, Random start or not; an *Auto* shape takes the random
+(seconds, 1–600, below the rows) instead of its value; see *Per-solid inputs* above. The **⊛** box
+after the size's Δ ("solids explode beyond range", only with a size input) makes the solid explode
+over the top 10% of its size range: it turns hollow, its faces become thin polygon plates (0.08 of its
+radius thick; each its face alone, bulged or dished with the curvature), and they fly straight out along their normals, at full load as far as *Explosion
+radius* in *Tuning…* says (0.75 of the solid's diameter unless set, 0 to 2) (saved as `@explode` after the size input, e.g. `cube|cpu@explode|...`). The sound
+halo follows the pieces, outlining each face's plate where it has flown to. *Reset to defaults*
+fills all 12 rows (also what a first run starts with): the 12 simplest shapes in order of
+complexity (tetrahedron, cube, octahedron, truncated tetrahedron, rhombic dodecahedron,
+cuboctahedron, dodecahedron, icosahedron, truncated cube, truncated octahedron,
+rhombicuboctahedron, rhombic triacontahedron), each given its own component: CPU, RAM, GPU, disk,
+network, CPU temp, GPU temp, CPU freq, GPU freq, disk temp, CPU volts and GPU volts. That one
+component drives the solid's size, spin, colour, curvature (up to 5 at full load) and truncation
+(up to 0.5); *Complexity* stays off. A truncated shape is listed as its parent with inverted
+truncation at its own factor, so at rest it is itself and loses its truncation under load.
+Settings that already list solids keep them until *Reset to defaults* is pressed (and the dialog OKed). The solids apply every run, Random start or not; an *Auto* shape takes the random
 look's solid for its metric while that is free. They are saved as `solid1`..`solid12`
 (`SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE]`, unused ones unset) and `delta_period`; settings from before the
 dialog turn `extras=nic|disk|both` into the five standard solids plus an adapter and/or a disk.
@@ -841,12 +1024,18 @@ dialog turn `extras=nic|disk|both` into the five standard solids plus an adapter
 drop-downs and above its check boxes, opens the background's settings (the pattern itself stays in
 *Appearance*): *Background colour* (moved here from *Appearance*), *Background luminosity*,
 *Quasicrystal waves* and *Pattern flow* (the speed of every moving pattern: quasicrystal, rain,
-ocean, julia and clouds; Still holds them all; these four are part of the look, greyed out while
+ocean, the fractal's Julia set and clouds; Still holds them all; these four are part of the look, greyed out while
 Random start is on), then the sliders moved here from *Tuning*: floor contrast, tile size (0.3 to 25), sway and
 its period and floor turn period, and new sliders: floor scroll X and Y, and each pattern's own
 settings: *Radial sectors*; for rain *Ripple spacing*, *Drop life* and *Raindrops* (how many drops
-ripple at once, 1–48); for the ocean *Wind direction* and *Wave choppiness*; for julia *Julia shape*
-and *Julia detail*; *Carpet levels*; for clouds *Cloud octaves* and *Cloud roughness*; for polka
+ripple at once, 1–48); for the ocean *Wind direction* and *Wave choppiness*; for the fractal a *Fractal* drop-down
+(Julia set, Mandelbrot set, Burning Ship, Newton, Sierpinski triangle) and an *Infinite zoom* check box
+(both part of the look, saved as `bg_fractal` and `bg_zoom`), *Zoom speed*, *Julia shape* and *Fractal detail*
+(greyed where they do nothing: Zoom speed with the zoom off, Julia shape and Pattern flow for any fractal but
+the Julia set, Fractal detail for the triangle, which has no iterations); for every pattern but plain
+*Colour cycling* (0–60 cycles a minute; a random look now and then cycles slowly) and a *Sound
+colouring* drop-down (Off, Pulse, Beat, Pitch; saved as `bg_sound`, applied every run, greyed with no
+sound source); *Carpet levels*; for clouds *Cloud octaves* and *Cloud roughness*; for polka
 *Dot size*, *Dot spacing* and *Dot variability* (0 = identical dots on an even triangular lattice, up to 1 = sizes
 from none to twice the dot size and dots moved up to half the spacing), plus an *Invert half* check
 box (part of the look, saved as `bg_invert_half`) that swaps light and dark on one side of a line
@@ -872,7 +1061,8 @@ colour* to *Custom*, which both drop-downs also offer. The gradient is saved as
 
 **Tuning.** *Tuning…* opens a dialog of sliders: halo size swing (stepped like the main dialog's
 sliders, saved as a plain key), then numeric values: orbit period and bob, focus zoom and glide,
-smallest and largest solid size, idle and fastest spin, and exposure. Moving a slider sets that value for
+smallest and largest solid size, idle and fastest spin, exposure, and the bounce layout's period and
+response (see *Bounce layout*). Moving a slider sets that value for
 every run (random look or not); *×* or *Reset all* returns it to auto (the random look's or the
 default value). With Random start off, the floor keeps the defaults its *Background options*
 sliders show on auto: it scrolls or sways only as those sliders are set, and turns only as
@@ -960,7 +1150,8 @@ and fan noise.
 
 **Sound halo** (on by default). A second wireframe of every solid, 1.2x its size, follows the
 sound level of the default output device (the one selected in Windows sound settings, read through
-its WASAPI peak meter and followed when you switch devices): it grows to 1.3x the solid's radius
+its WASAPI peak meter and followed when you switch devices; *Inputs…* can choose another, or a
+microphone): it grows to 1.3x the solid's radius
 on loud passages and shrinks to 1.1x in silence (±10%, the default). **Halo size swing** can widen
 that to ±30% (0.9x, inside the solid, to 1.5x) or ±60% (0.6x to 1.8x); tags keep clear of the
 largest halo the swing allows. Its brightness follows the frequencies being
@@ -1006,7 +1197,7 @@ click or mouse movement. If the rest hasn't ended 3 seconds later the process is
 from the gradient (*Palette size*, always applied). Besides brightness and load, the solids can be
 coloured by their **spin** (speed and direction as seen from the camera) or by **sound**: each solid
 by the loudness of its own frequency band, the simplest solids the bass and the most complex the
-treble (this runs the output-device meter even with the halo off; a random look picks sound only
+treble (this runs the sound meter even with the halo off; a random look picks sound only
 when the sound halo is on). *Background colour* maps the floor and sky independently of the solids:
 by brightness through the solids' gradient, a gradient of its own, or uncoloured.
 
@@ -1065,18 +1256,25 @@ dialog first saves; the old file is kept, unchanged. A platomon from before this
 ```toml
 [screensaver]
 random = true              # true = random look each run; false = use the look below
-layout = "rings"           # rings | sphere | line | stack | orbit
+layout = "rings"           # rings | sphere | line | stack | orbit | solar | bounce
 ordering = "listed"        # listed | simple | complex | random
 orbit_center = "cpu"       # orbit layout's centre: cpu | ram | net | disk | size | spin
+bounce_mode = "centre"     # bounce layout's paths: centre | offset | both | wave | together
+                           # (wave / together: straight up and down in place)
 adaptive = true            # adaptive quality
 renderer = "cpu"           # cpu | gpu (Space heater, characters) | pixels (Space heater, discrete pixels)
-camera = "orbit"           # static | orbit | focus | tilt | resonance
+camera = "orbit"           # static | orbit | focus | tilt | resonance | pendulum | figure8 | swoop | ellipse
+camera_fov = 30.0          # vertical field of view, degrees (10-120)
+explode_radius = 0.75      # exploding solids: how far the faces fly, x the diameter (0-2)
 color = "inferno"          # off | inferno | viridis | ... (see --list gradients) | custom
 custom_gradient = "#0b1d3a:#2f6db5:#7ad3e8:#f4f1c9" # the Custom colour dialog's gradient, 2-8 colours
 color_by = "lum"           # lum | load | spin | sound
 bg_color = "auto"          # auto | off | match | custom | a gradient preset (background, by brightness)
 colors = 16              # 16 | 32 | 64 | 128 (palette size; always applies)
-bg_pattern = "checker"     # solid | checker | diamond | brick | triangles | hex | radial | quasicrystal | rain | ocean | julia | carpet | clouds | polka | voronoi
+bg_pattern = "checker"     # solid | checker | diamond | brick | triangles | hex | radial | quasicrystal | rain | ocean | fractal | carpet | clouds | polka | voronoi
+bg_fractal = "julia"       # julia | mandelbrot | burningship | newton | sierpinski (Background options)
+bg_zoom = "off"            # on | off: the fractal's infinite zoom (Background options)
+bg_sound = "off"           # off | pulse | beat | pitch: the floor's colours by the sound (Background options)
 bg_lum = 2               # 0..10 (Background options)
 bg_waves = 7             # quasicrystal waves (Background options)
 bg_wave_speed = 0.6      # pattern flow, 0 = still (Background options)
@@ -1106,7 +1304,7 @@ halo_color = "under"       # halo colour: under | solid | size | bass
 tags = true                # solid tags with leader lines
 tag_color = "complement"   # complement | theme | white | #RRGGBB (lifted to stay readable)
 tag_text = "auto"          # auto (line, or block letters 1x-3x under 10 px) | line | blocks | blocks2 | blocks3 | blocks4
-auto_distance = false      # dynamic camera distance (keep every solid in frame)
+auto_distance = false      # dynamic camera (follow the solids, keep every one in frame)
 far_ground = false         # extended floor distance
 floor_clearance = true     # minimum floor distance: solids float so their largest halo clears the floor
 dyn_lights = 0           # dynamic lights, 0..10
@@ -1115,7 +1313,7 @@ dyn_palette = "rainbow"    # light colours: white | match | a gradient preset
 dyn_style = "circle"       # light style: gradient | circle | invisible
 dyn_intensity = 1        # light intensity, 1..15 (times the standard radiance)
 dyn_react = false          # light reactivity: loudness sets the lights' brightness, pitch their colour
-solar_sun = false          # solar layout: a dynamic sun in the busiest solid, none in the centre (Layout dialog)
+solar_sun = false          # solar layout: a dynamic sun in the busiest solid, none in the centre (Dynamic lights dialog)
 tag_fixed = false          # beside/below/trailing tags: true = placed for the current size (fixed leader length)
 tag_place = "circle"       # circle | beside | corner | below | trailing
 tag_font_random = false    # true = a random block-letter font each run

@@ -154,6 +154,7 @@ pub fn segment(r: &Reading) -> String {
         MetricKind::Net => pair("NET".into(), "↓", "↑"),
         MetricKind::Nic => pair(format!("NIC {}", name()), "↓", "↑"),
         MetricKind::DiskDev => pair(format!("DEV {}", name()), "r", "w"),
+        k if k.is_sound() => format!("{} {}", sound_label(r), pct(r.pct)),
         _ => String::new(),
     }
 }
@@ -176,7 +177,24 @@ pub fn short_label(r: &Reading) -> String {
         MetricKind::Net => format!("NET {}", total()),
         MetricKind::Nic => format!("NIC {} {}", name(), total()),
         MetricKind::DiskDev => format!("DEV {} {}", name(), total()),
+        k if k.is_sound() => format!("{} {}", sound_label(r), pct(r.pct)),
         _ => String::new(),
+    }
+}
+
+/// A sound metric's label: `SND`, `SND B` (bass), `SND M`, `SND T`,
+/// `SND P` (pitch), then its own channel if it has one (`SND B L`).
+fn sound_label(r: &Reading) -> String {
+    let part = match r.kind {
+        MetricKind::SoundBass => " B",
+        MetricKind::SoundMid => " M",
+        MetricKind::SoundTreble => " T",
+        MetricKind::SoundPitch => " P",
+        _ => "",
+    };
+    match r.name.as_deref() {
+        Some(ch) => format!("SND{part} {ch}"),
+        None => format!("SND{part}"),
     }
 }
 

@@ -28,11 +28,11 @@ pub fn solids_sdf(scene: &Scene, p: Vec3A) -> (f32, u8) {
     let mut id = 0u8;
     for (i, s) in scene.solids.iter().enumerate() {
         let dc = p - s.center;
-        let ds = dc.length() - s.scale;
+        let ds = dc.length() - s.reach();
         if ds >= best {
             continue;
         }
-        let d = if ds > SPHERE_SWITCH * s.scale { ds } else { s.sdf_local(dc) };
+        let d = if ds > SPHERE_SWITCH * s.reach() { ds } else { s.sdf_local(dc) };
         if d < best {
             best = d;
             id = i as u8;
@@ -65,11 +65,11 @@ fn solids_sdf_masked(scene: &Scene, p: Vec3A, mask: u64) -> (f32, u8) {
             continue;
         }
         let dc = p - s.center;
-        let ds = dc.length() - s.scale;
+        let ds = dc.length() - s.reach();
         if ds >= best {
             continue;
         }
-        let d = if ds > SPHERE_SWITCH * s.scale { ds } else { s.sdf_local(dc) };
+        let d = if ds > SPHERE_SWITCH * s.reach() { ds } else { s.sdf_local(dc) };
         if d < best {
             best = d;
             id = i as u8;
@@ -91,7 +91,7 @@ fn candidates(scene: &Scene, ro: Vec3A, rd: Vec3A, t: f32, end: f32, allowed: u6
         if i < 64 && allowed & (1 << i) == 0 {
             continue;
         }
-        let r = s.scale + pad;
+        let r = s.reach() + pad;
         let oc = ro - s.center;
         let b = oc.dot(rd);
         let disc = b * b - (oc.length_squared() - r * r);
@@ -150,6 +150,9 @@ pub fn march_solids_in(
     if mask == u64::MAX {
         return march_range(scene, ro, rd, t, end, max_steps);
     }
+    if scene.solids.iter().take(LISTED).enumerate().any(|(i, s)| mask & (1 << i) != 0 && s.poly.burst() > 0.0) {
+        return march_listed(scene, ro, rd, t, end, max_steps, mask);
+    }
     for _ in 0..max_steps {
         let (d, id) = solids_sdf_masked(scene, ro + rd * t, mask);
         if d < (1e-3 * t).max(1e-4) {
@@ -163,8 +166,78 @@ pub fn march_solids_in(
     None
 }
 
-/// Plain sphere tracing over `t..end` against every solid.
-#[inline]
+/// Exploding solids (the first this many) a ray marches only the pieces of
+/// that it can hit.
+const LISTED: usize = 16;
+
+/// [`march_solids_in`] over `t..end` with exploding solids in `mask`: of
+/// each of those (the first [`LISTED`]) only the pieces whose balls the ray
+/// meets are measured (it can hit no others, so they never need to shorten
+/// a step; src/gpu/frame.wgsl: march_solids).
+#[inline(never)]
+fn march_listed(scene: &Scene, ro: Vec3A, rd: Vec3A, mut t: f32, end: f32, max_steps: u32, mut mask: u64) -> Option<Hit> {
+    let pad = 1e-3 * end.min(1e4) + 1e-3;
+    let mut pieces = [0u128; LISTED];
+    let mut listed = 0u64;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (i, s) in scene.solids.iter().enumerate() {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        if i < LISTED && s.poly.burst() > 0.0 {
+            let om = s.inv_rot * ((ro - s.center) * s.inv_scale);
+            let dm = s.inv_rot * rd;
+            listed |= 1 << i;
+            match s.poly.pieces_hit(om, dm, t * s.inv_scale, end * s.inv_scale, pad * s.inv_scale) {
+                Some((m, a, z)) => {
+                    pieces[i] = m;
+                    lo = lo.min(a * s.scale);
+                    hi = hi.max(z * s.scale);
+                }
+                None => mask &= !(1 << i),
+            }
+        } else {
+            // (its bounding sphere's stretch)
+            let r = s.reach() + pad;
+            let oc = ro - s.center;
+            let b = oc.dot(rd);
+            let q = (b * b - (oc.length_squared() - r * r)).max(0.0).sqrt();
+            lo = lo.min(-b - q);
+            hi = hi.max(-b + q);
+        }
+    }
+    if mask == 0 {
+        return None;
+    }
+    t = t.max(lo);
+    let end = end.min(hi);
+    let whole = mask & !listed;
+    for _ in 0..max_steps {
+        let p = ro + rd * t;
+        let (mut d, mut id) = if whole != 0 { solids_sdf_masked(scene, p, whole) } else { (f32::INFINITY, 0) };
+        let mut m = mask & listed;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let s = &scene.solids[i];
+            let pm = s.inv_rot * ((p - s.center) * s.inv_scale);
+            let e = s.poly.eval_pieces(pm, pieces[i], d * s.inv_scale) * s.scale;
+            if e < d {
+                (d, id) = (e, i as u8);
+            }
+        }
+        if d < (1e-3 * t).max(1e-4) {
+            return Some(Hit { t, id });
+        }
+        t += d;
+        if t > end {
+            return None;
+        }
+    }
+    None
+}
+
+/// Plain sphere tracing over `t..end` against every solid.#[inline]
 fn march_range(scene: &Scene, ro: Vec3A, rd: Vec3A, mut t: f32, end: f32, max_steps: u32) -> Option<Hit> {
     for _ in 0..max_steps {
         let (d, id) = solids_sdf(scene, ro + rd * t);
@@ -283,6 +356,46 @@ mod tests {
             let n = normal(&s, h.id, p);
             assert!((n.length() - 1.0).abs() < 1e-4);
             assert!(n.z > 0.0, "top-facing normal for solid {i}: {n:?}");
+        }
+    }
+
+    #[test]
+    fn exploding_solids_march_only_the_pieces_a_ray_can_hit() {
+        for (burst, curve, trunc) in [(0.8, 0.0, 0.0), (3.0, 4.0, 0.0), (1.5, -5.0, 0.4), (0.05, 2.0, 0.7)] {
+            let mut s = Scene::demo(&AnimParams::default());
+            for inst in &mut s.solids {
+                inst.poly.set_curvature(curve);
+                inst.poly.set_truncation(trunc);
+                inst.poly.set_burst(burst);
+            }
+            s.refresh_transforms();
+            let (mut hits, mut agree, mut rays) = (0, 0, 0);
+            let eye = s.camera.pos;
+            for inst in &s.solids {
+                for i in 0..400 {
+                    let f = i as f32;
+                    let aim = inst.center + Vec3A::new((f * 0.37).sin(), (f * 0.71).cos(), (f * 0.13).sin()) * inst.reach() * 1.1;
+                    let rd = (aim - eye).normalize();
+                    let (t0, t1) = (0.0, 80.0);
+                    let listed = march_solids(&s, eye, rd, t0, t1, 256);
+                    let (s0, s1) = slab(eye.z, rd.z, 0.0, s.slab_top);
+                    let full = march_range(&s, eye, rd, t0.max(s0), t1.min(s1), 256);
+                    rays += 1;
+                    hits += full.is_some() as usize;
+                    // (the same solid, as near; a grazing ray now and then
+                    // ends a step either side of an edge)
+                    if match (listed, full) {
+                        (Some(a), Some(b)) => a.id == b.id && (a.t - b.t).abs() < 1e-2 * b.t.max(1.0),
+                        (None, None) => true,
+                        _ => false,
+                    } {
+                        agree += 1;
+                    }
+                }
+            }
+            let what = format!("burst {burst}, curvature {curve}, truncation {trunc}");
+            assert!(hits > rays / 10, "{what}: {hits} of {rays} rays hit");
+            assert!(agree as f32 >= 0.995 * rays as f32, "{what}: {agree} of {rays} agree");
         }
     }
 }

@@ -18,7 +18,9 @@
 
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
+use crate::audio::{SoundChannel, SoundDevice, SoundSource};
 use crate::drive::INPUTS;
+use crate::metrics::{MetricKind, MetricSpec};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
@@ -375,10 +377,19 @@ const RAMP_PRESETS: [(&str, &str); 3] =
 /// The Metrics button and dialog: row `k`'s check box and shape, input
 /// `k * 4 + d`'s drop-down and delta box, the delta period, Defaults.
 const ID_METRICS: i32 = 1210;
+/// The Inputs button, and the Dynamic lights button (in the Performance &
+/// Features group).
+const ID_INPUTS: i32 = 1213;
+const ID_LIGHTS: i32 = 1214;
+/// The Inputs dialog's sound source: its label and drop-down.
+const ID_SOUND_LABEL: i32 = 2720;
+const ID_SOUND_SOURCE: i32 = 2721;
 /// The Background options button (in the Appearance group).
 const ID_BG_OPTIONS: i32 = 1211;
 /// The Custom colour button and its dialog's controls.
 const ID_CUSTOM_COLOR: i32 = 1212;
+/// The Halo options button (in the Appearance group, between those two).
+const ID_HALO: i32 = 1215;
 const ID_CC_COUNT: i32 = 3000;
 const ID_CC_SWATCH: i32 = 3010;
 const ID_CC_HEX: i32 = 3020;
@@ -408,10 +419,19 @@ const ID_MET_TRUNC: i32 = 3360;
 const ID_MET_TRUNC_VAL: i32 = 3380;
 /// Row `k`'s ± box: its truncation input is inverted.
 const ID_MET_TRUNC_INV: i32 = 3400;
+/// Row `k`'s explode box: the solid explodes over the top of its size range.
+const ID_MET_EXPLODE: i32 = 3420;
 /// Inputs per row of the Metrics dialog (ids `ID_MET_IN + k * INS + d`).
 const INS: i32 = INPUTS as i32;
 const CBN_SELCHANGE: usize = 1;
+const CBN_SETFOCUS: usize = 3;
+const CBN_DROPDOWN: usize = 7;
 const CB_SETDROPPEDWIDTH: u32 = 0x0160;
+const CB_GETCOUNT: u32 = 0x0146;
+const CB_RESETCONTENT: u32 = 0x014B;
+const CB_GETITEMDATA: u32 = 0x0150;
+const CB_SETITEMDATA: u32 = 0x0151;
+const WM_SETREDRAW: u32 = 0x000B;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EN_CHANGE: usize = 0x0300;
@@ -515,7 +535,7 @@ fn main_tips() -> Vec<(i32, String)> {
     for (id, key) in [(ID_SHIFT, "shift"), (ID_SHIFT_MIN, "shift_min_frames"), (ID_SHIFT_MAX, "shift_max_frames"), (ID_RADIUS, "shift_radius"), (ID_RADIUS_VALUE, "shift_radius")] {
         v.push((id, help(key).into()));
     }
-    let buttons: [(i32, &str); 11] = [
+    let buttons: [(i32, &str); 13] = [
         (
             ID_SAVE_CONF,
             "Save the settings in the box above (as you may have edited them) to the log as a new entry. The dialog's own settings are not changed.",
@@ -528,6 +548,8 @@ fn main_tips() -> Vec<(i32, String)> {
         (ID_FULLSCREEN, "Preview full screen at full resolution instead; the mouse is ignored, press any key to close it."),
         (ID_APPLY, "Save the settings and log them without closing the dialog."),
         (ID_TUNING, "Sliders for numeric values (orbit period, floor tile size, spin speeds...) that apply every run."),
+        (ID_LIGHTS, help("lights")),
+        (ID_INPUTS, help("inputs")),
         (ID_LAYOUT, "Layout settings that apply every run: the order the solids take their places in (by complexity, either way, or random), their spacing, and the Orbit layout's centre solid, velocity, inclination, eccentricity and variation."),
         (ID_RENDERING, "Rendering settings: samples per cell, light bounces, march steps, render distance and adaptive quality."),
         (ID_LOAD, "Put the settings in the box above (the picked log entry's, as you may have edited them) into the dialog. Nothing is saved until OK."),
@@ -539,6 +561,7 @@ fn main_tips() -> Vec<(i32, String)> {
     v.push((ID_METRICS, help("metrics").to_string()));
     v.push((ID_BG_OPTIONS, help("bg_options").to_string()));
     v.push((ID_CUSTOM_COLOR, help("custom_color").to_string()));
+    v.push((ID_HALO, help("halo_options").to_string()));
     for k in 0..LOG_ROWS_MAX as i32 {
         v.push((ID_ROW + k, "A logged configuration: click to show its settings and launch arguments below.".into()));
         v.push((
@@ -571,6 +594,11 @@ fn panel_tips(p: Panel) -> Vec<(i32, String)> {
     if p == Panel::Rendering {
         for id in [ID_RAMP_LABEL, ID_RAMP_SUMMARY, ID_RAMP_BUTTON] {
             v.push((id, help("custom_ramp").to_string()));
+        }
+    }
+    if p == Panel::Inputs {
+        for id in [ID_SOUND_LABEL, ID_SOUND_SOURCE] {
+            v.push((id, help("sound_source").to_string()));
         }
     }
     v.push((IDOK, "Keep these values (saved with OK in the main dialog).".to_string()));
@@ -704,20 +732,25 @@ fn panel_tunables(p: Panel) -> Vec<&'static Tunable> {
 /// The floor pattern Background options is showing settings for (`None`:
 /// a random look, so every pattern's).
 fn shown_pattern() -> Option<Pattern> {
-    UI.with(|u| u.borrow().bg_pattern)
+    UI.with(|u| u.borrow().modes.pattern)
 }
 
-/// The drop-downs and check boxes dialog `p` shows: Background options
-/// only those of the floor pattern chosen in the main dialog.
+/// Whether dialog `p` shows setting `key`: only those that do something with
+/// the main dialog's modes (Background options the floor pattern's, Layout
+/// the layout's, Tuning the camera's and the layout's...).
+fn panel_shows(p: Panel, key: &str) -> bool {
+    let m = UI.with(|u| u.borrow().modes);
+    if p == Panel::Background { screensaver::bg_applies(key, m.pattern) } else { screensaver::applies(key, &m) }
+}
+
+/// The drop-downs and check boxes dialog `p` shows (see [`shown`]).
 fn shown_choices(p: Panel) -> Vec<Choice> {
-    let pat = shown_pattern();
-    panel_choices(p).into_iter().filter(|c| p != Panel::Background || screensaver::bg_applies(c.key, pat)).collect()
+    panel_choices(p).into_iter().filter(|c| panel_shows(p, c.key)).collect()
 }
 
-/// The sliders dialog `p` shows (see [`shown_choices`]).
+/// The sliders dialog `p` shows (see [`shown`]).
 fn shown_tunables(p: Panel) -> Vec<&'static Tunable> {
-    let pat = shown_pattern();
-    panel_tunables(p).into_iter().filter(|t| p != Panel::Background || screensaver::bg_applies(t.key, pat)).collect()
+    panel_tunables(p).into_iter().filter(|t| panel_shows(p, t.key)).collect()
 }
 
 fn panel_title(p: Panel) -> &'static str {
@@ -726,6 +759,9 @@ fn panel_title(p: Panel) -> &'static str {
         Panel::Layout => "Layout",
         Panel::Rendering => "Rendering",
         Panel::Background => "Background options",
+        Panel::Lights => "Dynamic lights",
+        Panel::Inputs => "Inputs",
+        Panel::Halo => "Halo options",
     }
 }
 
@@ -736,10 +772,13 @@ fn panel_button(p: Panel) -> (i32, &'static str) {
         Panel::Layout => (ID_LAYOUT, "&Layout..."),
         Panel::Rendering => (ID_RENDERING, "&Rendering..."),
         Panel::Background => (ID_BG_OPTIONS, "&Background options..."),
+        Panel::Lights => (ID_LIGHTS, "&Dynamic lights..."),
+        Panel::Inputs => (ID_INPUTS, "&Inputs..."),
+        Panel::Halo => (ID_HALO, "&Halo options..."),
     }
 }
 
-const PANELS: [Panel; 4] = [Panel::Tuning, Panel::Layout, Panel::Rendering, Panel::Background];
+const PANELS: [Panel; 7] = [Panel::Tuning, Panel::Layout, Panel::Rendering, Panel::Background, Panel::Lights, Panel::Inputs, Panel::Halo];
 
 /// Every secondary dialog's choice keys (kept in [`Ui::panel_values`]).
 fn panel_keys() -> Vec<&'static str> {
@@ -750,6 +789,8 @@ fn panel_keys() -> Vec<&'static str> {
     keys.extend(screensaver::SOLID_KEYS);
     keys.push(screensaver::DELTA_PERIOD_KEY);
     keys.push(screensaver::SPLIT_CPU_KEY);
+    // the Inputs dialog's sound source
+    keys.push(screensaver::SOUND_SOURCE_KEY);
     // the Custom colour dialog's gradient
     keys.push(screensaver::CUSTOM_GRADIENT_KEY);
     keys
@@ -779,9 +820,9 @@ const DLG_W: i16 = LOG_X + LOG_W + 8;
 /// box being on greys out the row).
 const INLINE_TOGGLES: [(&str, &str, bool); 2] = [("budget", "overdrive", true), ("density", "density_manual", false)];
 
-/// Buttons drawn between a drop-down's label and the drop-down: (row's
-/// setting, button id, text).
-const INLINE_BUTTONS: [(&str, i32, &str); 1] = [("fps_cap", ID_RENDERING, "&Rendering...")];
+/// Buttons drawn on a drop-down's row: (row's setting, button id, text,
+/// whether it goes after the drop-down rather than between its label and it).
+const INLINE_BUTTONS: [(&str, i32, &str, bool); 2] = [("fps_cap", ID_RENDERING, "&Rendering...", false), ("layout", ID_LAYOUT, "&Layout...", true)];
 
 /// Top of the right column (the configuration log), dialog units.
 const LOG_TOP: i16 = 6;
@@ -841,10 +882,14 @@ fn group(
                 t.slider(TBS_AUTOTICKS, (120, yy - 1, 132, 14), id);
                 t.item(SS_NOTIFY, (254, yy + 2, 40, 10), (ID_VALUE + i as i32) as u16, STATIC, "");
             }
-            _ => match INLINE_BUTTONS.iter().find(|(row, _, _)| *row == c.key) {
-                Some(&(_, bid, text)) => {
+            _ => match INLINE_BUTTONS.iter().find(|(row, _, _, _)| *row == c.key) {
+                Some(&(_, bid, text, false)) => {
                     t.item(BS_PUSHBUTTON | WS_TABSTOP, (120, yy, 56, 13), bid as u16, BUTTON, text);
                     t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (180, yy, 110, 160), id as u16, COMBOBOX, "");
+                }
+                Some(&(_, bid, text, true)) => {
+                    t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (120, yy, 110, 160), id as u16, COMBOBOX, "");
+                    t.item(BS_PUSHBUTTON | WS_TABSTOP, (234, yy, 56, 13), bid as u16, BUTTON, text);
                 }
                 None => t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (120, yy, 170, 160), id as u16, COMBOBOX, ""),
             },
@@ -897,11 +942,11 @@ fn build_template_counted() -> (Vec<u32>, usize) {
     let mut t = Template::new("platomon screensaver settings", DLG_W, 100);
     // Randomize, and a button that rolls a look now, close the Appearance group's check boxes.
     let randomize: ExtraToggle = (ID_RANDOM, "Rando&m start", 58, Some((ID_REROLL, REROLL_TEXT)));
-    let bg = panel_button(Panel::Background);
-    let row = [(bg.0, 160, bg.1), (ID_CUSTOM_COLOR, 112, "&Custom colour...")];
+    let (bg, halo, lights) = (panel_button(Panel::Background), panel_button(Panel::Halo), panel_button(Panel::Lights));
+    let row = [(bg.0, 112, bg.1), (halo.0, 72, halo.1), (ID_CUSTOM_COLOR, 84, "&Custom colour...")];
     let (_, y) = group(&mut t, "Appearance", LOG_TOP, &looks, &[randomize], &row, 0);
     // the burn-in shift is nested at the bottom of Performance & Features
-    let (gy, left_bottom) = group(&mut t, "Performance && Features", y + 4, &always, &[], &[], BURN_IN_TAIL);
+    let (gy, left_bottom) = group(&mut t, "Performance && Features", y + 4, &always, &[], &[(lights.0, 160, lights.1)], BURN_IN_TAIL);
     let gh = BURN_IN_H;
     t.item(BS_GROUPBOX, (12, gy, LEFT_W - 18, gh), ID_STATIC, BUTTON, "OLED burn-in protection");
     t.item(
@@ -949,7 +994,7 @@ fn build_template_counted() -> (Vec<u32>, usize) {
     t.item(0, (10, bottom, DLG_W - 200, 10), ID_STATUS as u16, STATIC, "Saved to %APPDATA%\\platomon\\config.toml.");
     let by = bottom + 15;
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (10, by, 66, 14), ID_TUNING as u16, BUTTON, "&Tuning...");
-    t.item(BS_PUSHBUTTON | WS_TABSTOP, (80, by, 62, 14), ID_LAYOUT as u16, BUTTON, "&Layout...");
+    t.item(BS_PUSHBUTTON | WS_TABSTOP, (80, by, 62, 14), ID_INPUTS as u16, BUTTON, "&Inputs...");
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (146, by, 54, 14), ID_METRICS as u16, BUTTON, METRICS_TEXT);
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (204, by, 44, 14), ID_PREVIEW as u16, BUTTON, "&Preview");
     t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (252, by + 2, 54, 10), ID_FULLSCREEN as u16, BUTTON, "&Fullscreen");
@@ -972,6 +1017,9 @@ const REROLL_TEXT: &str = "Randomi&ze";
 
 /// Secondary dialog `p`: its drop-downs and check boxes, then its sliders.
 fn panel_template(p: Panel) -> (Vec<u32>, usize) {
+    if p == Panel::Inputs {
+        return inputs_template();
+    }
     let (choices, tunables) = (shown_choices(p), shown_tunables(p));
     // Rendering has one more row: the custom character ramp's button
     let ramp_row = p == Panel::Rendering;
@@ -984,7 +1032,10 @@ fn panel_template(p: Panel) -> (Vec<u32>, usize) {
     let mut t = Template::new(&title, 300, cy);
     let intro = match p {
         Panel::Tuning => "Move a slider to set that value for every run; auto keeps the random look's or the default value.",
-        Panel::Layout => "How the solids are placed, every run (the layout itself is in the Appearance group); the orbit settings apply to the Orbit layout. Auto keeps the default.",
+        Panel::Lights => "Small coloured lights moving among the solids, every run. Light reactivity follows the sound chosen in the Inputs dialog.",
+        Panel::Inputs => "",
+        Panel::Halo => "How the sound halo looks, every run (switch it on with Sound halo in the Appearance group).",
+        Panel::Layout => "How the solids are placed, every run (the layout itself is in the Appearance group): only the chosen layout's settings are shown, every layout's with Random start on. Auto keeps the default.",
         Panel::Rendering => "How the picture is traced, every run; auto keeps the screensaver's own cheap settings (1 sample, 1 bounce).",
         Panel::Background => match shown_pattern() {
             Some(pat) => match pat {
@@ -1032,6 +1083,118 @@ fn panel_template(p: Panel) -> (Vec<u32>, usize) {
     (t.finish(), n)
 }
 
+/// The Inputs dialog's left sound column holds this many settings (the
+/// channel, sensitivity, response and gate); the band and channel gains
+/// are on the right.
+const INPUTS_LEFT_ROWS: usize = 4;
+
+/// The Inputs dialog: a check box per metric, in three columns, and below
+/// them what the sound features listen to and how they hear it, in two.
+fn inputs_template() -> (Vec<u32>, usize) {
+    let choices = shown_choices(Panel::Inputs);
+    let switches = choices.iter().filter(|c| kind(c) == Kind::Toggle).count();
+    let settings = choices.len() - switches;
+    let rows = switches.div_ceil(3) as i16;
+    let set_rows = INPUTS_LEFT_ROWS.max(settings.saturating_sub(INPUTS_LEFT_ROWS)) as i16;
+    let (w, met_y, met_h) = (420i16, 30, 18 + rows * 12);
+    let sound_y = met_y + met_h + 6;
+    let sound_h = 12 + 18 + set_rows * 15 + 26;
+    let cy = sound_y + sound_h + 28;
+    let mut t = Template::new(panel_title(Panel::Inputs), w, cy);
+    t.item(
+        0,
+        (10, 6, w - 20, 20),
+        ID_STATIC,
+        STATIC,
+        "What the screensaver takes in. A metric unticked here is left out of every solid, whatever the Metrics dialog has it drive.",
+    );
+    t.item(BS_GROUPBOX, (6, met_y, w - 12, met_h), ID_STATIC, BUTTON, "Metrics");
+    t.item(BS_GROUPBOX, (6, sound_y, w - 12, sound_h), ID_STATIC, BUTTON, "Sound");
+    let sy = sound_y + 12;
+    t.item(SS_NOTIFY, (14, sy + 2, 60, 10), ID_SOUND_LABEL as u16, STATIC, "Listen to:");
+    t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (76, sy, w - 90, 160), ID_SOUND_SOURCE as u16, COMBOBOX, "");
+    // (the toggles: the first column down, then the next; the settings:
+    // the left column, then the right)
+    let (mut n, mut m) = (0, 0);
+    for (k, c) in choices.iter().enumerate() {
+        let id = (ID_PANEL_CHOICE + k as i32) as u16;
+        let k = k as i32;
+        if kind(c) == Kind::Toggle {
+            let (col, row) = (n / rows, n % rows);
+            t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (14 + col * 134, met_y + 13 + row * 12, 128, 10), id, BUTTON, c.label);
+            n += 1;
+            continue;
+        }
+        let (x, row) = if m < INPUTS_LEFT_ROWS { (14, m) } else { (216, m - INPUTS_LEFT_ROWS) };
+        let y = sy + 20 + row as i16 * 15;
+        m += 1;
+        t.item(SS_NOTIFY, (x, y + 2, 60, 10), (ID_PANEL_LABEL + k) as u16, STATIC, &format!("{}:", c.label));
+        match kind(c) {
+            Kind::Slider => {
+                t.slider(TBS_AUTOTICKS, (x + 60, y, 96, 13), ID_PANEL_CHOICE + k);
+                t.item(SS_NOTIFY, (x + 158, y + 2, 34, 10), (ID_PANEL_VALUE + k) as u16, STATIC, "");
+            }
+            _ => t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (x + 62, y, 128, 160), id, COMBOBOX, ""),
+        }
+    }
+    t.item(
+        0,
+        (14, sy + 22 + set_rows * 15, w - 28, 20),
+        ID_STATIC,
+        STATIC,
+        "Followed by the Sound halo (Appearance), the Sound colour source, Light reactivity (Dynamic lights) and the sound metrics. \
+         A microphone is only listened to while one of them is on and the screensaver or a preview runs.",
+    );
+    let by = cy - 20;
+    t.item(BS_PUSHBUTTON | WS_TABSTOP, (10, by, 60, 14), ID_TUNE_RESET_ALL as u16, BUTTON, "&Reset all");
+    t.item(BS_DEFPUSHBUTTON | WS_TABSTOP, (w - 124, by, 55, 14), IDOK as u16, BUTTON, "OK");
+    t.item(BS_PUSHBUTTON | WS_TABSTOP, (w - 64, by, 55, 14), IDCANCEL as u16, BUTTON, "Cancel");
+    let n = t.count();
+    (t.finish(), n)
+}
+
+/// The sound source drop-down: each option's setting and text, with `now`
+/// (the one set) among them even when its device is gone.
+fn sound_options(devices: Vec<SoundDevice>, now: &SoundSource) -> Vec<(SoundSource, String)> {
+    let mut v = vec![
+        (SoundSource::Output, "What is playing (default output)".to_string()),
+        (SoundSource::Input, "Default microphone or line in".to_string()),
+        (SoundSource::Off, "Off".to_string()),
+    ];
+    v.extend(devices.into_iter().map(|d| {
+        let what = if d.source.is_input() { "Input" } else { "Playing on" };
+        (d.source, format!("{what}: {}", d.name))
+    }));
+    if !v.iter().any(|(s, _)| s == now) {
+        let what = if now.is_input() { "Input" } else { "Playing on" };
+        v.push((now.clone(), format!("{what}: a device that isn't connected")));
+    }
+    v
+}
+
+/// The sound source in the open dialog's working copy.
+fn sound_edit() -> SoundSource {
+    UI.with(|u| {
+        let u = u.borrow();
+        let v = u.panel_edit.iter().find(|(k, _)| *k == screensaver::SOUND_SOURCE_KEY);
+        v.and_then(|(_, v)| SoundSource::parse(v)).unwrap_or_default()
+    })
+}
+
+fn set_sound_edit(s: &SoundSource) {
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.panel_edit.retain(|(k, _)| *k != screensaver::SOUND_SOURCE_KEY);
+        u.panel_edit.push((screensaver::SOUND_SOURCE_KEY, s.id()));
+    });
+}
+
+/// Whether the settings `values` have metric `kind` switched off.
+fn switched_off(values: &[(&'static str, String)], kind: MetricKind) -> bool {
+    let kind = kind.family();
+    screensaver::METRIC_SWITCHES.iter().any(|(key, k, _)| *k == kind && values.iter().any(|(vk, v)| vk == key && v == "off"))
+}
+
 // ------------------------------------------------------------------ dialog state
 
 /// What the dialogs hold that is not in a control.
@@ -1048,6 +1211,8 @@ struct Ui {
     panel_edit: Vec<(&'static str, String)>,
     /// The secondary dialog open now.
     panel: Option<Panel>,
+    /// The Inputs dialog's sound sources, as its drop-down lists them.
+    sound_opts: Vec<SoundSource>,
     log: Vec<LogEntry>,
     prefs: Prefs,
     /// Entry id per log row.
@@ -1059,14 +1224,17 @@ struct Ui {
     preview: Option<Preview>,
     /// The Metrics dialog's metric drop-downs: each option's metric key.
     metric_opts: Vec<String>,
+    /// And as each option reads.
+    metric_texts: Vec<String>,
     /// The Metrics dialog's edits while it is open (shown live in a
     /// preview; kept only with OK).
     metrics_edit: Option<MetricsEdit>,
     /// The main dialog (secondary dialogs send their edits to its preview).
     main: HWND,
-    /// Background options: the floor pattern chosen when it opened (`None`
-    /// with Random start on).
-    bg_pattern: Option<Pattern>,
+    /// The main dialog's floor pattern, layout and camera when a secondary
+    /// dialog opened (`None` with Random start on): it shows only their
+    /// settings.
+    modes: screensaver::Modes,
 }
 
 /// A running preview.
@@ -1300,12 +1468,15 @@ fn tuning_label(h: HWND) {
                 .filter(|c| u.panel_values.iter().find(|(k, _)| *k == c.key).map(|(_, v)| v) != defaults.iter().find(|(k, _)| *k == c.key).map(|(_, v)| v))
                 .count();
             let ramp = p == Panel::Rendering && u.panel_values.iter().any(|(k, v)| *k == "custom_ramp" && v == "on");
-            sliders + choices + ramp as usize
+            let sound = p == Panel::Inputs
+                && u.panel_values.iter().any(|(k, v)| *k == screensaver::SOUND_SOURCE_KEY && *v != SoundSource::default().id());
+            sliders + choices + ramp as usize + sound as usize
         });
         let (id, base) = panel_button(p);
         let text = match (n, p) {
             (0, _) => base.to_string(),
-            (_, Panel::Rendering) => format!("&Rendering ({n})"),
+            // (the narrow buttons)
+            (_, Panel::Rendering | Panel::Layout | Panel::Inputs | Panel::Background | Panel::Halo) => format!("{} ({n})", base.trim_end_matches('.')),
             _ => format!("{base} ({n} set)"),
         };
         // SAFETY: control id from our template.
@@ -1338,8 +1509,9 @@ unsafe fn reroll(h: HWND) {
     // and every slider of the Tuning dialog (its look settings too)
     UI.with(|u| {
         let mut u = u.borrow_mut();
-        for p in [Panel::Tuning, Panel::Background] {
-            for c in panel_choices(p).iter().filter(|c| !c.options.is_empty()) {
+        for p in [Panel::Tuning, Panel::Background, Panel::Lights, Panel::Halo] {
+            // (of the dynamic lights, their colours)
+            for c in panel_choices(p).iter().filter(|c| p != Panel::Lights || c.key == "dyn_palette").filter(|c| !c.options.is_empty()) {
                 let (v, _) = &c.options[rng.usize(0..c.options.len())];
                 u.panel_values.retain(|(k, _)| *k != c.key);
                 u.panel_values.push((c.key, v.clone()));
@@ -1365,16 +1537,23 @@ unsafe fn open_panel(h: HWND, p: Panel) {
         // SAFETY: control id from our template.
         u.random_look = unsafe { IsDlgButtonChecked(h, ID_RANDOM) } == 1;
     });
-    // Background options shows the chosen floor pattern's settings only
-    let pattern = (!UI.with(|u| u.borrow().random_look))
-        .then(|| {
-            let i = general_choices().iter().position(|c| c.key == "bg_pattern")?;
-            let c = &general_choices()[i];
-            // SAFETY: control id from our template.
-            unsafe { get_choice(h, ID_COMBO + i as i32, c) }.parse::<Pattern>().ok()
-        })
-        .flatten();
-    UI.with(|u| u.borrow_mut().bg_pattern = pattern);
+    // the dialog shows only the chosen floor pattern's, layout's and
+    // camera's settings (with a random look, every one's)
+    let chosen = |key: &str| -> Option<String> {
+        if UI.with(|u| u.borrow().random_look) {
+            return None;
+        }
+        let general = general_choices();
+        let i = general.iter().position(|c| c.key == key)?;
+        // SAFETY: control id from our template.
+        Some(unsafe { get_choice(h, ID_COMBO + i as i32, &general[i]) })
+    };
+    let modes = screensaver::Modes {
+        pattern: chosen("bg_pattern").and_then(|v| v.parse().ok()),
+        layout: chosen("layout").and_then(|v| v.parse().ok()),
+        camera: chosen("camera").and_then(|v| v.parse().ok()),
+    };
+    UI.with(|u| u.borrow_mut().modes = modes);
     let (tpl, _) = panel_template(p);
     // SAFETY: a valid DWORD-aligned template; the procedure matches DLGPROC.
     let ok = unsafe { DialogBoxIndirectParamW(GetModuleHandleW(std::ptr::null()), tpl.as_ptr() as *const u16, h, Some(tuning_dialog), 0) } == 1;
@@ -1728,6 +1907,14 @@ pub unsafe extern "system" fn ScreenSaverConfigureDialog(h: HWND, msg: u32, w: u
                         open_panel(h, Panel::Layout);
                         1
                     }
+                    ID_LIGHTS if code == BN_CLICKED => {
+                        open_panel(h, Panel::Lights);
+                        1
+                    }
+                    ID_INPUTS if code == BN_CLICKED => {
+                        open_panel(h, Panel::Inputs);
+                        1
+                    }
                     ID_RENDERING if code == BN_CLICKED => {
                         open_panel(h, Panel::Rendering);
                         1
@@ -1738,6 +1925,10 @@ pub unsafe extern "system" fn ScreenSaverConfigureDialog(h: HWND, msg: u32, w: u
                     }
                     ID_BG_OPTIONS if code == BN_CLICKED => {
                         open_panel(h, Panel::Background);
+                        1
+                    }
+                    ID_HALO if code == BN_CLICKED => {
+                        open_panel(h, Panel::Halo);
                         1
                     }
                     ID_METRICS if code == BN_CLICKED => {
@@ -1888,6 +2079,39 @@ unsafe fn panel_fill(h: HWND, p: Panel) {
         // SAFETY: control ids from the panel template.
         unsafe { set_choice(h, ID_PANEL_CHOICE + k as i32, ID_PANEL_VALUE + k as i32, c, &v) };
     }
+    if p == Panel::Inputs {
+        let now = sound_edit();
+        let i = UI.with(|u| u.borrow().sound_opts.iter().position(|s| *s == now)).unwrap_or(0);
+        // SAFETY: a control id from the Inputs template.
+        unsafe { SendDlgItemMessageW(h, ID_SOUND_SOURCE, CB_SETCURSEL, i, 0) };
+    }
+}
+
+/// Grey out the open dialog `h` (showing `p`)'s settings that do nothing
+/// with the rest of it as set ([`screensaver::idle_in_dialog`]), and bring
+/// back the others (look settings stay greyed while Random start is on).
+unsafe fn enable_panel(h: HWND, p: Panel) {
+    let values = UI.with(|u| u.borrow().panel_edit.clone());
+    let random_look = UI.with(|u| u.borrow().random_look);
+    // (and the main dialog's floor pattern, which the Background options' depend on)
+    let pattern = UI.with(|u| u.borrow().modes.pattern).map(|p| p.id().to_string()).unwrap_or_default();
+    let value = |key: &str| match key {
+        "bg_pattern" => pattern.clone(),
+        _ => values.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap_or_default(),
+    };
+    // SAFETY (both loops): control ids from the panel template; a missing one is 0 and ignored.
+    for (k, c) in shown_choices(p).iter().enumerate() {
+        let on = !(c.look && random_look) && !screensaver::idle_in_dialog(c.key, value);
+        for id in [ID_PANEL_CHOICE, ID_PANEL_LABEL, ID_PANEL_VALUE] {
+            unsafe { EnableWindow(GetDlgItem(h, id + k as i32), on as i32) };
+        }
+    }
+    for (k, t) in shown_tunables(p).iter().enumerate() {
+        let on = !screensaver::idle_in_dialog(t.key, value);
+        for id in [ID_TUNE, ID_TUNE_LABEL, ID_TUNE_VALUE, ID_TUNE_RESET] {
+            unsafe { EnableWindow(GetDlgItem(h, id + k as i32), on as i32) };
+        }
+    }
 }
 
 /// The open dialog's choices into its working copy.
@@ -1900,6 +2124,14 @@ unsafe fn panel_take(h: HWND, p: Panel) {
             u.panel_edit.retain(|(key, _)| *key != c.key);
             u.panel_edit.push((c.key, v));
         });
+    }
+    if p == Panel::Inputs {
+        // SAFETY: a control id from the Inputs template.
+        let i = unsafe { SendDlgItemMessageW(h, ID_SOUND_SOURCE, CB_GETCURSEL, 0, 0) };
+        let s = UI.with(|u| u.borrow().sound_opts.get(usize::try_from(i).unwrap_or(0)).cloned());
+        if let Some(s) = s {
+            set_sound_edit(&s);
+        }
     }
 }
 
@@ -2055,7 +2287,7 @@ unsafe extern "system" fn ramp_dialog(h: HWND, msg: u32, w: usize, _l: isize) ->
     }
 }
 
-/// The secondary dialogs' procedure (Tuning, Layout, Rendering): drop-downs
+/// The secondary dialogs' procedure (Tuning, Layout, Rendering...): drop-downs
 /// and check boxes, then sliders over the dialog's [`TUNABLES`].
 ///
 /// # Safety
@@ -2087,6 +2319,13 @@ unsafe extern "system" fn tuning_dialog(h: HWND, msg: u32, w: usize, l: isize) -
                         EnableWindow(GetDlgItem(h, ID_PANEL_VALUE + k as i32), 0);
                     }
                 }
+                if p == Panel::Inputs {
+                    let opts = sound_options(crate::audio::sound_devices(), &sound_edit());
+                    for (_, text) in &opts {
+                        SendDlgItemMessageW(h, ID_SOUND_SOURCE, CB_ADDSTRING, 0, wide(text).as_ptr() as isize);
+                    }
+                    UI.with(|u| u.borrow_mut().sound_opts = opts.into_iter().map(|o| o.0).collect());
+                }
                 panel_fill(h, p);
                 for (k, t) in shown_tunables(p).iter().enumerate() {
                     SendDlgItemMessageW(h, ID_TUNE + k as i32, TBM_SETRANGE, 1, (t.steps() as isize) << 16);
@@ -2095,6 +2334,7 @@ unsafe extern "system" fn tuning_dialog(h: HWND, msg: u32, w: usize, l: isize) -
                 if p == Panel::Rendering {
                     ramp_summary(h);
                 }
+                enable_panel(h, p);
                 add_tips(h, &panel_tips(p));
                 1
             }
@@ -2147,6 +2387,11 @@ unsafe fn tuning_command(h: HWND, id: i32, p: Panel, list: &[&'static Tunable]) 
         match id {
             IDOK => {
                 panel_take(h, p);
+                let values = UI.with(|u| u.borrow().panel_edit.clone());
+                if p == Panel::Inputs && MetricKind::ALL.into_iter().all(|k| switched_off(&values, k)) {
+                    MessageBoxW(h, wide("Leave at least one metric ticked.").as_ptr(), wide("platomon").as_ptr(), MB_ICONWARNING);
+                    return 1;
+                }
                 EndDialog(h, 1);
                 1
             }
@@ -2163,6 +2408,9 @@ unsafe fn tuning_command(h: HWND, id: i32, p: Panel, list: &[&'static Tunable]) 
             }
             ID_TUNE_RESET_ALL => {
                 reset_panel_edit(p);
+                if p == Panel::Inputs {
+                    set_sound_edit(&SoundSource::default());
+                }
                 if p == Panel::Rendering {
                     // the custom ramp goes off; its text is kept for next time
                     set_ramp_edit(false, &ramp_edit().1);
@@ -2189,7 +2437,10 @@ unsafe fn tuning_command(h: HWND, id: i32, p: Panel, list: &[&'static Tunable]) 
 /// preview as they are made.
 unsafe fn panel_live(h: HWND, p: Panel) {
     // SAFETY: `h` is the open secondary dialog.
-    unsafe { panel_take(h, p) };
+    unsafe {
+        panel_take(h, p);
+        enable_panel(h, p);
+    }
     let main = UI.with(|u| u.borrow().main);
     if main != 0 {
         // SAFETY: the main dialog, open under this one.
@@ -2610,7 +2861,7 @@ fn pattern_name(p: Pattern) -> String {
 const METRICS_TEXT: &str = "M&etrics...";
 
 /// The metrics every input drop-down offers: (key, shown text); `off` first.
-const METRIC_CHOICES: [(&str, &str); 15] = [
+const METRIC_CHOICES: [(&str, &str); 20] = [
     ("off", "Off"),
     ("cpu", "CPU"),
     ("ram", "RAM"),
@@ -2626,7 +2877,57 @@ const METRIC_CHOICES: [(&str, &str); 15] = [
     ("cpu-volt", "CPU volts"),
     ("gpu-volt", "GPU volts"),
     ("disk-temp", "Disk temp"),
+    ("sound", "Sound"),
+    ("sound-bass", "Sound bass"),
+    ("sound-mid", "Sound mid"),
+    ("sound-treble", "Sound treble"),
+    ("sound-pitch", "Sound pitch"),
 ];
+
+/// The channels each sound metric is offered on besides the Inputs
+/// dialog's (others show when a solid already uses them).
+const SOUND_CHOICE_CHANNELS: [SoundChannel; 2] = [SoundChannel::Ch(0), SoundChannel::Ch(1)];
+
+/// This machine's disks, as `disk-dev:` and `disk-temp:` take them (the
+/// mount point where there is one), and whether each has a temperature;
+/// `None` until the background look started by [`configure`] is done.
+static DISKS: std::sync::Mutex<Option<Vec<(String, bool)>>> = std::sync::Mutex::new(None);
+
+/// Look up the disks in the background (asking the metrics daemon takes a
+/// moment), for the Metrics dialog's drop-downs.
+fn find_disks() {
+    if DISKS.lock().is_ok_and(|d| d.is_some()) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("platomon-disks".into()).spawn(|| {
+        // a daemon just started reads the disks' temperatures a little
+        // later: look again a few times while some disk has none
+        for round in 0..4 {
+            if round > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+            }
+            let found: Vec<(String, bool)> = crate::collector::probe()
+                .map(|(_, catalog, sample)| {
+                    let raw = crate::collector::wire::from_wire(&catalog, &sample.readings);
+                    raw.disks.into_iter().map(|d| (d.alt.unwrap_or(d.name), d.temp.is_some())).collect()
+                })
+                .unwrap_or_default();
+            if found.is_empty() && round > 0 {
+                // (the daemon went away: keep what was found)
+                break;
+            }
+            let done = found.is_empty() || found.iter().all(|d| d.1);
+            if let Ok(mut d) = DISKS.lock() {
+                // (a disk keeps a temperature once seen)
+                let old = d.take().unwrap_or_default();
+                *d = Some(found.into_iter().map(|(n, t)| (n.clone(), t || old.iter().any(|o| o.0 == n && o.1))).collect());
+            }
+            if done {
+                break;
+            }
+        }
+    });
+}
 
 /// Metrics dialog layout, dialog units: the rows' top and pitch, each
 /// input column's left edge and pitch, the dialog's size.
@@ -2634,8 +2935,15 @@ const MET_TOP: i16 = 48;
 const MET_ROW: i16 = 15;
 const MET_IN_X: i16 = 136;
 const MET_IN_W: i16 = 78;
+/// The size column's explode box (after its delta box), which widens it by as much.
+const MET_EXPLODE_X: i16 = MET_IN_X + 74;
+const MET_EXPLODE_W: i16 = 14;
+/// Input column `d`'s left edge (the size column is the wider).
+const fn met_in_x(d: i16) -> i16 {
+    MET_IN_X + d * MET_IN_W + if d > 0 { MET_EXPLODE_W } else { 0 }
+}
 /// The curvature column: slider, its value, then its input and Δ box.
-const MET_CURVE_X: i16 = MET_IN_X + 4 * MET_IN_W;
+const MET_CURVE_X: i16 = met_in_x(4);
 const MET_CURVE_IN_X: i16 = MET_CURVE_X + 84;
 /// The ± box, after the curvature input's Δ box.
 const MET_BOTH_X: i16 = MET_CURVE_IN_X + 76;
@@ -2686,9 +2994,10 @@ fn metrics_template() -> (Vec<u32>, usize) {
     t.item(0, (8, hy, 26, 10), ID_STATIC, STATIC, "Solid");
     t.item(0, (36, hy, 96, 10), ID_STATIC, STATIC, "Shape");
     for (d, drive) in Drive::ALL[..4].iter().enumerate() {
-        t.item(0, (MET_IN_X + d as i16 * MET_IN_W, hy, 58, 10), ID_STATIC, STATIC, drive.label());
-        t.item(0, (MET_IN_X + d as i16 * MET_IN_W + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
+        t.item(0, (met_in_x(d as i16), hy, 58, 10), ID_STATIC, STATIC, drive.label());
+        t.item(0, (met_in_x(d as i16) + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
     }
+    t.item(0, (MET_EXPLODE_X, hy, MET_EXPLODE_W, 10), ID_STATIC, STATIC, "\u{229b}");
     t.item(0, (MET_CURVE_X, hy, 82, 10), ID_STATIC, STATIC, "Curvature (-10 to +10)");
     t.item(0, (MET_CURVE_IN_X, hy, 58, 10), ID_STATIC, STATIC, "Curvature by");
     t.item(0, (MET_CURVE_IN_X + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
@@ -2704,7 +3013,7 @@ fn metrics_template() -> (Vec<u32>, usize) {
         t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (36, y, 96, 200), (ID_MET_SHAPE + k32) as u16, COMBOBOX, "");
         for d in 0..INS {
             let x = match d {
-                0..4 => MET_IN_X + d as i16 * MET_IN_W,
+                0..4 => met_in_x(d as i16),
                 4 => MET_CURVE_IN_X,
                 _ => MET_TRUNC_IN_X,
             };
@@ -2719,6 +3028,9 @@ fn metrics_template() -> (Vec<u32>, usize) {
             }
             t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (x, y, 58, 160), (ID_MET_IN + i) as u16, COMBOBOX, "");
             t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (x + 60, y + 1, 14, 10), (ID_MET_DELTA + i) as u16, BUTTON, "");
+            if d == 0 {
+                t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (MET_EXPLODE_X, y + 1, MET_EXPLODE_W, 10), (ID_MET_EXPLODE + k32) as u16, BUTTON, "");
+            }
             if d == 4 {
                 t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (MET_BOTH_X, y + 1, 14, 10), (ID_MET_CURVE_BOTH + k32) as u16, BUTTON, "");
             }
@@ -2738,8 +3050,8 @@ fn metrics_template() -> (Vec<u32>, usize) {
         "\u{394} inputs compare with this many seconds ago (1 to 600).",
     );
     let by = cy - 20;
-    t.item(BS_PUSHBUTTON | WS_TABSTOP, (8, by, 60, 14), ID_MET_DEFAULTS as u16, BUTTON, "&Defaults");
-    t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (76, by + 2, 110, 10), ID_MET_SPLIT as u16, BUTTON, "&Split CPU into cores");
+    t.item(BS_PUSHBUTTON | WS_TABSTOP, (8, by, 76, 14), ID_MET_DEFAULTS as u16, BUTTON, "&Reset to defaults");
+    t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (92, by + 2, 110, 10), ID_MET_SPLIT as u16, BUTTON, "&Split CPU into cores");
     t.item(BS_DEFPUSHBUTTON | WS_TABSTOP, (MET_W - 122, by, 55, 14), IDOK as u16, BUTTON, "OK");
     t.item(BS_PUSHBUTTON | WS_TABSTOP, (MET_W - 62, by, 55, 14), IDCANCEL as u16, BUTTON, "Cancel");
     let n = t.count();
@@ -2753,10 +3065,25 @@ fn shape_name(k: SolidKind) -> String {
     c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
-/// The metric drop-downs' options: the built-in ones, then any named
+/// The metric drop-downs' options: the built-in ones, the sound metrics
+/// on the left and right channels, each disk found, then any other named
 /// instance (`nic:Ethernet 2`) the solids use.
 fn metric_options(solids: &[Binding]) -> Vec<String> {
+    let disks = DISKS.lock().ok().and_then(|d| d.clone()).unwrap_or_default();
+    metric_options_with(solids, &disks)
+}
+
+fn metric_options_with(solids: &[Binding], disks: &[(String, bool)]) -> Vec<String> {
     let mut opts: Vec<String> = METRIC_CHOICES.iter().map(|(k, _)| k.to_string()).collect();
+    for kind in MetricKind::ALL.into_iter().filter(|k| k.is_sound()) {
+        opts.extend(SOUND_CHOICE_CHANNELS.iter().map(|c| format!("{}:{}", kind.id(), c.id())));
+    }
+    for (name, _) in disks {
+        opts.push(MetricSpec { kind: MetricKind::DiskDev, instance: Some(name.clone()) }.key());
+    }
+    for (name, _) in disks.iter().filter(|d| d.1) {
+        opts.push(MetricSpec { kind: MetricKind::DiskTemp, instance: Some(name.clone()) }.key());
+    }
     for b in solids {
         for i in &b.inputs {
             if let Some(m) = &i.metric
@@ -2775,6 +3102,10 @@ fn metric_text(key: &str) -> String {
         return t.to_string();
     }
     match key.split_once(':') {
+        Some((kind, name)) if let Some(ch) = SoundChannel::parse(name) && MetricKind::from_id(kind).is_some_and(MetricKind::is_sound) => {
+            let kind = METRIC_CHOICES.iter().find(|(k, _)| *k == kind).map_or(kind, |(_, t)| t);
+            format!("{kind} ({})", ch.short())
+        }
         Some((kind, name)) => {
             let kind = METRIC_CHOICES.iter().find(|(k, _)| *k == kind).map_or(kind, |(_, t)| t);
             format!("{kind} {name}")
@@ -2802,16 +3133,86 @@ unsafe fn metrics_fill(h: HWND, e: &MetricsEdit) {
             CheckDlgButton(h, ID_MET_CURVE_BOTH + k32, b.curve_both as u32);
             set_trunc(h, k32, truncation);
             CheckDlgButton(h, ID_MET_TRUNC_INV + k32, b.trunc_invert as u32);
+            CheckDlgButton(h, ID_MET_EXPLODE + k32, b.explode as u32);
             for (d, input) in b.inputs.iter().enumerate() {
                 let i = k32 * INS + d as i32;
                 let key = input.metric.as_ref().map_or_else(|| "off".to_string(), |m| m.key());
-                SendDlgItemMessageW(h, ID_MET_IN + i, CB_SETCURSEL, opts.iter().position(|o| *o == key).unwrap_or(0), 0);
+                input_show(h, ID_MET_IN + i, opts.iter().position(|o| *o == key).unwrap_or(0));
                 CheckDlgButton(h, ID_MET_DELTA + i, input.delta as u32);
             }
         }
         SetDlgItemInt(h, ID_MET_PERIOD, period, 0);
         CheckDlgButton(h, ID_MET_SPLIT, e.split_cpu as u32);
         metrics_enable(h);
+    }
+}
+
+// The Metrics dialog's 72 input drop-downs get their options when first
+// used (focused or dropped down): filling all of them made it slow to open.
+// Until then one holds only its choice. Each item's data is its option's
+// place in `metric_opts`.
+
+/// Input drop-down `id`'s choice: its option's place.
+unsafe fn input_pick(h: HWND, id: i32) -> usize {
+    // SAFETY: a control id from the metrics template.
+    unsafe {
+        let sel = SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0);
+        if sel < 0 { 0 } else { SendDlgItemMessageW(h, id, CB_GETITEMDATA, sel as usize, 0).max(0) as usize }
+    }
+}
+
+/// Show option `pick` in input drop-down `id`.
+unsafe fn input_show(h: HWND, id: i32, pick: usize) {
+    let texts = UI.with(|u| u.borrow().metric_texts.clone());
+    // SAFETY: a control id from the metrics template.
+    unsafe {
+        if SendDlgItemMessageW(h, id, CB_GETCOUNT, 0, 0) == texts.len() as isize {
+            SendDlgItemMessageW(h, id, CB_SETCURSEL, pick, 0);
+            return;
+        }
+        SendDlgItemMessageW(h, id, CB_RESETCONTENT, 0, 0);
+        let text = texts.get(pick).map_or("", String::as_str);
+        let at = SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, wide(text).as_ptr() as isize);
+        if at >= 0 {
+            SendDlgItemMessageW(h, id, CB_SETITEMDATA, at as usize, pick as isize);
+            SendDlgItemMessageW(h, id, CB_SETCURSEL, at as usize, 0);
+        }
+    }
+}
+
+/// Give input drop-down `id` all its options (once), keeping its choice.
+unsafe fn input_fill(h: HWND, id: i32) {
+    let texts = UI.with(|u| u.borrow().metric_texts.clone());
+    // SAFETY: a control id from the metrics template.
+    unsafe {
+        if SendDlgItemMessageW(h, id, CB_GETCOUNT, 0, 0) == texts.len() as isize {
+            return;
+        }
+        let pick = input_pick(h, id);
+        let ctl = GetDlgItem(h, id);
+        fill_quietly(ctl, || {
+            SendMessageW(ctl, CB_RESETCONTENT, 0, 0);
+            for (i, t) in texts.iter().enumerate() {
+                let at = SendMessageW(ctl, CB_ADDSTRING, 0, wide(t).as_ptr() as isize);
+                if at >= 0 {
+                    SendMessageW(ctl, CB_SETITEMDATA, at as usize, i as isize);
+                }
+            }
+        });
+        SendMessageW(ctl, CB_SETCURSEL, pick, 0);
+        InvalidateRect(ctl, std::ptr::null(), 1);
+    }
+}
+
+/// Run `f` (adding a drop-down's items) with control `ctl` not redrawing:
+/// with its scroll bar redrawn for each item, filling takes three times
+/// as long.
+unsafe fn fill_quietly(ctl: HWND, f: impl FnOnce()) {
+    // SAFETY: a control of ours.
+    unsafe {
+        SendMessageW(ctl, WM_SETREDRAW, 0, 0);
+        f();
+        SendMessageW(ctl, WM_SETREDRAW, 1, 0);
     }
 }
 
@@ -2888,8 +3289,12 @@ unsafe fn metrics_enable(h: HWND) {
             for d in 0..INS {
                 let i = k * INS + d;
                 EnableWindow(GetDlgItem(h, ID_MET_IN + i), on as i32);
-                let set = SendDlgItemMessageW(h, ID_MET_IN + i, CB_GETCURSEL, 0, 0) > 0;
+                let set = input_pick(h, ID_MET_IN + i) > 0;
                 EnableWindow(GetDlgItem(h, ID_MET_DELTA + i), (on && set) as i32);
+                if d == 0 {
+                    // explode only means something with a size input
+                    EnableWindow(GetDlgItem(h, ID_MET_EXPLODE + k), (on && set) as i32);
+                }
                 if d == 4 {
                     // ± only means something with a curvature input
                     EnableWindow(GetDlgItem(h, ID_MET_CURVE_BOTH + k), (on && set) as i32);
@@ -2919,7 +3324,7 @@ unsafe fn metrics_take(h: HWND) -> Result<MetricsEdit, String> {
             let mut inputs: [Input; INPUTS] = Default::default();
             for (d, input) in inputs.iter_mut().enumerate() {
                 let i = k * INS + d as i32;
-                let sel = SendDlgItemMessageW(h, ID_MET_IN + i, CB_GETCURSEL, 0, 0).max(0) as usize;
+                let sel = input_pick(h, ID_MET_IN + i);
                 let key = opts.get(sel).map_or("off", String::as_str);
                 let delta = key != "off" && IsDlgButtonChecked(h, ID_MET_DELTA + i) == 1;
                 *input = Input::parse(key).map_err(|e| format!("Solid {}: {e}", k + 1))?;
@@ -2930,7 +3335,8 @@ unsafe fn metrics_take(h: HWND) -> Result<MetricsEdit, String> {
             }
             let curve_both = inputs[4].metric.is_some() && IsDlgButtonChecked(h, ID_MET_CURVE_BOTH + k) == 1;
             let trunc_invert = inputs[5].metric.is_some() && IsDlgButtonChecked(h, ID_MET_TRUNC_INV + k) == 1;
-            solids.push(Binding { solid, inputs, curvature: get_curve(h, k), curve_both, truncation: get_trunc(h, k), trunc_invert });
+            let explode = inputs[0].metric.is_some() && IsDlgButtonChecked(h, ID_MET_EXPLODE + k) == 1;
+            solids.push(Binding { solid, inputs, curvature: get_curve(h, k), curve_both, truncation: get_trunc(h, k), trunc_invert, explode });
         }
         if solids.is_empty() {
             return Err("Tick at least one solid.".into());
@@ -2954,25 +3360,36 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
             WM_INITDIALOG => {
                 let edit = metrics_edit_from(&UI.with(|u| u.borrow().panel_values.clone()));
                 let opts = metric_options(&edit.solids);
+                let values = UI.with(|u| u.borrow().panel_values.clone());
+                // (a metric the Inputs dialog has off says so)
+                let text = |key: &str| {
+                    let off = MetricSpec::parse(key).is_ok_and(|m| switched_off(&values, m.kind));
+                    format!("{}{}", metric_text(key), if off { " (off)" } else { "" })
+                };
+                let shapes: Vec<Vec<u16>> =
+                    std::iter::once("Auto".to_string()).chain(SolidKind::listed().map(shape_name)).map(|s| wide(&s)).collect();
                 for k in 0..screensaver::MAX_SOLIDS as i32 {
-                    let shape = ID_MET_SHAPE + k;
-                    SendDlgItemMessageW(h, shape, CB_ADDSTRING, 0, wide("Auto").as_ptr() as isize);
-                    for s in SolidKind::listed() {
-                        SendDlgItemMessageW(h, shape, CB_ADDSTRING, 0, wide(&shape_name(s)).as_ptr() as isize);
-                    }
-                    SendDlgItemMessageW(h, shape, CB_SETDROPPEDWIDTH, 200, 0);
+                    let shape = GetDlgItem(h, ID_MET_SHAPE + k);
+                    fill_quietly(shape, || {
+                        for s in &shapes {
+                            SendMessageW(shape, CB_ADDSTRING, 0, s.as_ptr() as isize);
+                        }
+                    });
+                    SendMessageW(shape, CB_SETDROPPEDWIDTH, 200, 0);
                     SendDlgItemMessageW(h, ID_MET_CURVE + k, TBM_SETRANGE, 1, (2 * CURVE_MAX) << 16);
                     SendDlgItemMessageW(h, ID_MET_TRUNC + k, TBM_SETRANGE, 1, TRUNC_STEPS << 16);
                     SendDlgItemMessageW(h, ID_MET_TRUNC + k, TBM_SETPAGESIZE, 0, 5);
                     for d in 0..INS {
-                        let id = ID_MET_IN + k * INS + d;
-                        for o in &opts {
-                            SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, wide(&metric_text(o)).as_ptr() as isize);
-                        }
-                        SendDlgItemMessageW(h, id, CB_SETDROPPEDWIDTH, 140, 0);
+                        // (the options come when it is first used: input_fill)
+                        SendDlgItemMessageW(h, ID_MET_IN + k * INS + d, CB_SETDROPPEDWIDTH, 140, 0);
                     }
                 }
-                UI.with(|u| u.borrow_mut().metric_opts = opts);
+                let texts = opts.iter().map(|o| text(o)).collect();
+                UI.with(|u| {
+                    let mut u = u.borrow_mut();
+                    u.metric_opts = opts;
+                    u.metric_texts = texts;
+                });
                 metrics_fill(h, &edit);
                 let mut tips: Vec<(i32, String)> = Vec::new();
                 for k in 0..screensaver::MAX_SOLIDS as i32 {
@@ -2982,6 +3399,7 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                     tips.push((ID_MET_CURVE_BOTH + k, help("metric_curvature_both").into()));
                     tips.push((ID_MET_TRUNC + k, help("metric_truncation").into()));
                     tips.push((ID_MET_TRUNC_INV + k, help("metric_truncation_invert").into()));
+                    tips.push((ID_MET_EXPLODE + k, "solids explode beyond range".into()));
                     let inputs = ["metric_size", "metric_spin", "metric_colour", "metric_complexity", "metric_curvature_input", "metric_truncation_input"];
                     for (d, key) in inputs.iter().enumerate() {
                         let i = k * INS + d as i32;
@@ -2991,7 +3409,7 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                 }
                 tips.push((ID_MET_PERIOD, help("delta_period").into()));
                 tips.push((ID_MET_SPLIT, help("split_cpu").into()));
-                tips.push((ID_MET_DEFAULTS, "Back to the five standard solids: CPU, RAM, disk, network and GPU, each driving its own size, spin and colour.".into()));
+                tips.push((ID_MET_DEFAULTS, "Fill all 12 rows with the default solids: the 12 simplest shapes in order of complexity, each with its own component (CPU, RAM, GPU, disk, network, CPU and GPU temperature, frequency and voltage, disk temperature) driving its size, spin, colour, curvature and truncation, complexity off. OK keeps them; Cancel leaves your solids as they were.".into()));
                 tips.push((IDOK, "Keep these solids (saved with OK in the main dialog).".into()));
                 tips.push((IDCANCEL, "Discard changes to the solids.".into()));
                 add_tips(h, &tips);
@@ -3049,6 +3467,12 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                         metrics_live(h);
                         1
                     }
+                    _ if (ID_MET_IN..ID_MET_IN + INS * screensaver::MAX_SOLIDS as i32).contains(&id)
+                        && matches!(code, CBN_SETFOCUS | CBN_DROPDOWN) =>
+                    {
+                        input_fill(h, id);
+                        0
+                    }
                     _ if (ID_MET_IN..ID_MET_IN + INS * screensaver::MAX_SOLIDS as i32).contains(&id) && code == CBN_SELCHANGE => {
                         metrics_enable(h);
                         metrics_live(h);
@@ -3104,6 +3528,7 @@ pub fn configure(owner: isize) -> bool {
     let prefs = load_prefs();
     let log = load_log(&prefs);
     let tpl = build_template();
+    find_disks();
     UI.with(|u| *u.borrow_mut() = Ui { log, prefs, ..Ui::default() });
     let icc = InitCommonControls { size: std::mem::size_of::<InitCommonControls>() as u32, icc: ICC_BAR_CLASSES | ICC_TAB_CLASSES };
     // SAFETY: a valid DWORD-aligned template; the procedure matches DLGPROC;
@@ -3124,6 +3549,31 @@ pub fn configure(owner: isize) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn metric_choices_offer_sound_channels_and_each_disk() {
+        let solids = vec![Binding::parse("auto|sound-mid:rear-left|nic:Ethernet 2").unwrap()];
+        let disks = vec![("C:\\".to_string(), true), ("PhysicalDrive1".to_string(), false)];
+        let o = metric_options_with(&solids, &disks);
+        for k in ["sound", "sound-pitch", "sound-bass:left", "sound-treble:right", "disk-dev:C:\\", "disk-dev:PhysicalDrive1", "disk-temp:C:\\"] {
+            assert!(o.iter().any(|x| x == k), "{k} in {o:?}");
+        }
+        assert!(!o.iter().any(|x| x == "disk-temp:PhysicalDrive1"), "no temperature, no choice");
+        // what solids use stays offered, once
+        assert_eq!(o.iter().filter(|x| *x == "sound-mid:rear-left").count(), 1);
+        assert_eq!(o.iter().filter(|x| *x == "nic:Ethernet 2").count(), 1);
+        // every option reads back as itself
+        for k in &o[1..] {
+            assert_eq!(&MetricSpec::parse(k).unwrap().key(), k);
+        }
+        assert_eq!(metric_text("sound-bass:left"), "Sound bass (L)");
+        assert_eq!(metric_text("sound-mid:rear-left"), "Sound mid (RL)");
+        assert_eq!(metric_text("disk-dev:C:\\"), "Disk dev C:\\");
+        assert_eq!(metric_text("sound"), "Sound");
+        // the Inputs dialog's Sound switch covers its parts
+        let off = vec![("use_sound", "off".to_string())];
+        assert!(switched_off(&off, MetricKind::SoundTreble) && !switched_off(&off, MetricKind::Cpu));
+    }
+
     fn header(t: &[u32]) -> (u32, usize, i16) {
         let w: Vec<u16> = t.iter().flat_map(|d| [*d as u16, (*d >> 16) as u16]).collect();
         (w[0] as u32 | (w[1] as u32) << 16, w[4] as usize, w[8] as i16)
@@ -3132,12 +3582,12 @@ mod tests {
     #[test]
     fn reset_all_puts_every_panel_back_without_a_nested_borrow() {
         let defaults = ScrSettings::default().to_pairs();
-        for p in [Panel::Tuning, Panel::Layout, Panel::Rendering, Panel::Background] {
+        for p in PANELS {
             let tunables = panel_tunables(p);
             let choices = panel_choices(p);
             UI.with(|u| {
                 let mut u = u.borrow_mut();
-                u.bg_pattern = Some(Pattern::Polka);
+                u.modes.pattern = Some(Pattern::Polka);
                 u.tuning_edit = tunables.iter().map(|t| (t.key, t.value_at(1))).collect();
                 u.tuning_edit.push(("not_on_this_panel", 1.0));
                 u.panel_edit = choices.iter().map(|c| (c.key, "changed".to_string())).collect();
@@ -3179,7 +3629,9 @@ mod tests {
                 .sum();
             // Rendering: the custom ramp's label, summary and button
             let ramp_row = if p == Panel::Rendering { 3 } else { 0 };
-            assert_eq!(n, 1 + choices + panel_tunables(p).len() * 4 + 3 + ramp_row, "{p:?}");
+            // Inputs: two groups, the sound source and its label, a note
+            let inputs = if p == Panel::Inputs { 5 } else { 0 };
+            assert_eq!(n, 1 + choices + panel_tunables(p).len() * 4 + 3 + ramp_row + inputs, "{p:?}");
         }
         // the Character ramp dialog: intro, box, edit, info, label, 3 presets, OK, Cancel
         let ramp = ramp_template();
@@ -3194,14 +3646,16 @@ mod tests {
         assert_eq!(items, n);
         // (plus the curvature and truncation columns: 4 headers each; per
         // row a slider, its value, an input and Δ box and a ± box each)
-        assert_eq!(n, 1 + 18 + screensaver::MAX_SOLIDS * 20 + 3 + 4);
+        // (and the size column's explode box: a header and per row a box)
+        assert_eq!(n, 1 + 19 + screensaver::MAX_SOLIDS * 21 + 3 + 4);
         assert_eq!((curve_label(4), curve_label(0), curve_label(-10)), ("+4".to_string(), "0".to_string(), "-10".to_string()));
         assert_eq!((trunc_label(0), trunc_label(35), trunc_label(100)), ("0".to_string(), "0.35".to_string(), "1".to_string()));
         let rows = screensaver::MAX_SOLIDS as i32;
         assert!(ID_MET_IN + INS * rows <= ID_MET_DELTA, "input ids don't run into the Δ boxes");
         assert!(ID_MET_DELTA + INS * rows <= 3800, "nor the Δ boxes into anything else");
-        assert!(ID_MET_CURVE_BOTH + rows <= ID_MET_TRUNC && ID_MET_TRUNC_INV + rows <= ID_MET_IN);
-        const { assert!(MET_W < 820, "the Metrics dialog fits a 1600-pixel-wide screen") };
+        assert!(ID_MET_CURVE_BOTH + rows <= ID_MET_TRUNC && ID_MET_TRUNC_INV + rows <= ID_MET_EXPLODE && ID_MET_EXPLODE + rows <= ID_MET_IN);
+        // (at 1.76 pixels a dialog unit, as on a 125% display, 1470 pixels)
+        const { assert!(MET_W < 840, "the Metrics dialog fits a 1600-pixel-wide screen") };
         // the truncated solids are left out of the shape drop-down, shown as
         // their parent at the truncation that makes them
         assert_eq!(SolidKind::listed().count(), 10);
@@ -3226,7 +3680,7 @@ mod tests {
         assert_eq!(metric_options(&solids).last().map(String::as_str), Some("nic:Wi-Fi"));
         // every slider is in exactly one dialog, every dialog has something
         assert_eq!(PANELS.iter().map(|&p| panel_tunables(p).len()).sum::<usize>(), TUNABLES.len());
-        assert!(PANELS.iter().all(|&p| !panel_tunables(p).is_empty()));
+        assert!(PANELS.iter().all(|&p| !panel_tunables(p).is_empty() || !panel_choices(p).is_empty()));
         assert!(panel_choices(Panel::Layout).iter().any(|c| c.key == "ordering"));
         assert!(general_choices().iter().all(|c| c.panel.is_none()), "secondary settings stay out of the main dialog");
     }
@@ -3235,7 +3689,10 @@ mod tests {
     fn controls_suit_their_settings_and_labels_are_short_and_distinct() {
         let by_key = |k: &str| screensaver::choices().into_iter().find(|c| c.key == k).unwrap();
         // the Appearance sliders are in the Tuning dialog
-        assert_eq!(by_key("halo_swing").panel, Some(Panel::Tuning));
+        for k in ["halo_swing", "halo_bands", "halo_color"] {
+            assert_eq!(by_key(k).panel, Some(Panel::Halo), "{k}: in Halo options");
+        }
+        assert_eq!(by_key("sound").panel, None, "Sound halo stays in Appearance");
         // the background's settings are in Background options
         for k in ["bg_color", "bg_lum", "bg_waves", "bg_wave_speed"] {
             assert_eq!(by_key(k).panel, Some(Panel::Background), "{k}");
@@ -3269,9 +3726,86 @@ mod tests {
     }
 
     #[test]
+    fn the_dynamic_lights_and_inputs_are_in_their_dialogs() {
+        let lights: Vec<&str> = panel_choices(Panel::Lights).iter().map(|c| c.key).collect();
+        assert_eq!(lights, ["dyn_lights", "dyn_palette", "dyn_motion", "dyn_style", "dyn_intensity", "dyn_react", "solar_sun"]);
+        assert!(general_choices().iter().any(|c| c.key == "dynamic" && !c.appearance), "Dynamic mode: Performance & Features");
+        assert!(INLINE_BUTTONS.iter().any(|b| b.0 == "layout" && b.1 == ID_LAYOUT && b.3), "Layout: in Appearance, after its drop-down");
+        assert!(panel_keys().contains(&screensaver::SOUND_SOURCE_KEY));
+        for (key, kind, _) in screensaver::METRIC_SWITCHES {
+            assert!(panel_choices(Panel::Inputs).iter().any(|c| c.key == key), "{key}");
+            assert!(switched_off(&[(key, "off".into())], kind) && !switched_off(&[(key, "on".into())], kind));
+        }
+        // a device that is gone stays chosen
+        let mic = SoundSource::InputDevice("{m}".into());
+        let there = vec![SoundDevice { source: SoundSource::OutputDevice("{o}".into()), name: "Speakers".into() }];
+        let opts = sound_options(there.clone(), &mic);
+        assert_eq!(opts.len(), 5);
+        assert_eq!(opts[3].1, "Playing on: Speakers");
+        assert_eq!(opts[4], (mic, "Input: a device that isn't connected".to_string()));
+        assert_eq!(sound_options(there, &SoundSource::Off).len(), 4);
+    }
+
+    #[test]
+    fn layout_and_tuning_show_only_the_chosen_layouts_and_cameras_settings() {
+        use crate::scene::{Layout, camera::CameraMode};
+        let keys = |p: Panel, modes: screensaver::Modes| {
+            UI.with(|u| u.borrow_mut().modes = modes);
+            let mut k: Vec<&str> = shown_choices(p).iter().map(|c| c.key).collect();
+            k.extend(shown_tunables(p).iter().map(|t| t.key));
+            k
+        };
+        let layout = |l| screensaver::Modes { layout: Some(l), ..Default::default() };
+        let camera = |c| screensaver::Modes { camera: Some(c), ..Default::default() };
+        let solar = keys(Panel::Layout, layout(Layout::Solar));
+        for k in ["ordering", "spacing_exp", "orbit_velocity", "orbit_inclination", "orbit_variation", "solar_planet_inner", "solar_planet_outer", "solar_moon"] {
+            assert!(solar.contains(&k), "solar shows {k}");
+        }
+        for k in ["orbit_center", "orbit_eccentricity", "distance_scale", "bounce_mode", "bounce_height", "bounce_offset"] {
+            assert!(!solar.contains(&k), "solar hides {k}");
+        }
+        let bounce = keys(Panel::Layout, layout(Layout::Bounce));
+        assert!(bounce.contains(&"bounce_mode") && bounce.contains(&"bounce_offset") && !bounce.iter().any(|k| k.starts_with("orbit_") || k.starts_with("solar_")));
+        let rings = keys(Panel::Layout, layout(Layout::Rings));
+        assert_eq!(rings, ["ordering", "spacing_exp", "distance_scale"]);
+        let orbit = keys(Panel::Layout, layout(Layout::Orbit));
+        assert!(orbit.contains(&"orbit_center") && orbit.contains(&"orbit_eccentricity") && !orbit.contains(&"solar_moon"));
+        // the dialog is built from the same rows
+        UI.with(|u| u.borrow_mut().modes = layout(Layout::Rings));
+        let (_, n) = panel_template(Panel::Layout);
+        assert_eq!(n, 1 + 2 + 2 * 4 + 3, "the text, a choice, two sliders and the buttons");
+        // Tuning: the camera's settings and the layout's
+        let stat = keys(Panel::Tuning, camera(CameraMode::Static));
+        assert!(!stat.iter().any(|k| k.starts_with("orbit_") || k.starts_with("focus_")), "{stat:?}");
+        let focus = keys(Panel::Tuning, camera(CameraMode::Focus));
+        assert!(focus.contains(&"focus_zoom") && focus.contains(&"focus_tau") && !focus.contains(&"orbit_period"));
+        let tilt = keys(Panel::Tuning, camera(CameraMode::Tilt));
+        assert!(tilt.contains(&"orbit_period") && !tilt.contains(&"orbit_bob"));
+        assert!(keys(Panel::Tuning, camera(CameraMode::Orbit)).contains(&"orbit_bob"));
+        assert!(!keys(Panel::Tuning, layout(Layout::Rings)).contains(&"bounce_period"));
+        assert!(keys(Panel::Tuning, layout(Layout::Bounce)).contains(&"bounce_response"));
+        // the Dynamic sun only with the solar layout
+        assert!(!keys(Panel::Lights, layout(Layout::Rings)).contains(&"solar_sun"));
+        assert!(keys(Panel::Lights, layout(Layout::Solar)).contains(&"solar_sun"));
+        // a random look: everything
+        let all = keys(Panel::Layout, Default::default());
+        assert_eq!(all.len(), panel_choices(Panel::Layout).len() + panel_tunables(Panel::Layout).len());
+        // and every setting shows with some layout and camera
+        for p in [Panel::Layout, Panel::Tuning, Panel::Lights, Panel::Rendering, Panel::Inputs] {
+            let mut every: Vec<&str> = panel_choices(p).iter().map(|c| c.key).collect();
+            every.extend(panel_tunables(p).iter().map(|t| t.key));
+            for k in every {
+                let some = Layout::ALL.iter().any(|&l| CameraMode::ALL.iter().any(|&c| screensaver::applies(k, &screensaver::Modes { layout: Some(l), camera: Some(c), pattern: None })));
+                assert!(some, "{k} never shows");
+            }
+        }
+        UI.with(|u| u.borrow_mut().modes = Default::default());
+    }
+
+    #[test]
     fn background_options_show_only_the_patterns_settings() {
         let keys = |pat| {
-            UI.with(|u| u.borrow_mut().bg_pattern = pat);
+            UI.with(|u| u.borrow_mut().modes.pattern = pat);
             let mut k: Vec<&str> = shown_choices(Panel::Background).iter().map(|c| c.key).collect();
             k.extend(shown_tunables(Panel::Background).iter().map(|t| t.key));
             // the dialog is built from the same rows
@@ -3309,7 +3843,7 @@ mod tests {
         for k in &all {
             assert!(Pattern::ALL.iter().any(|&p| screensaver::bg_applies(k, Some(p))), "{k}");
         }
-        UI.with(|u| u.borrow_mut().bg_pattern = None);
+        UI.with(|u| u.borrow_mut().modes = Default::default());
     }
 
     #[test]
@@ -3347,7 +3881,8 @@ mod tests {
         for p in PANELS {
             let tips = panel_tips(p);
             let ramp_row = if p == Panel::Rendering { 3 } else { 0 };
-            assert_eq!(tips.len(), panel_choices(p).len() * 2 + panel_tunables(p).len() * 4 + 3 + ramp_row);
+            let sound = if p == Panel::Inputs { 2 } else { 0 };
+            assert_eq!(tips.len(), panel_choices(p).len() * 2 + panel_tunables(p).len() * 4 + 3 + ramp_row + sound);
             assert!(tips.iter().all(|(_, t)| !t.is_empty()), "{p:?}");
         }
         assert!(main_tips().iter().all(|(_, t)| !t.is_empty()));

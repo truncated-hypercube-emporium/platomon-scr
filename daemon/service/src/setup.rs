@@ -137,7 +137,7 @@ pub fn install() -> Result<(), String> {
         }
         let config = format!("{SERVICE_NAME} binPath= \"\\\"{}\\\" service\" start= demand obj= LocalSystem", exe.display());
         run(&format!("{} {config} DisplayName= \"platomon sensors\"", if exists() { "config" } else { "create" }))?;
-        run(&format!("description {SERVICE_NAME} \"Reads the CPU's temperature and voltage through PawnIO for platomon. Started when platomon asks, stops by itself.\""))?;
+        run(&format!("description {SERVICE_NAME} \"Reads the CPU's temperature and voltage through PawnIO, and disk temperatures only administrators can read, for platomon. Started when platomon asks, stops by itself.\""))?;
         run(&format!("privs {SERVICE_NAME} {PRIVILEGES}"))?;
         run(&format!("sidtype {SERVICE_NAME} unrestricted"))?;
         run(&format!("sdset {SERVICE_NAME} {PERMISSIONS}"))

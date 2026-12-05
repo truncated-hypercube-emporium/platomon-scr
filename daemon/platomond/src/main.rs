@@ -11,7 +11,8 @@
 //! one sample and exits.
 //!
 //! The CPU's temperature and voltage come from the sensor service, if that
-//! is installed (`service.rs`).
+//! is installed (`service.rs`), as do the temperatures of disks only an
+//! administrator can read (RAID members, disks behind USB).
 
 #[cfg(not(windows))]
 fn main() {
@@ -165,6 +166,8 @@ mod daemon {
             let mut m = sampler.sample(start.duration_since(last).as_secs_f64());
             last = start;
             cpu.add_to(&mut m.sensors);
+            // (taken in by the next sample's disks)
+            sampler.set_elevated_disk_temps(cpu.disk_temps());
             let sources = sampler.sensor_sources();
             let mut s = shared.lock();
             // (a hardware monitor, and the service, can come and go)
@@ -192,8 +195,13 @@ mod daemon {
             }
             std::thread::sleep(Duration::from_millis(150));
         }
-        // (a disk may take a while to answer)
+        // (a disk may take a while to answer; the service's disks too)
         let start = Instant::now();
+        while cpu.disk_temps().is_empty() && !cpu.missing() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(200));
+            cpu.add_to(&mut m.sensors);
+        }
+        s.set_elevated_disk_temps(cpu.disk_temps());
         while !s.disk_temps(&mut m) && start.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(50));
         }

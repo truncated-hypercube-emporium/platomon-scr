@@ -162,6 +162,39 @@ impl Wire {
         let p = crate::scene::sdf::Polyhedron::new(kind);
         Self { kind, verts: p.vertices(), faces: p.face_planes(), edges: p.edges() }
     }
+
+    /// The edges `eye` sees the front of (either face toward it), in the
+    /// world, of `inst` drawn `scale` big: each once while it is whole;
+    /// exploding, each face's own where its plate has flown to (out along
+    /// its normal, [`crate::scene::sdf::Polyhedron::burst`] circumradii), so
+    /// a shared edge twice if both faces are toward it.
+    fn front_edges(&self, inst: &crate::scene::Instance, scale: f32, eye: Vec3A, mut out: impl FnMut(Vec3A, Vec3A)) {
+        let rot = inst.inv_rot.transpose();
+        let burst = inst.poly.burst();
+        let normals: Vec<Vec3A> = self.faces.iter().map(|&(n, _)| rot * n.normalize_or_zero()).collect();
+        let front: Vec<bool> = self
+            .faces
+            .iter()
+            .zip(&normals)
+            .map(|(&(_, o), &nw)| nw.dot(eye - (inst.center + nw * ((o + burst) * scale))) > 0.0)
+            .collect();
+        let world: Vec<Vec3A> = self.verts.iter().map(|&v| inst.center + rot * (v * scale)).collect();
+        for &(a, b, f1, f2) in &self.edges {
+            let (pa, pb) = (world[a], world[b]);
+            if burst == 0.0 {
+                if front[f1] || front[f2] {
+                    out(pa, pb);
+                }
+                continue;
+            }
+            for f in [f1, f2] {
+                if front[f] {
+                    let shift = normals[f] * (burst * scale);
+                    out(pa + shift, pb + shift);
+                }
+            }
+        }
+    }
 }
 
 /// Inverted luminosity, pushed at least `MIN_SEP` away from the original so
@@ -1597,26 +1630,13 @@ fn mark_edges(
     let proj = frame.proj;
     let eye = proj.cam.pos;
     for (i, (inst, wire)) in scene.solids.iter().zip(wires).enumerate() {
-        let rot = inst.inv_rot.transpose();
         let factor = factors.get(i).or(factors.last()).copied().unwrap_or(1.0);
         let scale = inst.scale * factor;
-        let front: Vec<bool> = wire
-            .faces
-            .iter()
-            .map(|&(n, o)| {
-                let nw = rot * n;
-                nw.dot(eye - (inst.center + nw * (o * scale))) > 0.0
-            })
-            .collect();
-        let world: Vec<Vec3A> = wire.verts.iter().map(|&v| inst.center + rot * (v * scale)).collect();
         // Depth slack: an edge is hidden only by something clearly in front of it.
         let tol = 0.2 * inst.scale + 0.02;
-        for &(a, b, f1, f2) in &wire.edges {
-            if !(front[f1] || front[f2]) {
-                continue; // back edge: the solid itself hides it
-            }
-            let (pa, pb) = (world[a], world[b]);
-            let (Some(sa), Some(sb)) = (proj.project(pa), proj.project(pb)) else { continue };
+        // (back edges: the solid itself hides them)
+        wire.front_edges(inst, scale, eye, |pa, pb| {
+            let (Some(sa), Some(sb)) = (proj.project(pa), proj.project(pb)) else { return };
             let n = (2.0 * (sb.0 - sa.0).abs().max((sb.1 - sa.1).abs())).ceil().max(1.0) as usize;
             for s in 0..=n {
                 let p = pa.lerp(pb, s as f32 / n as f32);
@@ -1638,7 +1658,7 @@ fn mark_edges(
                     }
                 }
             }
-        }
+        });
     }
 }
 
@@ -1857,30 +1877,16 @@ impl Overlays {
         let mut lines: Vec<[f32; 4]> = Vec::new();
         let bits = |u: u32| f32::from_bits(u);
         for (i, (inst, wire)) in scene.solids.iter().zip(&self.wires).enumerate() {
-            let rot = inst.inv_rot.transpose();
             let factor = sizes.get(i).or(sizes.last()).copied().unwrap_or(1.0);
             let scale = inst.scale * factor;
-            let front: Vec<bool> = wire
-                .faces
-                .iter()
-                .map(|&(n, o)| {
-                    let nw = rot * n;
-                    nw.dot(eye - (inst.center + nw * (o * scale))) > 0.0
-                })
-                .collect();
-            let world: Vec<Vec3A> = wire.verts.iter().map(|&v| inst.center + rot * (v * scale)).collect();
             let first = lines.len() / 2;
             let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-            for &(a, b, f1, f2) in &wire.edges {
-                if !(front[f1] || front[f2]) {
-                    continue;
-                }
-                let (pa, pb) = (world[a], world[b]);
-                let (Some(sa), Some(sb)) = (proj.project(pa), proj.project(pb)) else { continue };
+            wire.front_edges(inst, scale, eye, |pa, pb| {
+                let (Some(sa), Some(sb)) = (proj.project(pa), proj.project(pb)) else { return };
                 lines.push([sa.0, sa.1, sb.0, sb.1]);
                 lines.push([(pa - eye).length(), (pb - eye).length(), 0.0, 0.0]);
                 bb = [bb[0].min(sa.0).min(sb.0), bb[1].min(sa.1).min(sb.1), bb[2].max(sa.0).max(sb.0), bb[3].max(sa.1).max(sb.1)];
-            }
+            });
             let count = lines.len() / 2 - first;
             if count == 0 {
                 continue;
@@ -2166,6 +2172,37 @@ mod tests {
     use crate::render::{RenderSettings, Renderer};
     use crate::scene::AnimParams;
 
+    #[test]
+    fn the_halo_follows_the_exploded_pieces() {
+        let mut scene = Scene::demo(&AnimParams::default());
+        scene.refresh_transforms();
+        let eye = scene.camera.pos;
+        for inst in &mut scene.solids {
+            let wire = Wire::new(inst.poly.kind());
+            let collect = |inst: &crate::scene::Instance| {
+                let mut v = Vec::new();
+                wire.front_edges(inst, inst.scale, eye, |a, b| v.push((a, b)));
+                v
+            };
+            let whole = collect(inst);
+            inst.poly.set_burst(1.5);
+            let apart = collect(inst);
+            let rot = inst.inv_rot.transpose();
+            // every edge on a front face's plane where its plate has flown to
+            for &(a, b) in &apart {
+                let on = wire.faces.iter().any(|&(n, o)| {
+                    let nw = rot * n.normalize();
+                    let at = |p: Vec3A| (p - inst.center).dot(nw) / inst.scale - (o + 1.5);
+                    at(a).abs() < 1e-3 && at(b).abs() < 1e-3 && nw.dot(eye - (inst.center + nw * ((o + 1.5) * inst.scale))) > 0.0
+                });
+                assert!(on, "{:?}: an edge off its plate", inst.poly.kind());
+            }
+            // and further out
+            assert!(!apart.is_empty(), "{:?}: no edges", inst.poly.kind());
+            let reach = |v: &[(Vec3A, Vec3A)]| v.iter().map(|(a, _)| (*a - inst.center).length()).fold(0.0, f32::max);
+            assert!(reach(&apart) > reach(&whole) + inst.scale);
+        }
+    }
     #[test]
     fn invert_keeps_separation() {
         for i in 0..=100 {

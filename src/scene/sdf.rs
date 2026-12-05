@@ -349,6 +349,19 @@ pub const TRUNCATION_RANGE: (f32, f32) = (0.0, 1.0);
 const TRUNCATION_NONE: f32 = 0.005;
 /// Most vertex-cut axes (the truncated icosahedron's 60 vertices, in pairs).
 pub const MAX_CUTS: usize = 32;
+/// Most pieces an exploding solid breaks into: one per face, vertex cuts
+/// included, both members of symmetric pairs.
+pub const MAX_PIECES: usize = 2 * (MAX_AXES + MAX_CUTS);
+const _: () = assert!(MAX_PIECES <= 128, "a bit per piece in a u128");
+/// Furthest an exploding solid's pieces can fly: twice its diameter, in
+/// circumradii (the Explosion radius slider's top).
+pub const BURST_MAX: f32 = 4.0;
+/// How far they fly at full size unless set otherwise: 0.75 of its
+/// diameter, in circumradii.
+pub const BURST_DEFAULT: f32 = 1.5;
+/// An exploding solid is hollow: its faces are flat (or bulged, or dished)
+/// polygon plates this thick (circumradii), so only they fly out (src/gpu/frame.wgsl: SHELL).
+pub const SHELL: f32 = 0.08;
 
 /// A solid's vertices as truncation cuts them (circumradius 1): one cut
 /// axis per vertex (per opposite pair when centrally symmetric), how far
@@ -438,6 +451,101 @@ pub struct Polyhedron {
     cut_axes: [Vec3A; MAX_CUTS],
     cut_offs: [f32; MAX_CUTS],
     n_cut: usize,
+    /// Exploding: how far each face's piece has flown out along its normal,
+    /// circumradii (0 = whole), and the pieces: each face's normal over its
+    /// offset (the faces' cones from the centre part the solid into them).
+    burst: f32,
+    pieces: [Vec3A; MAX_PIECES],
+    n_pieces: usize,
+    /// Each piece's unit normal, and a ball holding it before it flies: its
+    /// centre's distance along the normal and its radius ([`plate_ball`]).
+    piece_n: [Vec3A; MAX_PIECES],
+    piece_ball: [(f32, f32); MAX_PIECES],
+    /// Each piece's face offset, its face axis (for its dish; `u8::MAX`:
+    /// a vertex cut, none), its dish (centre distance, radius; radius 0:
+    /// none) and the cosine of its cone's widest angle (to its polygon's
+    /// corners, and [`CONE_MARGIN`]).
+    piece_o: [f32; MAX_PIECES],
+    piece_axis: [u8; MAX_PIECES],
+    piece_dish: [(f32, f32); MAX_PIECES],
+    piece_cos: [f32; MAX_PIECES],
+    /// Which face (of [`Self::face_planes`]) each piece is: they are kept in
+    /// groups facing the same way, each group a run of them in a ball
+    /// holding theirs where they have flown to (centre, radius).
+    piece_face: [u8; MAX_PIECES],
+    groups: [(u8, u8); MAX_GROUPS],
+    n_groups: usize,
+    group_ball: [(Vec3A, f32); MAX_GROUPS],
+    /// Each piece's cone's sides: unit normals of the planes through the
+    /// centre between it and each neighbouring face (`cone_at[f]`: where
+    /// its run starts in `cone`, and how long it is).
+    cone: [Vec3A; MAX_CONE],
+    cone_at: [(u16, u16); MAX_PIECES],
+    /// Every other piece's face is a side (they didn't fit, or are all
+    /// neighbours anyway).
+    cone_all: bool,
+    /// Which face each cone side is the plane to.
+    cone_g: [u8; MAX_CONE],
+    /// The truncation the cones were last measured at (NaN: not yet): they
+    /// are measured again once it moves [`RESAMPLE_TRUNC`] from there.
+    sampled_trunc: f32,
+}
+
+/// How far the truncation may move before the pieces' cones are measured
+/// again (their balls' margin covers the drift; their sides keep the same
+/// neighbours and follow the faces exactly).
+const RESAMPLE_TRUNC: f32 = 0.02;
+
+/// Most cone sides kept for all the pieces together.
+pub const MAX_CONE: usize = 640;
+
+/// Most groups of pieces (facing the same way) an exploding solid's are
+/// culled in: so few pieces need none.
+pub const MAX_GROUPS: usize = 12;
+
+/// The directions pieces are grouped by: the icosahedron's vertices for
+/// many of them, the axes for some, one group for a few.
+fn group_seeds(n: usize) -> Vec<Vec3A> {
+    if n >= 24 {
+        let mut s = Vec::with_capacity(12);
+        for a in [-1.0, 1.0] {
+            for b in [-PHI, PHI] {
+                s.extend(cyclic(0.0, a, b).map(|v| v.normalize()));
+            }
+        }
+        s
+    } else if n >= 10 {
+        vec![Vec3A::X, Vec3A::NEG_X, Vec3A::Y, Vec3A::NEG_Y, Vec3A::Z, Vec3A::NEG_Z]
+    } else {
+        vec![Vec3A::Z]
+    }
+}
+
+/// Directions sampled to find each piece's neighbours.
+const CONE_SAMPLES: usize = 2048;
+/// The angle added to each cone's widest (to its polygon's corners,
+/// exact) for the truncation's drift before they are found again.
+const CONE_MARGIN: f32 = 0.05;
+/// A face counts as a cone's neighbour if it comes this close (a share of
+/// the largest w . x) to winning a sampled direction of the cone: every
+/// face that borders it, however small, and a few more (then dropped: only
+/// the polygon's own edges are kept).
+const NEIGHBOUR_SLACK: f32 = 0.15;
+
+/// The smallest ball (centre `h` along the axis, radius) holding the
+/// points `(along the axis, away from it)` of a region turned about the
+/// axis (its corners: the farthest of it from any point on the axis).
+pub fn plate_ball(corners: &[(f32, f32)]) -> (f32, f32) {
+    let lo = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min).min(1.0);
+    let hi = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max).max(lo);
+    (0..=64)
+        .map(|k| {
+            let h = lo + (hi - lo) * k as f32 / 64.0;
+            let r = corners.iter().map(|&(x, y)| ((x - h) * (x - h) + y * y).sqrt()).fold(0.0f32, f32::max);
+            // (a hair over, for rounding)
+            (h, r * 1.0001 + 1e-5)
+        })
+        .fold((0.0, f32::INFINITY), |a, b| if b.1 < a.1 { b } else { a })
 }
 
 impl Polyhedron {
@@ -480,7 +588,348 @@ impl Polyhedron {
             cut_axes: [Vec3A::ZERO; MAX_CUTS],
             cut_offs: [0.0; MAX_CUTS],
             n_cut: 0,
+            burst: 0.0,
+            pieces: [Vec3A::ZERO; MAX_PIECES],
+            n_pieces: 0,
+            piece_n: [Vec3A::ZERO; MAX_PIECES],
+            piece_ball: [(0.0, 1.0); MAX_PIECES],
+            piece_o: [1.0; MAX_PIECES],
+            piece_axis: [u8::MAX; MAX_PIECES],
+            piece_dish: [(0.0, 0.0); MAX_PIECES],
+            piece_cos: [0.0; MAX_PIECES],
+            piece_face: [0; MAX_PIECES],
+            groups: [(0, 0); MAX_GROUPS],
+            n_groups: 0,
+            group_ball: [(Vec3A::ZERO, 0.0); MAX_GROUPS],
+            cone: [Vec3A::ZERO; MAX_CONE],
+            cone_at: [(0, 0); MAX_PIECES],
+            cone_all: true,
+            cone_g: [0; MAX_CONE],
+            sampled_trunc: f32::NAN,
         }
+    }
+
+    /// The solid exploded `b` circumradii ([`Self::set_burst`]).
+    pub fn with_burst(mut self, b: f32) -> Self {
+        self.set_burst(b);
+        self
+    }
+
+    /// Explode the solid: each face's piece (the solid within the face's
+    /// cone from the centre) flies `b` circumradii out along the face's
+    /// normal, 0 (whole) to [`BURST_MAX`].
+    pub fn set_burst(&mut self, b: f32) {
+        let b = if b.is_finite() { b.clamp(0.0, BURST_MAX) } else { 0.0 };
+        let was = self.burst;
+        self.burst = if b < 1e-4 { 0.0 } else { b };
+        // (the pieces don't depend on how far they have flown: only made
+        // when it starts or stops exploding, or the truncation changes)
+        if (was == 0.0) != (self.burst == 0.0) {
+            self.sampled_trunc = f32::NAN;
+            self.refresh_pieces();
+        } else if was != self.burst {
+            self.refresh_group_balls();
+        }
+    }
+
+    /// How far the pieces have flown, circumradii (0 = whole).
+    pub fn burst(&self) -> f32 {
+        self.burst
+    }
+
+    /// The furthest the solid reaches from its centre, circumradii: 1,
+    /// more while it explodes.
+    pub fn reach(&self) -> f32 {
+        1.0 + self.burst
+    }
+
+    /// The pieces' face normals over their offsets, for the GPU (none
+    /// while whole).
+    pub fn pieces(&self) -> &[Vec3A] {
+        &self.pieces[..self.n_pieces]
+    }
+
+    /// The pieces' balls (centre along the normal, radius), for the GPU.
+    pub fn piece_balls(&self) -> &[(f32, f32)] {
+        &self.piece_ball[..self.n_pieces]
+    }
+
+    /// The pieces' cone sides (unit normals; each piece's run start and
+    /// length), for the GPU.
+    pub fn cone_sides(&self) -> (&[Vec3A], &[(u16, u16)]) {
+        let used = self.cone_at[..self.n_pieces].iter().map(|&(s, l)| (s + l) as usize).max().unwrap_or(0);
+        (&self.cone[..used], &self.cone_at[..self.n_pieces])
+    }
+
+    /// Every other piece's face is a side of each cone (no neighbour lists).
+    pub fn cone_all(&self) -> bool {
+        self.cone_all
+    }
+
+    /// The pieces' groups (balls: centre, radius; runs: start, length),
+    /// for the GPU.
+    pub fn piece_groups(&self) -> impl Iterator<Item = ((Vec3A, f32), (u8, u8))> + '_ {
+        self.group_ball[..self.n_groups].iter().copied().zip(self.groups[..self.n_groups].iter().copied())
+    }
+
+    /// The pieces' plates, for the GPU: each face's offset and dish
+    /// (centre distance, radius; radius 0: none).
+    pub fn piece_plates(&self) -> impl Iterator<Item = (f32, (f32, f32))> + '_ {
+        (0..self.n_pieces).map(|f| (self.piece_o[f], self.piece_dish[f]))
+    }
+
+    fn refresh_pieces(&mut self) {
+        if self.burst == 0.0 {
+            self.n_pieces = 0;
+            return;
+        }
+        let faces = self.face_planes();
+        let n = faces.len().min(MAX_PIECES);
+        let same = n == self.n_pieces && (self.trunc - self.sampled_trunc).abs() <= RESAMPLE_TRUNC;
+        if !same {
+            // the groups: each piece with the seed it faces most
+            let seeds = group_seeds(n);
+            let mut order: Vec<(usize, usize)> = (0..n)
+                .map(|k| {
+                    let d = faces[k].0;
+                    let g = (0..seeds.len()).fold(0, |b, g| if seeds[g].dot(d) > seeds[b].dot(d) { g } else { b });
+                    (g, k)
+                })
+                .collect();
+            order.sort_unstable();
+            self.n_groups = 0;
+            for (slot, &(g, k)) in order.iter().enumerate() {
+                self.piece_face[slot] = k as u8;
+                if slot == 0 || order[slot - 1].0 != g {
+                    self.groups[self.n_groups] = (slot as u8, 0);
+                    self.n_groups += 1;
+                }
+                self.groups[self.n_groups - 1].1 += 1;
+            }
+        }
+        self.n_pieces = n;
+        // (face_planes: the axes, their twins, then the cuts and theirs)
+        let n_axes = if self.symmetric { 2 * self.n } else { self.n };
+        for slot in 0..n {
+            let k = self.piece_face[slot] as usize;
+            let (nf, d) = faces[k];
+            self.pieces[slot] = nf / d.max(1e-4);
+            self.piece_n[slot] = nf.normalize_or_zero();
+            self.piece_o[slot] = d;
+            self.piece_axis[slot] = if k < n_axes { (k % self.n) as u8 } else { u8::MAX };
+        }
+        if same {
+            // (the same neighbours' planes, where the faces are now)
+            if !self.cone_all {
+                for f in 0..n {
+                    let (s, l) = self.cone_at[f];
+                    for c in s as usize..(s + l) as usize {
+                        self.cone[c] = (self.pieces[self.cone_g[c] as usize] - self.pieces[f]).normalize_or_zero();
+                    }
+                }
+            }
+            self.refresh_balls();
+            return;
+        }
+        self.sampled_trunc = self.trunc;
+        // each piece's neighbours: the faces that come close to winning
+        // (largest w . x) a sampled direction it wins (a bit set per piece)
+        let mut near = [[0u64; MAX_PIECES.div_ceil(64)]; MAX_PIECES];
+        let ws = &self.pieces[..n];
+        let slack = NEIGHBOUR_SLACK * ws.iter().map(|w| w.length()).fold(0.0f32, f32::max);
+        for i in 0..CONE_SAMPLES {
+            // (a Fibonacci sphere: evenly spread)
+            let z = 1.0 - (2.0 * i as f32 + 1.0) / CONE_SAMPLES as f32;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let a = i as f32 * 2.399_963;
+            let x = Vec3A::new(r * a.cos(), r * a.sin(), z);
+            let mut f = 0;
+            for g in 1..n {
+                if ws[g].dot(x) > ws[f].dot(x) {
+                    f = g;
+                }
+            }
+            let top = ws[f].dot(x);
+            for g in 0..n {
+                if g != f && ws[g].dot(x) >= top - slack {
+                    near[f][g / 64] |= 1 << (g % 64);
+                    near[g][f / 64] |= 1 << (f % 64);
+                }
+            }
+        }
+        // each cone's sides: of those, only the polygon's own edges (the
+        // planes that meet another at a corner of the cone), and its widest
+        // angle, to the corners
+        let mut sides: Vec<(usize, Vec3A)> = Vec::with_capacity(32);
+        let mut keep: Vec<bool> = Vec::with_capacity(32);
+        let mut used = 0;
+        let mut fits = true;
+        for f in 0..n {
+            sides.clear();
+            for g in 0..n {
+                if near[f][g / 64] & (1 << (g % 64)) != 0 {
+                    sides.push((g, (ws[g] - ws[f]).normalize_or_zero()));
+                }
+            }
+            keep.clear();
+            keep.resize(sides.len(), false);
+            let nf = self.piece_n[f];
+            let mut cos = 1.0f32;
+            for i in 0..sides.len() {
+                for j in i + 1..sides.len() {
+                    let c = sides[i].1.cross(sides[j].1);
+                    if c.length_squared() < 1e-10 {
+                        continue;
+                    }
+                    let c = c.normalize();
+                    let ray = if c.dot(nf) < 0.0 { -c } else { c };
+                    if sides.iter().all(|&(_, a)| a.dot(ray) <= 1e-4) {
+                        keep[i] = true;
+                        keep[j] = true;
+                        cos = cos.min(ray.dot(nf));
+                    }
+                }
+            }
+            if !keep.contains(&true) {
+                // (no corners found: every candidate, and the half space)
+                keep.fill(true);
+                cos = -1.0;
+            }
+            let t = cos.clamp(-1.0, 1.0).acos() + CONE_MARGIN;
+            self.piece_cos[f] = t.min(std::f32::consts::PI).cos();
+            let start = used;
+            for (&(g, a), _) in sides.iter().zip(&keep).filter(|(_, k)| **k) {
+                if used == MAX_CONE {
+                    fits = false;
+                    break;
+                }
+                self.cone[used] = a;
+                self.cone_g[used] = g as u8;
+                used += 1;
+            }
+            self.cone_at[f] = (start as u16, (used - start) as u16);
+        }
+        // (every other face as a side if they don't all fit)
+        self.cone_all = !fits;
+        if self.cone_all {
+            self.cone_at[..n].fill((0, 0));
+        }
+        self.refresh_balls();
+    }
+
+    /// Each piece's dish and ball (they follow the curvature too): the
+    /// plate sits in its cone, inside the unit sphere, between its face's
+    /// plane and a shell's depth under it (or under its bulge or dish).
+    fn refresh_balls(&mut self) {
+        let c = self.curve;
+        let tip = self.tip_radius();
+        for f in 0..self.n_pieces {
+            let o = self.piece_o[f];
+            let k = self.piece_axis[f] as usize;
+            self.piece_dish[f] = if c < 0.0 && k < self.n { self.dish[k] } else { (0.0, 0.0) };
+            let cos_t = self.piece_cos[f];
+            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+            let mut corners = [(0.0f32, 0.0f32); 5];
+            let mut m = 0;
+            if c == 0.0 {
+                // (the slab between the plane and a shell under it, in the
+                // cone and the sphere)
+                for x in [o - SHELL, o] {
+                    let side = if cos_t > 1e-3 { x * sin_t / cos_t } else { f32::INFINITY };
+                    corners[m] = (x, 0.0);
+                    corners[m + 1] = (x, side.min((1.0 - x * x).max(0.0).sqrt()));
+                    m += 2;
+                }
+                if cos_t > o - SHELL && cos_t < o {
+                    corners[m] = (cos_t, sin_t);
+                    m += 1;
+                }
+            } else {
+                // (the shell between the sphere and the deepest the plate
+                // goes: the plane's bound under a bulge, or the dish's, the
+                // plane's or the tip sphere's, scaled back)
+                let r0 = if c > 0.0 {
+                    (1.0 - c) * o + c - SHELL
+                } else {
+                    let (cd, r) = self.piece_dish[f];
+                    let floor = if r > 0.0 { o.min(cd - r) } else { o };
+                    (floor / tip).min(1.0) - SHELL
+                };
+                let r0 = r0.max(0.0);
+                corners = [(r0, 0.0), (r0 * cos_t, r0 * sin_t), (1.0, 0.0), (cos_t, sin_t), (1.0, 0.0)];
+                m = 4;
+            }
+            self.piece_ball[f] = plate_ball(&corners[..m]);
+        }
+        self.refresh_group_balls();
+    }
+
+    /// Each group's ball, holding its pieces' where they have flown to.
+    fn refresh_group_balls(&mut self) {
+        for g in 0..self.n_groups {
+            let (s, l) = self.groups[g];
+            let run = s as usize..(s + l) as usize;
+            let at = |f: usize| self.piece_n[f] * (self.piece_ball[f].0 + self.burst);
+            let c = run.clone().map(at).sum::<Vec3A>() / l.max(1) as f32;
+            let r = run.map(|f| (at(f) - c).length() + self.piece_ball[f].1).fold(0.0f32, f32::max);
+            self.group_ball[g] = (c, r * 1.0001 + 1e-5);
+        }
+    }
+
+    /// Piece `f`'s distance at `p` (exploded), or anything at least
+    /// `best` once it is sure to be no nearer.
+    #[inline(always)]
+    fn piece(&self, f: usize, p: Vec3A, best: f32) -> f32 {
+        self.piece_sides(f, p, best, self.cone_all)
+    }
+
+    /// [`Self::piece`], with every other face as a side of its cone or only
+    /// the polygon's edges (the same cone).
+    #[inline(always)]
+    fn piece_sides(&self, f: usize, p: Vec3A, best: f32, all: bool) -> f32 {
+        let nf = self.piece_n[f];
+        let q = p - nf * self.burst;
+        // its cone's sides first (each a plane through the centre: exact)
+        let mut d = f32::NEG_INFINITY;
+        if all {
+            let wf = self.pieces[f];
+            for (g, &wg) in self.pieces[..self.n_pieces].iter().enumerate() {
+                if g != f {
+                    let a = wg - wf;
+                    d = d.max(q.dot(a) / a.length().max(1e-6));
+                }
+            }
+        } else {
+            let (s, l) = self.cone_at[f];
+            for a in &self.cone[s as usize..(s + l) as usize] {
+                d = d.max(q.dot(*a));
+            }
+        }
+        if d >= best {
+            return d;
+        }
+        // then the plate: its face alone (flat, bulged or dished) and a
+        // shell's depth under it
+        let o = self.piece_o[f];
+        let e = if self.curve == 0.0 {
+            q.dot(nf) - o
+        } else if self.curve > 0.0 {
+            let flat = q.dot(nf) - o;
+            flat + self.curve * (q.length() - 1.0 - flat)
+        } else {
+            let tip = self.tip_radius();
+            let p = q * tip;
+            let pp = p.length_squared();
+            let x = p.dot(nf);
+            let mut m = (x - o).max(pp.sqrt() - tip);
+            let (cd, r) = self.piece_dish[f];
+            if r > 0.0 {
+                let dx = x - cd;
+                m = m.max(r - ((pp - x * x).max(0.0) + dx * dx).sqrt());
+            }
+            m / tip
+        };
+        d.max(e.max(-e - SHELL))
     }
 
     /// The solid with curvature `c` ([`CURVATURE_RANGE`]): positive bulges
@@ -499,6 +948,7 @@ impl Polyhedron {
         }
         self.curve = c / CURVATURE_RANGE.1;
         self.refresh_dishes();
+        self.refresh_balls();
     }
 
     fn refresh_dishes(&mut self) {
@@ -573,6 +1023,7 @@ impl Polyhedron {
         }
         self.inradius = self.offs[..self.n].iter().chain(&self.cut_offs[..self.n_cut]).copied().fold(f32::INFINITY, f32::min);
         self.refresh_dishes();
+        self.refresh_pieces();
     }
 
     /// Truncation factor, [`TRUNCATION_RANGE`].
@@ -649,8 +1100,111 @@ impl Polyhedron {
     /// intersect the flat solid with the outsides of the dish spheres, cut
     /// the vertex points off with the tip sphere and scale back up by as
     /// much ([`TIP_CUT`]). Either way the solid stays inside its circumsphere.
+    ///
+    /// Exploding, it is the union of the pieces, each its face's plate: the
+    /// face alone (flat, bulged or dished) down to a shell [`SHELL`] under
+    /// it, cut to the face's polygon by its cone (the bound of the cone's
+    /// sides, each a plane through the centre, is exact) and moved out along
+    /// the face's normal. Each piece sits in a ball ([`plate_ball`]): the one whose ball is nearest is measured first,
+    /// then only those whose ball is nearer than the best so far (the
+    /// others are sure to be further: the result stays a bound).
     #[inline(always)]
     pub fn eval(&self, p: Vec3A) -> f32 {
+        if self.burst == 0.0 {
+            return self.eval_whole(p);
+        }
+        let ball = |f: usize| {
+            let (h, r) = self.piece_ball[f];
+            (p - self.piece_n[f] * (h + self.burst)).length() - r
+        };
+        // the nearest group's nearest piece first
+        let mut glb = [0.0f32; MAX_GROUPS];
+        let mut near = 0;
+        for (g, &(c, r)) in self.group_ball[..self.n_groups].iter().enumerate() {
+            glb[g] = (p - c).length() - r;
+            if glb[g] < glb[near] {
+                near = g;
+            }
+        }
+        let (s, l) = self.groups[near];
+        let (mut first, mut lo) = (s as usize, f32::INFINITY);
+        for f in s as usize..(s + l) as usize {
+            let d = ball(f);
+            if d < lo {
+                (first, lo) = (f, d);
+            }
+        }
+        // (each piece no nearer than its ball either: the larger of the two
+        // bounds, which steps much further through the empty space between
+        // the pieces)
+        let mut best = self.piece(first, p, f32::INFINITY).max(lo);
+        // then only the groups, and in them the pieces, nearer than that
+        for (g, &(s, l)) in self.groups[..self.n_groups].iter().enumerate() {
+            if glb[g] < best {
+                for f in s as usize..(s + l) as usize {
+                    let d = ball(f);
+                    if f != first && d < best {
+                        best = best.min(self.piece(f, p, best).max(d));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// The pieces a ray (in the solid's frame, `rd` a unit vector) can hit
+    /// between `t0` and `t1`: those whose balls, `pad` wider, it meets there
+    /// (a bit per piece), and the stretch of it inside any of them (`None`:
+    /// none).
+    pub fn pieces_hit(&self, ro: Vec3A, rd: Vec3A, t0: f32, t1: f32, pad: f32) -> Option<(u128, f32, f32)> {
+        let (mut mask, mut lo, mut hi) = (0u128, f32::INFINITY, f32::NEG_INFINITY);
+        for f in 0..self.n_pieces {
+            let (h, r) = self.piece_ball[f];
+            let oc = ro - self.piece_n[f] * (h + self.burst);
+            let b = oc.dot(rd);
+            let r = r + pad;
+            let disc = b * b - (oc.length_squared() - r * r);
+            if disc < 0.0 {
+                continue;
+            }
+            let q = disc.sqrt();
+            let (a, z) = (-b - q, -b + q);
+            if z < t0 || a > t1 {
+                continue;
+            }
+            mask |= 1 << f;
+            lo = lo.min(a);
+            hi = hi.max(z);
+        }
+        (mask != 0).then_some((mask, lo, hi))
+    }
+
+    /// [`Self::eval`] of only the pieces in `mask` (a bit each), or anything
+    /// at least `best` once they are sure to be no nearer: for a ray that
+    /// can hit no others ([`Self::pieces_hit`]).
+    pub fn eval_pieces(&self, p: Vec3A, mask: u128, mut best: f32) -> f32 {
+        let mut m = mask;
+        while m != 0 {
+            let f = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (h, r) = self.piece_ball[f];
+            let ball = (p - self.piece_n[f] * (h + self.burst)).length() - r;
+            if ball < best {
+                best = best.min(self.piece(f, p, best).max(ball));
+            }
+        }
+        best
+    }
+
+    /// [`Self::eval`] measuring every piece, each cut by every other face
+    /// (as it was before the balls and neighbours; for the tests).
+    #[cfg(test)]
+    fn eval_every_piece(&self, p: Vec3A) -> f32 {
+        (0..self.n_pieces).map(|f| self.piece_sides(f, p, f32::INFINITY, true)).fold(f32::INFINITY, f32::min)
+    }
+
+    #[inline(always)]
+    fn eval_whole(&self, p: Vec3A) -> f32 {
         if self.curve == 0.0 {
             self.eval_flat(p)
         } else if self.curve > 0.0 {
@@ -951,5 +1505,200 @@ mod tests {
         // unturned, the model's y axis is the world's vertical
         assert!((inverse_rotation(0.0, 0.0).transpose() * Vec3A::Y).abs_diff_eq(Vec3A::Z, 1e-6));
         assert_eq!(MODEL_TO_WORLD.determinant(), 1.0, "a rotation, not a mirror");
+    }
+
+    /// `cargo test --release --lib explode_cost -- --ignored --nocapture`:
+    /// nanoseconds per distance, whole and exploded, by solid.
+    #[test]
+    #[ignore]
+    fn explode_cost() {
+        let pts: Vec<Vec3A> = (0..20_000)
+            .map(|i| {
+                let f = i as f32;
+                Vec3A::new((f * 0.37).sin(), (f * 0.71).cos(), (f * 0.13).sin()) * (0.2 + 3.0 * (f * 0.017).sin().abs())
+            })
+            .collect();
+        let time = |p: &Polyhedron| {
+            let t = std::time::Instant::now();
+            let mut acc = 0.0f32;
+            for _ in 0..5 {
+                for &q in &pts {
+                    acc += p.eval(std::hint::black_box(q));
+                }
+            }
+            std::hint::black_box(acc);
+            t.elapsed().as_nanos() as f64 / (5 * pts.len()) as f64
+        };
+        let (mut sum_whole, mut sum_burst) = (0.0, 0.0);
+        for k in SolidKind::ALL {
+            let whole = Polyhedron::new(k).with_curvature(3.0);
+            let burst = whole.with_burst(BURST_DEFAULT * 0.7);
+            let (a, b) = (time(&whole), time(&burst));
+            sum_whole += a;
+            sum_burst += b;
+            println!("{k:?}: {} pieces, whole {a:.0} ns, exploded {b:.0} ns ({:.1}x)", burst.pieces().len(), b / a);
+        }
+        println!("total: whole {sum_whole:.0} ns, exploded {sum_burst:.0} ns ({:.1}x)", sum_burst / sum_whole);
+        // remaking the pieces as the truncation moves (every frame it changes)
+        for k in [SolidKind::Cube, SolidKind::Icosidodecahedron, SolidKind::RhombicTriacontahedron] {
+            let mut s = Polyhedron::new(k).with_burst(1.0);
+            let t = std::time::Instant::now();
+            for i in 0..200 {
+                s.set_truncation(0.2 + 0.001 * i as f32);
+            }
+            println!("{k:?}: {} pieces, {:.0} us per truncation change", s.pieces().len(), t.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
+    }
+
+    #[test]
+    fn exploding_flies_the_faces_apart() {
+        for k in SolidKind::ALL {
+            for (curve, trunc) in [(0.0, 0.0), (5.0, 0.0), (-6.0, 0.0), (0.0, 0.5)] {
+                let whole = Polyhedron::new(k).with_curvature(curve).with_truncation(trunc);
+                assert_eq!(whole.reach(), 1.0);
+                // barely apart: the same solid, but for slivers
+                let near = whole.with_burst(1e-3);
+                for i in 0..300 {
+                    let p = Vec3A::new((i % 7) as f32 - 3.0, (i / 7 % 7) as f32 - 3.0, (i / 49) as f32 - 3.0) * 0.3 + Vec3A::splat(0.013);
+                    // (against the hollow solid's distance)
+                    let a = whole.eval(p);
+                    let (a, b) = (a.max(-a - SHELL), near.eval(p));
+                    // (inside: inside, or on a seam between pieces; outside:
+                    // outside, the plates' bound looser near the corners)
+                    assert!(if a < -0.01 { b < 0.005 && b > a - 0.01 } else { a > 0.01 && b > 0.0 || a.abs() <= 0.01 }, "{k:?} {curve} {trunc} at {p:?}: {a} vs {b}");
+                }
+                let b = BURST_MAX;
+                let apart = whole.with_burst(b);
+                assert_eq!(apart.reach(), 1.0 + b);
+                // the centre is empty, each face's plate has flown out, and
+                // behind it, hollow
+                assert!(apart.eval(Vec3A::ZERO) > 0.5, "{k:?}: hollow");
+                for (n, o) in whole.face_planes() {
+                    let plate = (0..=200).map(|j| apart.eval(n * (j as f32 / 200.0 + b))).fold(f32::INFINITY, f32::min);
+                    assert!(plate < 0.0, "{k:?} {curve} {trunc}: the face's plate along {n:?}");
+                    if curve == 0.0 {
+                        let behind = apart.eval(n * (o * 0.5 + b));
+                        assert!(behind > 0.0, "{k:?} {trunc}: nothing behind the face: {behind}");
+                    }
+                }
+                // nothing beyond its reach, and the bound holds along rays
+                for i in 0..200 {
+                    let dir = Vec3A::new((i as f32 * 1.7).sin(), (i as f32 * 2.3).cos(), (i as f32 * 0.7).sin() - 0.2).normalize();
+                    assert!(apart.eval(dir * (apart.reach() + 0.01)) > 0.0);
+                }
+            }
+        }
+        assert_eq!(Polyhedron::new(SolidKind::Cube).with_burst(99.0).burst(), BURST_MAX);
+        assert_eq!(Polyhedron::new(SolidKind::Cube).with_burst(f32::NAN).burst(), 0.0);
+    }
+
+    #[test]
+    fn skipping_far_pieces_changes_nothing_near_them() {
+        for k in SolidKind::ALL {
+            // (the last two: the truncation moved since the cones were
+            // measured, just short of measuring them again, either way)
+            for (curve, trunc, drift) in [(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (-6.0, 0.0, 0.0), (0.0, 0.5, 0.0), (3.0, 0.3, 0.0199), (0.0, 0.6, -0.0199)] {
+                for b in [0.01, BURST_MAX] {
+                    let mut s = Polyhedron::new(k).with_curvature(curve).with_truncation(trunc).with_burst(b);
+                    if drift != 0.0 {
+                        let sampled = s.sampled_trunc;
+                        s.set_truncation(trunc + drift);
+                        assert_eq!(s.sampled_trunc, sampled, "{k:?}: not measured again");
+                    }
+                    let trunc = trunc + drift;
+                    let mut near = 0;
+                    for i in 0..300 {
+                        let f = i as f32;
+                        let jitter = Vec3A::new((f * 0.37).sin(), (f * 0.71).cos(), (f * 0.13).sin());
+                        // (every other point near a piece)
+                        let p = if i % 2 == 0 {
+                            jitter.normalize() * (0.05 + (1.0 + b) * 1.2 * (f * 0.0173).sin().abs())
+                        } else {
+                            s.piece_n[i / 2 % s.n_pieces] * (b + 0.15 + 0.95 * (f * 0.0173).sin().abs()) + jitter * 0.25
+                        };
+                        let (fast, all) = (s.eval(p), s.eval_every_piece(p));
+                        let what = format!("{k:?} curve {curve} trunc {trunc} burst {b} at {p:?}");
+                        // inside the same pieces, so the surface is where it was
+                        if all.abs() > 1e-4 {
+                            assert_eq!(fast < 0.0, all < 0.0, "{what}: {fast} vs {all}");
+                        }
+                        // and no further than the pieces are (nothing inside
+                        // them within that distance)
+                        if all > 0.0 && all < 0.1 {
+                            near += 1;
+                            for j in 0..64 {
+                                let z = 1.0 - (2.0 * j as f32 + 1.0) / 64.0;
+                                let r = (1.0 - z * z).max(0.0).sqrt();
+                                let a = j as f32 * 2.399_963;
+                                let dir = Vec3A::new(r * a.cos(), r * a.sin(), z);
+                                for k in [0.5, 0.9, 0.99] {
+                                    let q = p + dir * fast * k;
+                                    assert!(s.eval_every_piece(q) > -1e-4, "{what}: inside a piece {} away, under {fast}", fast * k);
+                                }
+                            }
+                        }
+                    }
+                    assert!(near >= 2, "{k:?} {curve} {trunc} {b}: sampled near the pieces ({near})");
+                    // every piece's points inside its ball
+                    for f in 0..s.n_pieces {
+                        let (h, r) = s.piece_ball[f];
+                        let c = s.piece_n[f] * (h + b);
+                        for i in 0..60 {
+                            let g = i as f32;
+                            let q = c + Vec3A::new((g * 0.61).sin(), (g * 0.29).cos(), (g * 0.83).sin()) * (r + 0.3) * ((g * 0.11).sin().abs());
+                            if s.piece(f, q, f32::INFINITY) < 0.0 {
+                                assert!((q - c).length() <= r, "{k:?}: piece {f} outside its ball");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // a disc's ball is about as wide as the disc
+        let (h, r) = plate_ball(&[(0.5, 0.0), (0.5, 0.3), (0.42, 0.0), (0.42, 0.25)]);
+        assert!(r < 0.31 && (0.42..=0.5).contains(&h), "{h} {r}");
+    }
+
+    #[test]
+    fn plates_stay_in_their_balls_as_the_truncation_drifts() {
+        for k in [SolidKind::Tetrahedron, SolidKind::Cube, SolidKind::Dodecahedron, SolidKind::RhombicTriacontahedron] {
+            for curve in [0.0, 4.0, -6.0] {
+                let mut s = Polyhedron::new(k).with_curvature(curve).with_burst(1.0);
+                for step in 0..=60 {
+                    s.set_truncation(step as f32 / 60.0);
+                    let inside = |f: usize, q: Vec3A| {
+                        let (h, r) = s.piece_ball[f];
+                        (q - s.piece_n[f] * (h + s.burst)).length() <= r + 1e-4
+                    };
+                    let what = format!("{k:?} curve {curve} trunc {}", s.trunc);
+                    // the flat plates' corners: the polygon's, and a shell under them
+                    if curve == 0.0 {
+                        let faces = s.face_planes();
+                        for v in s.vertices() {
+                            for f in 0..s.n_pieces {
+                                let (n, o) = &faces[s.piece_face[f] as usize];
+                                if (v.dot(*n) - o).abs() < 1e-3 {
+                                    let out = n.normalize() * s.burst;
+                                    assert!(inside(f, v + out), "{what}: piece {f}'s corner {v:?}");
+                                    assert!(inside(f, v * ((o - SHELL) / o) + out), "{what}: piece {f}'s inner corner");
+                                }
+                            }
+                        }
+                    }
+                    // any piece's points
+                    for f in 0..s.n_pieces {
+                        let (h, r) = s.piece_ball[f];
+                        let c = s.piece_n[f] * (h + s.burst);
+                        for i in 0..80 {
+                            let g = i as f32 + step as f32 * 0.37;
+                            let q = c + Vec3A::new((g * 0.61).sin(), (g * 0.29).cos(), (g * 0.83).sin()) * (r + 0.3) * ((g * 0.11).sin().abs());
+                            if s.piece(f, q, f32::INFINITY) < 0.0 {
+                                assert!(inside(f, q), "{what}: piece {f}'s point {q:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

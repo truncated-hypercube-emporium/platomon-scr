@@ -11,7 +11,8 @@
 //! idle, flat at half load, `VALUE` at full load). `TRUNCATION` is a factor
 //! from 0 to 1, alone (fixed), as `VALUE@INPUT` (none when idle, `VALUE` at
 //! full load) or `VALUE@INPUT@inv` (inverted: `VALUE` when idle, none at
-//! full load). [`Drives`] turns the metrics' channels into each solid's
+//! full load). `SIZE@explode` explodes the solid over the top tenth of its
+//! size range (its faces fly apart, 1.5 times its diameter at the top). [`Drives`] turns the metrics' channels into each solid's
 //! channel every frame.
 
 use std::collections::VecDeque;
@@ -159,6 +160,9 @@ pub fn truncation_text(t: f32) -> String {
 /// The truncation field's inverted marker: `VALUE@INPUT@inv`.
 const INV: &str = "inv";
 
+/// The size field's explode marker: `SIZE@explode`.
+const EXPLODE: &str = "explode";
+
 /// A solid's truncation setting.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Trunc {
@@ -249,6 +253,9 @@ pub struct Binding {
     pub truncation: f32,
     /// The truncation input is inverted: the factor when idle, none at full load.
     pub trunc_invert: bool,
+    /// Over the top tenth of its size range the solid explodes
+    /// ([`crate::scene::burst_at`]).
+    pub explode: bool,
 }
 
 impl Eq for Binding {}
@@ -264,6 +271,7 @@ impl Binding {
             curve_both: false,
             truncation: 0.0,
             trunc_invert: false,
+            explode: false,
         }
     }
 
@@ -280,7 +288,12 @@ impl Binding {
             v if v.eq_ignore_ascii_case("auto") => None,
             v => Some(SolidKind::from_id(v).ok_or_else(|| format!("unknown solid '{v}' (see --list solids)"))?),
         };
-        let size = Input::parse(f[1])?;
+        let (size, explode) = match f[1].rsplit_once('@') {
+            Some((m, e)) if e.trim().eq_ignore_ascii_case(EXPLODE) => (m, true),
+            Some((_, e)) => return Err(format!("size '{}': '@{e}' (only SIZE@{EXPLODE})", f[1])),
+            None => (f[1], false),
+        };
+        let size = Input::parse(size)?;
         let at = |k: usize, d: &Input| f.get(k).map_or(Ok(d.clone()), |v| Input::parse(v));
         let (curvature, curve_in, curve_both) = match f.get(5) {
             Some(v) => parse_curvature(v).map_err(|e| format!("'{s}': {e}"))?,
@@ -294,7 +307,7 @@ impl Binding {
         if inputs.iter().all(|i| i.metric.is_none()) {
             return Err(format!("'{s}': a solid needs at least one input"));
         }
-        Ok(Self { solid, inputs, curvature, curve_both, truncation, trunc_invert })
+        Ok(Self { solid, inputs, curvature, curve_both, truncation, trunc_invert, explode })
     }
 
     /// Its curvature setting.
@@ -311,7 +324,10 @@ impl Binding {
     /// set (curvature `0` when only truncation is).
     pub fn text(&self) -> String {
         let shape = self.solid.map_or("auto", |k| k.id());
-        let inputs: Vec<String> = self.inputs[..4].iter().map(Input::text).collect();
+        let mut inputs: Vec<String> = self.inputs[..4].iter().map(Input::text).collect();
+        if self.explode {
+            inputs[0] = format!("{}@{EXPLODE}", inputs[0]);
+        }
         let trunc = &self.inputs[5];
         let trunc_tail = match (trunc.metric.is_some(), self.truncation != 0.0) {
             (false, false) => String::new(),
@@ -611,6 +627,13 @@ mod tests {
         assert!(Binding::parse("auto|fan").is_err());
         assert_eq!(Binding::parse("auto|cpu-temp|cpu:2|gpu-volt").unwrap().text(), "auto|cpu-temp|cpu:2|gpu-volt|off");
         assert_eq!(Input::parse("DELTA:gpu").unwrap().text(), "delta:gpu");
+        // exploding: marked on the size field, which spin and colour follow without it
+        let b = Binding::parse("cube|delta:cpu@explode").unwrap();
+        assert!(b.explode && b.inputs[1] == b.inputs[0] && b.inputs[0] == Input { metric: Some(spec("cpu")), delta: true });
+        assert_eq!(b.text(), "cube|delta:cpu@explode|delta:cpu|delta:cpu|off");
+        assert_eq!(Binding::parse(&b.text()).unwrap(), b);
+        assert!(!Binding::parse("cube|cpu").unwrap().explode);
+        assert!(Binding::parse("cube|cpu@boom").is_err());
         // curvature: fixed, or scaled by an input; only written when set
         let b = Binding::parse("auto|cpu|cpu|cpu|off|-6").unwrap();
         assert_eq!((b.curvature, b.inputs[4].clone()), (-6.0, Input::OFF));

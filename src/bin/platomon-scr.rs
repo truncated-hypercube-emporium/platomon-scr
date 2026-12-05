@@ -39,7 +39,10 @@ mod win {
 
     use platomon::aspect;
     use platomon::ascii::Ramp;
-    use platomon::audio::{Envelope, OutputMeter, Pitch, SolidLevels, bass_weighted, frequency_gradient};
+    use platomon::audio::{
+        Envelope, Heard, MAX_CHANNELS, OutputMeter, Pitch, SolidLevels, SoundChannel, SoundSource, SoundTuning, bass_weighted,
+        frequency_gradient,
+    };
     use platomon::config::{Config, SlotSpec};
     use platomon::drive::Drives;
     use platomon::clock::FrameClock;
@@ -1130,8 +1133,9 @@ mod win {
 
     /// On, range, least and most frames between moves.
     type ShiftKey = (bool, u8, u32, u32);
-    /// Halo swing, bounce by frequency, solids coloured by sound, the solids.
-    type SoundKey = (u8, bool, bool, Vec<SolidKind>);
+    /// What is listened to and its gain, halo swing, bounce by frequency,
+    /// solids coloured by sound, the solids.
+    type SoundKey = (SoundSource, [f32; MAX_CHANNELS], Vec<SoundChannel>, u8, bool, bool, Vec<SolidKind>);
 
     /// What a whole run counts, whatever is changed while it goes on.
     struct Tally {
@@ -1292,18 +1296,40 @@ mod win {
         let tag_font = if s.tag_font_random { TagFont::random(seed) } else { TagFont::Strokes };
         let mut tag_labels: Vec<String> = Vec::new();
         // Sound: the halo, and/or the solids' colours by their frequency band.
-        let halo_on = s.sound;
+        let halo_on = s.halo_shows();
         let color_sound = cfg.color_by == ColorBy::Sound && cmap.as_ref().is_some_and(|m| m.solid.is_some());
         // Light reactivity: the dynamic lights' brightness and colour by the sound
         let light_sound = cfg.dyn_react && scene.dyn_lights.moving() > 0;
         let kinds: Vec<SolidKind> = scene.solids.iter().map(|i| i.poly.kind()).collect();
-        let sound_key: SoundKey = (s.halo_swing, s.halo_bands, color_sound, kinds.clone());
-        let mut sound = (halo_on || color_sound || light_sound).then(|| {
-            if let Some((_, kept)) = old_sound.take_if(|(k, _)| *k == sound_key) {
-                return kept;
+        // Sound inputs: the channels they hear (the Inputs dialog's first)
+        metrics.set_sound_response(s.sound_response_tau());
+        let hears = metrics.hears();
+        let mut views = vec![s.sound_channel];
+        for c in hears.iter().map(|h| h.unwrap_or(s.sound_channel)) {
+            if !views.contains(&c) {
+                views.push(c);
             }
-            let places = if s.halo_bands { frequency_gradient(&kinds) } else { Vec::new() };
-            SoundHalo::new(s.halo_swing as f32 / 100.0, places, color_sound.then(|| frequency_gradient(&kinds)))
+        }
+        let sound_inputs = !hears.is_empty() && s.sound_source != SoundSource::Off;
+        // Sound colouring: the floor pattern's colours by the sound
+        let floor_sound = scene.ground.listens();
+        let sound_key: SoundKey =
+            (s.sound_source.clone(), s.channel_gains(), views.clone(), s.halo_swing, s.halo_bands, color_sound, kinds.clone());
+        let mut sound = (halo_on || color_sound || light_sound || sound_inputs || floor_sound).then(|| {
+            let mut sh = match old_sound.take_if(|(k, _)| *k == sound_key) {
+                Some((_, kept)) => kept,
+                None => {
+                    let places = if s.halo_bands { frequency_gradient(&kinds) } else { Vec::new() };
+                    SoundHalo::new(
+                        OutputMeter::spawn(s.sound_source.clone(), s.channel_gains(), &views),
+                        s.halo_swing as f32 / 100.0,
+                        places,
+                        color_sound.then(|| frequency_gradient(&kinds)),
+                    )
+                }
+            };
+            sh.tuning = s.sound_tuning();
+            sh
         });
         // Halo-only frames between renders, at the frame-rate cap (the
         // display's refresh rate unless capped lower).
@@ -1316,7 +1342,7 @@ mod win {
         // Frame counts for last-run-frames.txt (written on exit).
         let Tally { mut full_frames, mut halo_frames, mut halo_cells, mut gpu_frames, mut direct_frames, mut spent, mut shift_reach, mut shift_moves, started } = tally;
         let scene_kinds: Vec<_> = scene.solids.iter().map(|i| i.poly.kind()).collect();
-        let report = |full: u64, halo: u64, cells: u64, secs: f32, spent: &[f64; 5], sound: Option<&SoundHalo>, shift: ((i32, i32), u64), gpu: (Option<String>, u64, u64)| {
+        let report = |full: u64, halo: u64, cells: u64, secs: f32, spent: &[f64; 5], sound: Option<&SoundHalo>, shift: ((i32, i32), u64), gpu: (Option<String>, u64, u64), inputs: String| {
             let ms = |s: f64, n: u64| s * 1e3 / n.max(1) as f64;
             let halo_line = sound.filter(|s| s.range.0 <= s.range.1).map_or_else(
                 || "sound halo off\n".to_string(),
@@ -1340,7 +1366,7 @@ mod win {
                 Some(name) => format!("space heater: {name}, {} of {full} full frames on the GPU, {} presented straight to the window\n", gpu.1, gpu.2),
                 None => "space heater: off (or no Vulkan 1.1 GPU)\n".to_string(),
             };
-            let text = halo_line + &shift_line + &gpu_line + &format!(
+            let text = halo_line + &shift_line + &gpu_line + &format!("metrics at the end: {inputs}\n") + &format!(
                 "seconds {secs:.1}\nfull frames {full} ({:.1}/s)\nhalo-only frames {halo} ({:.1}/s)\n\
                  redrawn cells per halo frame {:.0}\n\
                  full frame ms: render {:.2}, compose {:.2}, draw {:.2}, present {:.2}\nhalo frame ms {:.3}\n",
@@ -1389,7 +1415,8 @@ mod win {
             stage(1);
             if QUIT.load(Ordering::SeqCst) {
                 let secs = started.elapsed().as_secs_f32();
-                report(full_frames, halo_frames, halo_cells, secs, &spent, sound.as_ref().filter(|_| halo_on), (shift_reach, shift_moves), (renderer.gpu_name().map(str::to_string), gpu_frames, direct_frames));
+                let inputs = metrics.readings().iter().map(|r| ui::short_label(r)).collect::<Vec<_>>().join(", ");
+                report(full_frames, halo_frames, halo_cells, secs, &spent, sound.as_ref().filter(|_| halo_on), (shift_reach, shift_moves), (renderer.gpu_name().map(str::to_string), gpu_frames, direct_frames), inputs);
                 stage(4);
                 drop(sound);
                 stage(5);
@@ -1466,6 +1493,15 @@ mod win {
             if let Some(raw) = collector.latest() {
                 metrics.ingest(&raw);
             }
+            // the sound since the last full frame, the halo's with it
+            let halo = sound.as_mut().map(SoundHalo::next).filter(|_| halo_on);
+            match sound.as_mut() {
+                Some(sh) => {
+                    metrics.hear(|c| sh.heard(c.unwrap_or(sh.channel())), dt);
+                    sh.clear_heard();
+                }
+                None => metrics.hear(|_| None, dt),
+            }
             metrics.tick(dt);
             drives.tick(&metrics, dt);
             let channels = drives.channels();
@@ -1480,13 +1516,15 @@ mod win {
             for (i, &t) in drives.truncations().iter().enumerate() {
                 scene.aim_truncation(i, t);
             }
+            if floor_sound && let Some(sh) = &sound {
+                scene.ground.hear(sh.loud, sh.place, dt);
+            }
             scene.update(channels, &anim, dt);
             scene.color_values(cfg.color_by, drives.color_channels(), &mut levels);
             if tags_on {
                 tag_labels.clear();
                 tag_labels.extend(drives.readings(&metrics).iter().map(|r| r.map_or_else(String::new, ui::short_label)));
             }
-            let halo = sound.as_mut().map(SoundHalo::next).filter(|_| halo_on);
             if color_sound && let Some(sh) = &sound {
                 levels.clear();
                 levels.extend_from_slice(&sh.tones);
@@ -1674,12 +1712,19 @@ mod win {
         }
     }
 
-    /// The default output device's level (halo size) and bass-weighted
+    /// The sound source's level (halo size) and bass-weighted
     /// spectrum (halo brightness), each smoothed and auto-gained. With the
     /// frequency gradient on, each solid's halo size follows its own slice of
     /// the spectrum instead: simple solids the bass, complex ones the treble.
     struct SoundHalo {
+        /// Listens to the Inputs dialog's channel (view 0), and each
+        /// channel a sound input picks.
         meter: OutputMeter,
+        /// Sensitivity, noise gate and band gains.
+        tuning: SoundTuning,
+        /// Each view's sound since the sound inputs last heard it: the
+        /// highest peak and the latest spectrum.
+        heard: Vec<Heard>,
         size: Envelope,
         bass: Envelope,
         last: Instant,
@@ -1709,10 +1754,12 @@ mod win {
     }
 
     impl SoundHalo {
-        fn new(swing: f32, places: Vec<f32>, tone_places: Option<Vec<f32>>) -> Self {
+        fn new(meter: OutputMeter, swing: f32, places: Vec<f32>, tone_places: Option<Vec<f32>>) -> Self {
             let n = places.len();
             Self {
-                meter: OutputMeter::spawn(),
+                heard: vec![Heard::default(); meter.views().count()],
+                meter,
+                tuning: SoundTuning::default(),
                 size: Envelope::new(),
                 bass: Envelope::new(),
                 last: Instant::now(),
@@ -1734,8 +1781,13 @@ mod win {
         fn next(&mut self) -> Halo {
             let dt = self.last.elapsed().as_secs_f32();
             self.last = Instant::now();
-            let bands = self.meter.bands();
-            let size = self.size.update(self.meter.take_peak(), dt);
+            for (i, h) in self.heard.iter_mut().enumerate() {
+                let now = self.tuning.apply(self.meter.take_peak(i), &self.meter.bands(i));
+                *h = Heard { peak: h.peak.max(now.peak), bands: now.bands };
+            }
+            let main = self.heard.first().cloned().unwrap_or_default();
+            let bands = main.bands;
+            let size = self.size.update(main.peak, dt);
             let bass = self.bass.update(bass_weighted(&bands), dt);
             self.loud = size;
             self.place = self.pitch.update(&bands, dt);
@@ -1756,6 +1808,24 @@ mod win {
                 self.tones.extend_from_slice(t.update(&bands, dt));
             }
             Halo { factor, lum: halo_lum(bass), reach: halo_reach(self.swing) }
+        }
+
+        /// The Inputs dialog's channel.
+        fn channel(&self) -> SoundChannel {
+            self.meter.views().next().unwrap_or_default()
+        }
+
+        /// What `channel` sounded like since the sound inputs last heard it
+        /// (`None`: not listened to).
+        fn heard(&self, channel: SoundChannel) -> Option<Heard> {
+            self.meter.views().position(|c| c == channel).and_then(|i| self.heard.get(i).cloned())
+        }
+
+        /// The sound inputs have heard it: their next peaks start afresh.
+        fn clear_heard(&mut self) {
+            for h in &mut self.heard {
+                h.peak = 0.0;
+            }
         }
     }
 

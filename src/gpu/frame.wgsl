@@ -30,13 +30,15 @@ struct Frame {
     ground1: vec4<f32>,
     // floor: offset x, y (floor frame), dot size, dot spacing
     ground2: vec4<f32>,
-    // floor: dot variability, unused
+    // floor: dot variability; the fractal's fade, reference orbit length,
+    // finest triangles (Fractal::shader)
     ground3: vec4<f32>,
     // width, height, samples per cell, bounces
     dims: vec4<u32>,
     // max steps, solids, frame seed, ramp length
     misc: vec4<u32>,
-    // floor: pattern, enabled, invert half, unused
+    // floor: pattern, enabled, invert half, the fractal (kind | zoom << 4 |
+    // largest triangles << 8)
     groundi: vec4<u32>,
     // discrete pixels: 0 off (text stream), 2 traced, 3 the overlay only (a
     // frame the CPU drew), 4 the halo redrawn over the last traced picture,
@@ -62,6 +64,8 @@ struct Frame {
     // (LightStyle::code: 0 gradient, 1 circle, 2 invisible), how many move
     // (the first ones; the sun, a circle, follows), unused
     dyn_lights: vec4<u32>,
+    // floor: colour cycle phase (turns), sound contrast gain (Ground::shade), unused
+    ground4: vec4<f32>,
 }
 
 struct Solid {
@@ -77,6 +81,10 @@ struct Solid {
     // first plane, plane count, centrally symmetric, vertex cut count
     // (truncation: the cuts follow the planes, and the dishes if curved)
     planes: vec4<u32>,
+    // exploding (src/scene/sdf.rs: Polyhedron::eval): how far the pieces
+    // have flown (circumradii; 0 = whole), where its pieces' groups start in
+    // planes (src/gpu/mod.rs: prepare), piece count, reach (circumradii)
+    burst: vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read> frame: Frame;
@@ -93,8 +101,8 @@ struct Solid {
 @group(0) @binding(5) var<storage, read_write> pixels: array<u32>;
 // what the CPU drew over them (0x00RRGGBB, the overlay rectangles' pixels)
 @group(0) @binding(6) var<storage, read> overlay: array<u32>;
-// the floor pattern's items: wave directions, raindrops or ocean waves
-// (Ground::shader_pattern)
+// the floor pattern's items: wave directions, raindrops, ocean waves or
+// the fractal's reference orbit (Ground::shader_pattern)
 @group(0) @binding(7) var<storage, read> waves: array<vec4<f32>>;
 // the halo's lines: per solid three vec4s (bounding box; first line, line
 // count, colour or NONE for the colour under it, solid as u32 bits; depth
@@ -139,13 +147,17 @@ const P_RADIAL: u32 = 7u;
 const P_QUASICRYSTAL: u32 = 8u;
 const P_RAIN: u32 = 9u;
 const P_OCEAN: u32 = 10u;
-const P_JULIA: u32 = 11u;
+const P_FRACTAL: u32 = 11u;
 const P_CLOUDS: u32 = 12u;
 const P_CARPET: u32 = 13u;
 const P_VORONOI: u32 = 14u;
 const RAIN_CELL: f32 = 12.0;
 const RAIN_TRAIN: f32 = 3.0;
-const JULIA_SCALE: f32 = 4.0;
+// the fractals (src/scene/fractal.rs: FractalKind::code)
+const F_JULIA: u32 = 0u;
+const F_MANDELBROT: u32 = 1u;
+const F_SHIP: u32 = 2u;
+const F_NEWTON: u32 = 3u;
 const NONE: u32 = 0xffffffffu;
 
 // ------------------------------------------------------------------ random numbers
@@ -168,7 +180,119 @@ fn rnd() -> f32 {
 fn sdf_local(i: u32, dc: vec3<f32>) -> f32 {
     let s = solids[i];
     let q = dc * s.params.x;
-    var p = s.rot0.xyz * q.x + s.rot1.xyz * q.y + s.rot2.xyz * q.z;
+    let p = s.rot0.xyz * q.x + s.rot1.xyz * q.y + s.rot2.xyz * q.z;
+    let burst = s.burst.x;
+    if burst <= 0.0 {
+        return solid_whole(i, p) * s.centre.w;
+    }
+    // exploding: the union of the pieces, each its face's plate cut to the
+    // face's polygon by its cone and moved out along the face's normal
+    // (src/scene/sdf.rs: Polyhedron::eval): the piece whose ball is nearest
+    // first, then only those whose ball is nearer than the best so far
+    // (the pieces are in groups facing the same way, each in a ball: the
+    // nearest group's nearest piece first, then only the groups, and in them
+    // the pieces, nearer than the best so far)
+    let groups = s.burst.y;
+    let gn = u32(planes[u32(groups)].x);
+    let g0 = u32(groups) + 1u;
+    let first = g0 + 2u * gn;
+    let count = u32(s.burst.z);
+    var glb: array<f32, 12>;
+    var gnear = 0u;
+    for (var g = 0u; g < gn; g++) {
+        let gb = planes[g0 + 2u * g];
+        glb[g] = length(p - gb.xyz) - gb.w;
+        if glb[g] < glb[gnear] {
+            gnear = g;
+        }
+    }
+    let run = planes[g0 + 2u * gnear + 1u];
+    var near = u32(run.x);
+    var lo = INF;
+    for (var f = u32(run.x); f < u32(run.x) + u32(run.y); f++) {
+        let d = piece_ball(first, f, p);
+        if d < lo {
+            lo = d;
+            near = f;
+        }
+    }
+    // (each piece no nearer than its ball either: the larger of the two)
+    var best = max(piece(s, first, count, near, p, burst, INF), lo);
+    for (var g = 0u; g < gn; g++) {
+        if glb[g] < best {
+            let r = planes[g0 + 2u * g + 1u];
+            for (var f = u32(r.x); f < u32(r.x) + u32(r.y); f++) {
+                let ball = piece_ball(first, f, p);
+                if f != near && ball < best {
+                    best = min(best, max(piece(s, first, count, f, p, burst, best), ball));
+                }
+            }
+        }
+    }
+    return best * s.centre.w;
+}
+
+// Exploding piece f's ball's distance at p (a bound on the piece's).
+fn piece_ball(first: u32, f: u32, p: vec3<f32>) -> f32 {
+    let ball = planes[first + 4u * f];
+    return length(p - ball.xyz) - ball.w;
+}
+
+// Exploding piece f's distance at p, or anything at least `best` once it
+// is sure to be no nearer: its cone's sides first, then its plate (its face
+// alone, flat, bulged or dished, down to a shell under it).
+fn piece(s: Solid, first: u32, count: u32, f: u32, p: vec3<f32>, burst: f32, best: f32) -> f32 {
+    let face = planes[first + 4u * f + 1u];
+    let axis = planes[first + 4u * f + 2u];
+    let wf = face.xyz;
+    let nf = axis.xyz;
+    let q = p - nf * burst;
+    var d = -INF;
+    if axis.w < 0.0 {
+        for (var g = 0u; g < count; g++) {
+            if g != f {
+                let a = planes[first + 4u * g + 1u].xyz - wf;
+                d = max(d, dot(q, a) / max(length(a), 1e-6));
+            }
+        }
+    } else {
+        let start = u32(face.w);
+        let len = u32(axis.w);
+        for (var k = 0u; k < len; k++) {
+            d = max(d, dot(q, planes[start + k].xyz));
+        }
+    }
+    if d >= best {
+        return d;
+    }
+    let plate = planes[first + 4u * f + 3u];
+    let o = plate.x;
+    let c = s.params.z;
+    var e = dot(q, nf) - o;
+    if c > 0.0 {
+        e = e + c * (length(q) - 1.0 - e);
+    } else if c < 0.0 {
+        let tip = s.params.w;
+        let pt = q * tip;
+        let pp = dot(pt, pt);
+        let x = dot(pt, nf);
+        var m = max(x - o, sqrt(pp) - tip);
+        if plate.z > 0.0 {
+            let dx = x - plate.y;
+            m = max(m, plate.z - sqrt(max(pp - x * x, 0.0) + dx * dx));
+        }
+        e = m / tip;
+    }
+    // (hollow: only the faces' plates, src/scene/sdf.rs: SHELL)
+    return max(d, max(e, -e - SHELL));
+}
+// An exploding solid's face plates' thickness (circumradii).
+const SHELL: f32 = 0.08;
+
+// The whole solid's distance at model point p0 (circumradius 1).
+fn solid_whole(i: u32, p0: vec3<f32>) -> f32 {
+    let s = solids[i];
+    var p = p0;
     // concave: evaluated shrunk by the tip sphere's radius, then scaled back
     // (src/scene/sdf.rs: Polyhedron::eval, TIP_CUT)
     let c = s.params.z;
@@ -225,7 +349,7 @@ fn sdf_local(i: u32, dc: vec3<f32>) -> f32 {
         }
         m = m / tip;
     }
-    return m * s.centre.w;
+    return m;
 }
 
 struct Near {
@@ -241,12 +365,13 @@ fn solids_sdf(p: vec3<f32>, mask: u32) -> Near {
             continue;
         }
         let dc = p - solids[i].centre.xyz;
-        let ds = length(dc) - solids[i].centre.w;
+        let reach = solids[i].centre.w * solids[i].burst.w;
+        let ds = length(dc) - reach;
         if ds >= best {
             continue;
         }
         var d = ds;
-        if ds <= SPHERE_SWITCH * solids[i].centre.w {
+        if ds <= SPHERE_SWITCH * reach {
             d = sdf_local(i, dc);
         }
         if d < best {
@@ -288,24 +413,75 @@ fn march_solids(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32, skip: u32) -
     }
     let pad = 1e-3 * min(end, 1e4) + 1e-3;
     var mask = 0u;
+    // (exploding solids whose pieces the ray can hit are listed: only those
+    // pieces are marched, the ones whose balls it meets; the others it can
+    // never hit, so they never need to shorten a step)
+    var listed = 0u;
+    var ncand = 0u;
     var lo = INF;
     var hi = -INF;
     for (var i = 0u; i < frame.misc.y; i++) {
         if (skip & (1u << i)) != 0u {
             continue;
         }
-        let r = solids[i].centre.w + pad;
-        let oc = ro - solids[i].centre.xyz;
+        let s = solids[i];
+        let r = s.centre.w * s.burst.w + pad;
+        let oc = ro - s.centre.xyz;
         let b = dot(oc, rd);
         let disc = b * b - (dot(oc, oc) - r * r);
         if disc < 0.0 {
             continue;
         }
         let q = sqrt(disc);
-        let t0 = -b - q;
-        let t1 = -b + q;
+        var t0 = -b - q;
+        var t1 = -b + q;
         if t1 < t || t0 > end {
             continue;
+        }
+        if s.burst.x > 0.0 {
+            // the ray in the solid's frame (circumradii)
+            let om = to_model(s, oc * s.params.x);
+            let dm = to_model(s, rd);
+            let first = pieces_at(s);
+            let count = u32(s.burst.z);
+            let start = ncand;
+            var plo = INF;
+            var phi = -INF;
+            var fits = true;
+            for (var f = 0u; f < count; f++) {
+                let ball = planes[first + 4u * f];
+                let pr = ball.w + pad * s.params.x;
+                let bo = om - ball.xyz;
+                let bb = dot(bo, dm);
+                let bd = bb * bb - (dot(bo, bo) - pr * pr);
+                if bd < 0.0 {
+                    continue;
+                }
+                let bq = sqrt(bd);
+                let b0 = (-bb - bq) * s.centre.w;
+                let b1 = (-bb + bq) * s.centre.w;
+                if b1 < t || b0 > end {
+                    continue;
+                }
+                if ncand == MAX_CAND {
+                    fits = false;
+                    break;
+                }
+                cand[ncand] = (i << 8u) | f;
+                ncand++;
+                plo = min(plo, b0);
+                phi = max(phi, b1);
+            }
+            if fits {
+                listed |= 1u << i;
+                if ncand == start {
+                    continue;
+                }
+                t0 = plo;
+                t1 = phi;
+            } else {
+                ncand = start;
+            }
         }
         mask |= 1u << i;
         lo = min(lo, t0);
@@ -316,8 +492,38 @@ fn march_solids(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32, skip: u32) -
     }
     t = max(lo, t);
     end = min(hi, end);
+    let whole = mask & ~listed;
     for (var s = 0u; s < frame.misc.x; s++) {
-        let n = solids_sdf(ro + rd * t, mask);
+        let p = ro + rd * t;
+        var n = Near(INF, 0u);
+        if whole != 0u {
+            n = solids_sdf(p, whole);
+        }
+        // the listed pieces (grouped by solid)
+        var last = NONE;
+        var sd: Solid;
+        var pm = vec3<f32>(0.0);
+        var first = 0u;
+        var count = 0u;
+        for (var k = 0u; k < ncand; k++) {
+            let e = cand[k];
+            let i = e >> 8u;
+            if i != last {
+                last = i;
+                sd = solids[i];
+                pm = to_model(sd, (p - sd.centre.xyz) * sd.params.x);
+                first = pieces_at(sd);
+                count = u32(sd.burst.z);
+            }
+            let f = e & 255u;
+            let ball = piece_ball(first, f, pm) * sd.centre.w;
+            if ball < n.d {
+                let d = max(piece(sd, first, count, f, pm, sd.burst.x, n.d * sd.params.x) * sd.centre.w, ball);
+                if d < n.d {
+                    n = Near(d, i);
+                }
+            }
+        }
         if n.d < max(1e-3 * t, 1e-4) {
             return Hit(t, n.id, true);
         }
@@ -327,6 +533,22 @@ fn march_solids(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32, skip: u32) -
         }
     }
     return MISS;
+}
+
+// Most exploding pieces a ray marches (past that, a solid's are all
+// measured at every step).
+const MAX_CAND: u32 = 32u;
+var<private> cand: array<u32, 32>;
+
+// A world vector in solid s's frame (unscaled).
+fn to_model(s: Solid, v: vec3<f32>) -> vec3<f32> {
+    return s.rot0.xyz * v.x + s.rot1.xyz * v.y + s.rot2.xyz * v.z;
+}
+
+// Where exploding solid s's pieces start in planes (after its groups).
+fn pieces_at(s: Solid) -> u32 {
+    let groups = u32(s.burst.y);
+    return groups + 1u + 2u * u32(planes[groups].x);
 }
 
 fn floor_radius(p: vec3<f32>) -> f32 {
@@ -473,25 +695,144 @@ fn ocean(uv: vec2<f32>) -> f32 {
     return clamp(s, -1.0, 1.0);
 }
 
-fn julia(uv: vec2<f32>) -> f32 {
-    var x = uv.x / JULIA_SCALE;
-    var y = uv.y / JULIA_SCALE;
-    let c = frame.pat.xy;
-    for (var n = 0u; n < u32(frame.pat.z); n++) {
-        let xx = x * x;
-        let yy = y * y;
-        if xx + yy > 16.0 {
-            // smooth escape count
-            let nu = f32(n) + 1.0 - log(log(xx + yy) * 0.5) / 0.6931472;
-            return cos_turns(nu / 6.0);
+// ------------------------------------------------------------------ fractals
+// (src/scene/fractal.rs)
+
+fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+// bands by the smoothed escape count
+fn escaped(n: u32, r2: f32) -> f32 {
+    let nu = f32(n) + 1.0 - log(log(r2) * 0.5) / 0.6931472;
+    return cos_turns(nu / 6.0 - frame.ground4.x);
+}
+
+// near the fixed point zs: the difference iterated
+fn julia_near(d0: vec2<f32>, zs: vec2<f32>, iterations: u32) -> f32 {
+    var d = d0;
+    for (var n = 0u; n < iterations; n++) {
+        let z = zs + d;
+        let r2 = dot(z, z);
+        if r2 > 16.0 {
+            return escaped(n, r2);
         }
-        let nx = xx - yy + c.x;
-        y = 2.0 * x * y + c.y;
-        x = nx;
+        d = cmul(2.0 * zs + d, d);
     }
     return -1.0;
 }
 
+fn diffabs(c: f32, e: f32) -> f32 {
+    if c >= 0.0 {
+        return select(-e - 2.0 * c, e, c + e >= 0.0);
+    }
+    return select(-e, e + 2.0 * c, c + e > 0.0);
+}
+
+// the Mandelbrot set or the Burning Ship as a difference dc from the
+// reference orbit, rebased when the point comes nearer 0 than the
+// difference is or the orbit runs out
+fn mandelbrot(dc: vec2<f32>, iterations: u32, ship: bool) -> f32 {
+    let last = u32(frame.ground3.z) - 1u;
+    if u32(frame.ground3.z) < 2u {
+        return -1.0;
+    }
+    var d = vec2<f32>(0.0);
+    var m = 0u;
+    for (var n = 0u; n < iterations; n++) {
+        let z0 = waves[m].xy;
+        if ship {
+            let x = z0.x;
+            let y = z0.y;
+            let a = d.x;
+            let b = d.y;
+            d = vec2<f32>(2.0 * x * a + a * a - 2.0 * y * b - b * b, 2.0 * diffabs(x * y, x * b + a * y + a * b)) + dc;
+        } else {
+            d = cmul(2.0 * z0 + d, d) + dc;
+        }
+        m += 1u;
+        let z = waves[m].xy + d;
+        let r2 = dot(z, z);
+        if r2 > 16.0 {
+            return escaped(n + 1u, r2);
+        }
+        if r2 < dot(d, d) || m == last {
+            d = z;
+            m = 0u;
+        }
+    }
+    return -1.0;
+}
+
+fn newton(z0: vec2<f32>, iterations: u32) -> f32 {
+    var roots = array<vec2<f32>, 3>(vec2<f32>(1.0, 0.0), vec2<f32>(-0.5, 0.8660254), vec2<f32>(-0.5, -0.8660254));
+    var z = z0;
+    for (var n = 0u; n < iterations; n++) {
+        for (var k = 0; k < 3; k++) {
+            let e = z - roots[k];
+            if dot(e, e) < 1e-6 {
+                return 0.75 * (f32(k) - 1.0) + 0.2 * cos_turns(f32(n) / 7.0);
+            }
+        }
+        // (1/z scaled by the larger part: see src/scene/fractal.rs)
+        let m = max(abs(z.x), abs(z.y));
+        if !(m > 0.0) || m > 3.0e38 {
+            return -1.0;
+        }
+        let w = z / m;
+        let inv = vec2<f32>(w.x, -w.y) / (dot(w, w) * m);
+        z = (2.0 * z + cmul(inv, inv)) / 3.0;
+    }
+    return -1.0;
+}
+
+fn sierpinski(uv: vec2<f32>, at: vec2<f32>, scale: f32, fine: u32, top: u32) -> f32 {
+    let t = uv.y * 1.1547005;
+    let s = uv.x - 0.5 * t;
+    let p = vec2<f32>(s, t) * scale + at;
+    let k = f32(1u << fine);
+    let x = i32(floor(p.x * k));
+    let y = i32(floor(p.y * k));
+    let mask = (1 << (fine + top)) - 1;
+    return select(-1.0, 1.0, (x & y & mask) == 0);
+}
+
+// a tone moved on round the colour cycle (src/scene/fractal.rs: cycle_tone)
+fn cycle_tone(k: f32) -> f32 {
+    let phase = frame.ground4.x;
+    if phase == 0.0 {
+        return k;
+    }
+    return cos(acos(clamp(k, -1.0, 1.0)) + TAU * phase);
+}
+
+fn fractal(uv: vec2<f32>) -> f32 {
+    let code = frame.groundi.w;
+    let kind = code & 15u;
+    let at = frame.pat.xy;
+    let iterations = u32(frame.pat.z);
+    let scale = frame.pat.w;
+    let z = uv * scale;
+    var k = -1.0;
+    switch kind {
+        case F_JULIA: {
+            k = julia_near(z, at, iterations);
+        }
+        case F_MANDELBROT: {
+            k = mandelbrot(z, iterations, false);
+        }
+        case F_SHIP: {
+            k = mandelbrot(z, iterations, true);
+        }
+        case F_NEWTON: {
+            k = cycle_tone(newton(z, iterations));
+        }
+        default: {
+            k = cycle_tone(sierpinski(uv, at, scale, u32(frame.ground3.w), code >> 8u));
+        }
+    }
+    return k * frame.ground3.y;
+}
 fn radial(uv: vec2<f32>) -> f32 {
     let sector = floor(atan2(uv.y, uv.x) / TAU * frame.pat.x);
     return parity(floor(length(uv)) + sector);
@@ -673,8 +1014,8 @@ fn tone(pattern: u32, uv: vec2<f32>) -> f32 {
         case P_OCEAN: {
             return ocean(uv);
         }
-        case P_JULIA: {
-            return julia(uv);
+        case P_FRACTAL: {
+            return fractal(uv);
         }
         case P_CLOUDS: {
             return clouds(uv);
@@ -713,9 +1054,14 @@ fn ground_albedo(p: vec3<f32>, footprint: f32) -> f32 {
     let d = vec2<f32>(v.x * c + v.y * s, v.y * c - v.x * s);
     let uv = (d - frame.ground2.xy) * frame.ground0.z;
     var k = tone(pattern, uv);
+    // (the fractal cycles its own colours)
+    if pattern != P_FRACTAL {
+        k = cycle_tone(k);
+    }
     if pattern == P_POLKA && frame.groundi.z != 0u && v.y * c - v.x * s < 0.0 {
         k = -k;
     }
+    k *= frame.ground4.y;
     return clamp(base * (1.0 + contrast * fade * k), 0.0, 0.95);
 }
 
