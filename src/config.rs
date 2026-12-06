@@ -530,7 +530,8 @@ pub struct SlotSpec {
     pub solid: SolidKind,
     /// Requested ring; `None` = automatic.
     pub ring: Option<u32>,
-    /// What drives its size, spin, colour, complexity, curvature and truncation.
+    /// What drives its size, spin, colour, complexity, curvature, truncation
+    /// and expansion.
     pub inputs: [Input; INPUTS],
     /// Curvature, -10 (dished) to +10 (spherical): fixed, or reached at its
     /// curvature input's full load (one way or both).
@@ -538,16 +539,9 @@ pub struct SlotSpec {
     /// Truncation factor, 0 to 1: fixed, or reached at its truncation
     /// input's full load (or when idle, inverted).
     pub truncation: Trunc,
-    /// It explodes over the top tenth of its size range.
-    pub explode: bool,
 }
 
 impl SlotSpec {
-    /// Which of `slots` explode (for [`crate::scene::Scene::set_bursting`]).
-    pub fn bursting(slots: &[SlotSpec]) -> Vec<bool> {
-        slots.iter().map(|s| s.explode).collect()
-    }
-
     /// The (shape, inputs, curvature, truncation) a [`crate::drive::Drives`] takes.
     pub fn drives(slots: &[SlotSpec]) -> Vec<(SolidKind, [Input; INPUTS], Curve, Trunc)> {
         slots.iter().map(|s| (s.solid, s.inputs.clone(), s.curvature, s.truncation)).collect()
@@ -918,7 +912,6 @@ impl Config {
                 inputs: Binding::of(m.clone()).inputs,
                 curvature: Curve::fixed(self.curvature),
                 truncation: Trunc::fixed(self.truncation),
-                explode: false,
                 metric: m,
             })
             .collect())
@@ -964,7 +957,7 @@ impl Config {
             let curvature = if b.curvature == 0.0 && b.inputs[4].metric.is_none() { Curve::fixed(self.curvature) } else { b.curve() };
             // (likewise an untruncated one with no truncation input)
             let truncation = if b.truncation == 0.0 && b.inputs[5].metric.is_none() { Trunc::fixed(self.truncation) } else { b.trunc() };
-            slots.push(SlotSpec { metric, solid, ring: None, inputs: b.inputs, curvature, truncation, explode: b.explode });
+            slots.push(SlotSpec { metric, solid, ring: None, inputs: b.inputs, curvature, truncation });
         }
         Ok(slots)
     }

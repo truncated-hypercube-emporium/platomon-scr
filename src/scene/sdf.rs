@@ -354,7 +354,7 @@ pub const MAX_CUTS: usize = 32;
 pub const MAX_PIECES: usize = 2 * (MAX_AXES + MAX_CUTS);
 const _: () = assert!(MAX_PIECES <= 128, "a bit per piece in a u128");
 /// Furthest an exploding solid's pieces can fly: twice its diameter, in
-/// circumradii (the Explosion radius slider's top).
+/// circumradii (the Expansion radius slider's top).
 pub const BURST_MAX: f32 = 4.0;
 /// How far they fly at full size unless set otherwise: 0.75 of its
 /// diameter, in circumradii.

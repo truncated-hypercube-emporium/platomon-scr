@@ -55,17 +55,14 @@ pub const DEFAULT_SOLIDS: [SolidKind; 5] = [
     SolidKind::Dodecahedron,
 ];
 
-/// Where an exploding solid starts to fly apart: this share of its size
-/// range (from then to the top its pieces fly out to [sdf::BURST_MAX]).
-pub const BURST_FROM: f32 = 0.9;
-
-/// How far an exploding solid's pieces have flown at size level `level`
-/// (0..=1), when they fly `max` at the top, circumradii.
+/// How far a solid's pieces have flown at expansion level `level` (0..=1:
+/// its Expansion input's load), when they fly `max` at full load,
+/// circumradii.
 pub fn burst_at(level: f32, max: f32) -> f32 {
-    ((level - BURST_FROM) / (1.0 - BURST_FROM)).clamp(0.0, 1.0) * max.clamp(0.0, sdf::BURST_MAX)
+    if level.is_finite() { level.clamp(0.0, 1.0) * max.clamp(0.0, sdf::BURST_MAX) } else { 0.0 }
 }
 
-/// The Explosion radius setting (how far the faces fly at full size, as a
+/// The Expansion radius setting (how far the faces fly at full load, as a
 /// share of the solid's diameter) as circumradii, and back.
 pub fn burst_of_radius(diameters: f32) -> f32 {
     if diameters.is_finite() { (2.0 * diameters).clamp(0.0, sdf::BURST_MAX) } else { sdf::BURST_DEFAULT }
@@ -617,9 +614,9 @@ pub struct Scene {
     pending: Vec<Option<SolidKind>>,
     curve_aim: Vec<f32>,
     trunc_aim: Vec<f32>,
-    /// Which solids explode over the top of their size range ([`BURST_FROM`]).
-    bursting: Vec<bool>,
-    /// How far they fly at the top of their size range, circumradii.
+    /// Each solid's expansion, 0 (whole) ..= 1 (its Expansion input at full load).
+    expansion: Vec<f32>,
+    /// How far the faces fly at full expansion, circumradii.
     burst_max: f32,
     /// After a settings change: seconds sizes still ease for, and the
     /// camera and light it started from with how much of them still shows
@@ -830,7 +827,7 @@ impl Scene {
             pending: vec![None; slots.len()],
             curve_aim: vec![0.0; slots.len()],
             trunc_aim: vec![0.0; slots.len()],
-            bursting: vec![false; slots.len()],
+            expansion: vec![0.0; slots.len()],
             burst_max: sdf::BURST_DEFAULT,
             easing: 0.0,
             from: None,
@@ -970,16 +967,17 @@ impl Scene {
         }
     }
 
-    /// Which solids explode over the top of their size range: from
-    /// [`BURST_FROM`] of it up, their faces fly apart, at the top `radius`
-    /// times the solid's diameter out.
-    pub fn set_bursting(&mut self, flags: &[bool], radius: f32) {
+    /// How far the faces fly at full expansion: `radius` times the solid's
+    /// diameter.
+    pub fn set_expansion_radius(&mut self, radius: f32) {
         self.burst_max = burst_of_radius(radius);
-        for (i, b) in self.bursting.iter_mut().enumerate() {
-            *b = flags.get(i).copied().unwrap_or(false);
-            if !*b && let Some(s) = self.solids.get_mut(i) {
-                s.poly.set_burst(0.0);
-            }
+    }
+
+    /// Solid `i`'s expansion, 0 (whole) ..= 1 (its faces flown as far as
+    /// [`Self::set_expansion_radius`] says): its Expansion input's level.
+    pub fn aim_expansion(&mut self, i: usize, level: f32) {
+        if let Some(e) = self.expansion.get_mut(i) {
+            *e = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
         }
     }
 
@@ -1218,12 +1216,10 @@ impl Scene {
             // (easing after a settings change, else following its input)
             self.size[i] += (scale - self.size[i]) * ease;
             self.set_scale(i, self.size[i]);
-            if self.bursting.get(i).copied().unwrap_or(false) {
-                let b = burst_at(level, self.burst_max);
-                let p = &mut self.solids[i].poly;
-                if p.burst() != b {
-                    p.set_burst(b);
-                }
+            let b = burst_at(self.expansion.get(i).copied().unwrap_or(0.0), self.burst_max);
+            let p = &mut self.solids[i].poly;
+            if p.burst() != b {
+                p.set_burst(b);
             }
             let yaw_rate = anim.idle_spin + span * sy.clamp(0.0, 1.0);
             let pitch_rate = 0.5 * anim.idle_spin + span * sx.clamp(0.0, 1.0);
@@ -1274,10 +1270,9 @@ mod tests {
     }
 
     #[test]
-    fn exploding_solids_fly_apart_over_the_top_of_their_size() {
+    fn solids_expand_with_their_expansion_input() {
         let m = sdf::BURST_DEFAULT;
-        assert_eq!((burst_at(0.0, m), burst_at(0.9, m), burst_at(1.0, m), burst_at(2.0, m)), (0.0, 0.0, m, m));
-        assert!((burst_at(0.95, m) - 0.5 * m).abs() < 1e-4);
+        assert_eq!((burst_at(0.0, m), burst_at(0.5, m), burst_at(1.0, m), burst_at(2.0, m), burst_at(f32::NAN, m)), (0.0, 0.5 * m, m, m, 0.0));
         assert_eq!(burst_at(1.0, 99.0), sdf::BURST_MAX);
         // by default 0.75 of the diameter (half what it was), the slider's
         // value in diameters
@@ -1286,19 +1281,26 @@ mod tests {
         let anim = AnimParams::default();
         let slots: Vec<SlotLayout> = DEFAULT_SOLIDS.iter().map(|&solid| SlotLayout { solid, ring: None }).collect();
         let mut s = Scene::new(&slots, &anim, &CameraParams::default());
-        s.set_bursting(&[true, false, true], 1.5);
+        s.set_expansion_radius(1.5);
         let at = |l: f32| vec![Channel { available: true, level: l, ..Channel::default() }; 5];
-        s.update(&at(0.95), &anim, 0.05);
+        // (half way: half as far as the radius, 1.5 diameters = 3 circumradii)
+        s.aim_expansion(0, 0.5);
+        s.aim_expansion(2, 0.5);
+        s.update(&at(0.2), &anim, 0.05);
         let bursts: Vec<f32> = s.solids.iter().map(|x| x.poly.burst()).collect();
         assert!((bursts[0] - 1.5).abs() < 1e-4 && bursts[2] == bursts[0] && bursts[1] == 0.0 && bursts[3] == 0.0, "{bursts:?}");
         // bounded by how far the pieces reach
         assert!((s.solids[0].reach() - s.solids[0].scale * (1.0 + bursts[0])).abs() < 1e-5);
         assert!(s.slab_top >= s.solids[0].center.z + s.solids[0].reach());
-        s.update(&at(0.5), &anim, 0.05);
-        assert_eq!(s.solids[0].poly.burst(), 0.0, "whole again below the top tenth");
+        // (the size input has nothing to do with it)
         s.update(&at(1.0), &anim, 0.05);
-        s.set_bursting(&[], 1.5);
-        assert_eq!(s.solids[0].poly.burst(), 0.0, "switched off: whole at once");
+        assert!((s.solids[0].poly.burst() - 1.5).abs() < 1e-4);
+        s.aim_expansion(0, 0.0);
+        s.update(&at(1.0), &anim, 0.05);
+        assert_eq!(s.solids[0].poly.burst(), 0.0, "idle: whole");
+        s.aim_expansion(0, 1.0);
+        s.update(&at(0.0), &anim, 0.05);
+        assert!((s.solids[0].poly.burst() - 3.0).abs() < 1e-4, "full load: the whole radius");
     }
 
     #[test]

@@ -11,6 +11,8 @@ pub mod client;
 pub mod metrics;
 #[cfg(windows)]
 pub mod pipe;
+#[cfg(windows)]
+pub mod place;
 pub mod smart;
 pub mod wire;
 

@@ -1,0 +1,15 @@
+[package]
+name = "platomon-setup"
+version = "1.4.0"
+edition = "2024"
+description = "platomon's installer: the screensaver, the metrics daemon, the sensor service and PawnIO"
+license = "MIT OR Apache-2.0"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "platomon-setup"
+path = "src/main.rs"
+
+[dependencies]
+platomon-proto = { path = "../../daemon/proto" }

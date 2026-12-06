@@ -26,7 +26,7 @@ platomon [OPTIONS]
 | `--show` | `METRIC[,METRIC…]`, max 16 | `cpu,ram,disk,net,gpu` |
 | `--solid` | `METRIC=SOLID`, repeatable | built-in mapping |
 | `--ring` | `METRIC=N`, repeatable (0 = innermost ring or shell) | automatic |
-| `--bind` | `SHAPE\|SIZE\|SPIN\|COLOUR\|COMPLEXITY[\|CURVATURE]`, repeatable, max 12: one solid with its own inputs, replacing `--show` (see *Per-solid inputs*) | off |
+| `--bind` | `SHAPE\|SIZE\|SPIN\|COLOUR\|COMPLEXITY[\|CURVATURE[\|TRUNCATION[\|EXPANSION]]]`, repeatable, max 12: one solid with its own inputs, replacing `--show` (see *Per-solid inputs*) | off |
 | `--delta-period` | seconds a `delta:` input measures the change over, 1–600 | `10` |
 | `--curvature` | -10..10: the curvature of every solid that sets none of its own (-10 dished faces, hyperboloid-like; 0 flat; 10 spherical) | `0` |
 | `--truncation` | 0..1: the truncation of every solid that sets none of its own (0 none; 1 every corner cut down to its edges' midpoints) | `0` |
@@ -75,7 +75,7 @@ platomon [OPTIONS]
 | `--auto-distance` | flag: dynamic camera, following the solids' average position and moving in and out so every solid stays in frame (all cameras but focus) | off |
 | `--focus-zoom` | `0..1`: 0 = only turn toward the busiest solid, 1 = close-up | 0.6 |
 | `--focus-tau` | glide time constant, seconds | 1.5 |
-| `--explode-radius` | how far exploding solids' faces fly at full size, as a share of the solid's diameter, 0–2 | 0.75 |
+| `--explode-radius` | how far a solid's faces fly at its Expansion input's full load, as a share of the solid's diameter, 0–2 | 0.75 |
 | `--orbit-period` | seconds per revolution | 60 |
 | `--orbit-dir` | `random\|cw\|ccw` (seen from above) | `random` |
 | `--orbit-radius` | world units | fit to layout |
@@ -560,8 +560,9 @@ like that its reading becomes `n/a` until it is used again.
 **Metrics daemon (Windows).** platomon reads its metrics from a separate process over a local pipe:
 `platomond`, which samples as your user, only while asked, and exits a minute after the last
 request (one the screensaver started ends with it: Windows waits for it before giving the desktop
-back). platomon starts the `platomond.exe` in its own folder when needed, so keep the two
-together; without it every reading is `n/a` and the stats bar says *no metrics daemon*.
+back). platomon starts the `platomond.exe` in its own folder when needed, else the installed one
+in `Program Files\platomon\sensors`; without either every reading is `n/a` and the stats bar says
+*no metrics daemon*.
 `platomond --once` prints one sample. Set `PLATOMON_DAEMON` to ask another daemon by name.
 (On other systems platomon still samples in its own process.)
 
@@ -570,7 +571,8 @@ CPUs so far). It reads them through the [PawnIO](https://pawnio.eu) driver, whic
 administrators and the system. Install PawnIO, put `IntelMSR.bin` from
 [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules/releases) beside `platomon-service.exe`
 and run `platomon-service install` as administrator, once. It copies itself and the module to
-`Program Files\platomon-service` and registers a service that runs as the system with one
+`Program Files\platomon\sensors` (removing an earlier version's `Program Files\platomon-service`)
+and registers a service that runs as the system with one
 privilege. `platomond` has Windows start it when needed, and it stops after a minute without
 questions. All it does is answer those readings, to whoever is logged in at this machine.
 The core voltage is measured by the motherboard's monitoring chip, and which of the chip's inputs it
@@ -606,7 +608,7 @@ each core alike. At most 32 solids in all: with more cores than fit, the first c
 
 Normally each solid's metric drives its size, spin and colour. With `--bind` (or `bindings = [...]`
 in the config file, or the screensaver's *Metrics* dialog) each solid gets its own inputs instead,
-written `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE]`:
+written `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION[|EXPANSION]]]`:
 
 - `SHAPE`: a solid id, or `auto` (the metric's own solid while it is free, else the first free one).
 - Each input: a metric (`cpu`, `nic:Ethernet`, ...), `delta:METRIC`, or `off`. Missing spin and
@@ -638,6 +640,15 @@ written `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE]`:
   it, `VALUE` when idle and none at full load, so the solid sharpens as it gets busy.
   `--truncation` sets it for every solid that sets none of its own. Truncation combines with
   curvature, and like it changes smoothly rather than jumping.
+- **Expansion** (the optional eighth field, an input; give curvature and truncation as `0` to
+  leave them unset, e.g. `cube|cpu|cpu|cpu|off|0|0|gpu`) pushes the solid's faces apart, the way
+  Size sets its size: whole while the input is idle, and as its load rises the solid turns hollow
+  and its faces fly straight out along their normals as thin polygon plates (0.08 of its radius
+  thick; each its own face, bulged or dished with the curvature), at full load as far as the
+  Expansion radius says (`--explode-radius`, *Expansion radius* in the screensaver's *Tuning…*:
+  0.75 of the solid's diameter unless set, 0 to 2), and back together as the load falls. The
+  sound halo follows the pieces. Settings from before it that marked the size input `@explode`
+  read as that input driving expansion too.
 - **`delta:`** uses how much the metric changed over the delta period (`--delta-period`, 10 s by
   default) instead of its value: the difference from the value that long ago, scaled to the largest
   change lately (which fades by 2% a second, never below 5% of the range). A steady load reads as 0,
@@ -812,7 +823,27 @@ daemon) are attached to the
 (64-bit Windows 10/11, no installer, no dependencies). To build them yourself,
 `scripts\build-scr.ps1` writes them, `platomond.exe` and `platomon-service.exe` to `dist\`.
 
-To install, copy `platomon.scr`, `platomon-config.exe` and `platomond.exe` to
+**Installer:** `scripts\build-setup.ps1` builds everything and `dist\platomon-setup.exe`, one
+program that carries it all and puts each piece in its folder. It opens a setup window: a welcome
+page saying where everything goes, a page to choose the optional parts, then each step as it runs
+and how it went (with a box to open Screen Saver Settings). It asks Windows for administrator rights
+only when you click Install (the button with the shield), then shows the steps from the copy
+Windows starts as administrator. It installs `platomon.scr` and `platomon-config.exe` in `C:\Windows\System32`; `platomon.exe` and its
+uninstaller in `Program Files\platomon` (listed in Settings › Apps); `platomond.exe` in
+`Program Files\platomon\sensors`. The sensor subsystem is optional: it describes what it adds (the
+CPU's temperature and voltage, admin-only disk temperatures) and asks. Chosen, on Intel CPUs, it puts
+the sensor service with `IntelMSR.bin` and `LpcIO.bin` in `Program Files\platomon\sensors` too,
+registered as by `platomon-service install`, and if PawnIO is missing downloads PawnIO's own setup
+(release 2.2.0 from github.com/namazso/PawnIO.Setup, checked against its SHA-256 before it runs) and
+runs it. What earlier versions put in System32 and `Program Files\platomon-service` is removed. It
+asks before adding Windows Defender exclusions for the screensaver's two files and the daemon.
+Running programs' files are moved aside and deleted at the next restart. `platomon-setup uninstall`
+(or Settings › Apps) opens the window that removes it all but PawnIO and your settings. From a
+terminal, `platomon-setup --list` shows what it carries and what is installed (no rights needed);
+`--yes` installs (or, with `uninstall`, removes) without the window, taking every default, and
+`--no-sensors` and `--no-defender` leave out the sensor subsystem and the Defender exclusions.
+
+To install by hand, copy `platomon.scr`, `platomon-config.exe` and `platomond.exe` to
 `C:\Windows\System32` (administrator rights needed), or keep them together in a folder of their own
 and right-click `platomon.scr` › Install, then choose **platomon** in Settings › Personalization › Lock screen ›
 Screen saver. `platomon-config.exe` opens the same settings dialog as the Settings… button there.
@@ -967,7 +998,7 @@ the main dialog (every one with Random start on): the Layout dialog the chosen l
 Line, Sphere and Stack only ordering, spacing and distance scaling; Orbit the orbit settings; Solar
 the orbit velocity, inclination and variation and the sizes; Bounce its path, height and offset),
 *Tuning…* the orbit period with every moving camera (all but static and focus), the field of view
-and explosion radius always, the orbit bob with the orbit
+and expansion radius always, the orbit bob with the orbit
 camera, the focus zoom and glide with the focus camera and the bounce period and response with the
 Bounce layout, and *Dynamic lights…* the dynamic sun with the Solar layout. Settings that do nothing
 with the rest of their own dialog as set are greyed out: *Bounce offset* while the paths run through
@@ -989,11 +1020,11 @@ same way (`tune_spacing_exp`, `tune_distance_scale`, `tune_orbit_velocity`, `tun
 replaces the former *Extra metrics* drop-down. Its dialog has a row for each of up to 12 solids:
 a check box to use the row, the *Shape* (Auto or one of 10 solids: the five truncated solids
 are left out, since they are their parent at a truncation, and a row set to one shows its parent
-with that truncation), and drop-downs for what drives its *Size*, *Spin*, *Colour* and
-*Complexity*. Then a *Curvature* slider (-10 to +10, its value beside it) with the drop-down that
-scales it (*Curvature by*: Off holds the slider's curvature, a metric takes the solid from flat at
+with that truncation), and drop-downs for what drives its *Size*, *Spin*, *Colour*,
+*Complexity* and *Expansion*. Then a *Curvature* slider (-10 to +10, its value beside it) with the drop-down that
+scales it (*Curve by*: Off holds the slider's curvature, a metric takes the solid from flat at
 idle to the slider's curvature at full load; its **±** box, after the Δ box, makes it sweep both
-ways). Last a *Truncation* slider (0 to 1 in steps of 0.01) with *Truncation by*: Off holds the
+ways). Last a *Truncation* slider (0 to 1 in steps of 0.01) with *Trunc. by*: Off holds the
 slider's truncation, a metric takes the solid from untruncated at idle to the slider's truncation
 at full load, and its **±** box inverts that (the slider's truncation idle, none at full load).
 The drop-downs offer Off, CPU, RAM, Disk, Network, GPU, Adapter
@@ -1001,11 +1032,9 @@ The drop-downs offer Off, CPU, RAM, Disk, Network, GPU, Adapter
 CPU volts, GPU volts or Disk temp (the hottest disk), plus any named adapter, disk or core the settings already use. *Split CPU
 into cores* (beside *Reset to defaults*) turns each solid the whole CPU drives into one per logical core;
 the button then reads *Metrics (5, cores)*. The **Δ** box beside each input uses the metric's change over the *Δ period*
-(seconds, 1–600, below the rows) instead of its value; see *Per-solid inputs* above. The **⊛** box
-after the size's Δ ("solids explode beyond range", only with a size input) makes the solid explode
-over the top 10% of its size range: it turns hollow, its faces become thin polygon plates (0.08 of its
-radius thick; each its face alone, bulged or dished with the curvature), and they fly straight out along their normals, at full load as far as *Explosion
-radius* in *Tuning…* says (0.75 of the solid's diameter unless set, 0 to 2) (saved as `@explode` after the size input, e.g. `cube|cpu@explode|...`). The sound
+(seconds, 1–600, below the rows) instead of its value; see *Per-solid inputs* above. The **Expansion** drop-down (after Complexity,
+with its own **Δ**) pushes the solid's faces apart with its metric's load, whole when idle and as far
+as *Expansion radius* in *Tuning…* says at full load (see *Per-solid inputs*); the sound
 halo follows the pieces, outlining each face's plate where it has flown to. *Reset to defaults*
 fills all 12 rows (also what a first run starts with): the 12 simplest shapes in order of
 complexity (tetrahedron, cube, octahedron, truncated tetrahedron, rhombic dodecahedron,
@@ -1017,7 +1046,7 @@ component drives the solid's size, spin, colour, curvature (up to 5 at full load
 truncation at its own factor, so at rest it is itself and loses its truncation under load.
 Settings that already list solids keep them until *Reset to defaults* is pressed (and the dialog OKed). The solids apply every run, Random start or not; an *Auto* shape takes the random
 look's solid for its metric while that is free. They are saved as `solid1`..`solid12`
-(`SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE]`, unused ones unset) and `delta_period`; settings from before the
+(`SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION[|EXPANSION]]]`, unused ones unset) and `delta_period`; settings from before the
 dialog turn `extras=nic|disk|both` into the five standard solids plus an adapter and/or a disk.
 
 **Background options.** The *Background options…* button, in the *Appearance* group under its
@@ -1286,7 +1315,7 @@ wireframe = false          # true | false
 stats = false              # true | false
 fps_invert = false         # true | false
 dynamic = false            # true = change one setting of the look every 5 to 15 s while running
-# solids: Metrics dialog: SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]], up to 12 (at the end)
+# solids: Metrics dialog: SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION[|EXPANSION]]], up to 12 (at the end)
 delta_period = 10        # seconds, 1..600
 split_cpu = false          # true: one solid per logical core for each solid the whole CPU drives
 fps_cap = "display"        # or 30..240

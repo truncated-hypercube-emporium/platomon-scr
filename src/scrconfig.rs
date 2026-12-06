@@ -419,8 +419,7 @@ const ID_MET_TRUNC: i32 = 3360;
 const ID_MET_TRUNC_VAL: i32 = 3380;
 /// Row `k`'s ± box: its truncation input is inverted.
 const ID_MET_TRUNC_INV: i32 = 3400;
-/// Row `k`'s explode box: the solid explodes over the top of its size range.
-const ID_MET_EXPLODE: i32 = 3420;
+
 /// Inputs per row of the Metrics dialog (ids `ID_MET_IN + k * INS + d`).
 const INS: i32 = INPUTS as i32;
 const CBN_SELCHANGE: usize = 1;
@@ -2934,23 +2933,32 @@ fn find_disks() {
 const MET_TOP: i16 = 48;
 const MET_ROW: i16 = 15;
 const MET_IN_X: i16 = 136;
-const MET_IN_W: i16 = 78;
-/// The size column's explode box (after its delta box), which widens it by as much.
-const MET_EXPLODE_X: i16 = MET_IN_X + 74;
-const MET_EXPLODE_W: i16 = 14;
-/// Input column `d`'s left edge (the size column is the wider).
+const MET_IN_W: i16 = 70;
+/// An input's drop-down width, and where its Δ box is (from its left edge).
+const MET_COMBO_W: i16 = 50;
+const MET_DELTA_DX: i16 = 52;
+/// Input column `d`'s left edge (size, spin, colour, complexity, expansion).
 const fn met_in_x(d: i16) -> i16 {
-    MET_IN_X + d * MET_IN_W + if d > 0 { MET_EXPLODE_W } else { 0 }
+    MET_IN_X + d * MET_IN_W
 }
 /// The curvature column: slider, its value, then its input and Δ box.
-const MET_CURVE_X: i16 = met_in_x(4);
+const MET_CURVE_X: i16 = met_in_x(5);
 const MET_CURVE_IN_X: i16 = MET_CURVE_X + 84;
 /// The ± box, after the curvature input's Δ box.
-const MET_BOTH_X: i16 = MET_CURVE_IN_X + 76;
+const MET_BOTH_X: i16 = MET_CURVE_IN_X + MET_DELTA_DX + 16;
 /// The truncation column: slider, its value, its input and Δ box, its ± box.
 const MET_TRUNC_X: i16 = MET_BOTH_X + 20;
 const MET_TRUNC_IN_X: i16 = MET_TRUNC_X + 88;
-const MET_INV_X: i16 = MET_TRUNC_IN_X + 76;
+const MET_INV_X: i16 = MET_TRUNC_IN_X + MET_DELTA_DX + 16;
+/// Where input `d` (in [`Drive::ALL`] order) sits on a row.
+const fn met_input_x(d: i32) -> i16 {
+    match d {
+        0..4 => met_in_x(d as i16),
+        4 => MET_CURVE_IN_X,
+        5 => MET_TRUNC_IN_X,
+        _ => met_in_x(4),
+    }
+}
 const MET_W: i16 = MET_INV_X + 18 + 6;
 
 /// What the Metrics dialog edits: the solids, the delta period and Split CPU.
@@ -2973,8 +2981,9 @@ fn metrics_edit_from(values: &[(&'static str, String)]) -> MetricsEdit {
     MetricsEdit::of(&settings_from(&values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>()))
 }
 
-/// The Metrics dialog: per row a check box, the shape, four inputs each
-/// with its Δ box, and the curvature slider with its input and Δ box; the
+/// The Metrics dialog: per row a check box, the shape, five inputs each
+/// with its Δ box (size, spin, colour, complexity, expansion), and the
+/// curvature and truncation sliders with their inputs and Δ boxes; the
 /// delta period, Defaults and Split CPU below.
 fn metrics_template() -> (Vec<u32>, usize) {
     let rows = screensaver::MAX_SOLIDS as i16;
@@ -2985,26 +2994,26 @@ fn metrics_template() -> (Vec<u32>, usize) {
         (8, 6, MET_W - 16, 26),
         ID_STATIC,
         STATIC,
-        "Up to 12 solids, each with the metrics that drive its size, spin, colour (with Colour by set to Load) and complexity (its shape), \
-         its curvature (-10 dishes the faces in, +10 rounds it into a sphere) and its truncation (0 = none, 1 = every corner cut to the edges' \
+        "Up to 12 solids, each with the metrics that drive its size, spin, colour (with Colour by set to Load), complexity (its shape), \
+         expansion (its faces fly apart with the load, as far as Tuning's Expansion radius at full load), its curvature (-10 dishes the faces in, +10 rounds it into a sphere) and its truncation (0 = none, 1 = every corner cut to the edges' \
          midpoints). With an input, curvature and truncation are none when it is idle and reach the slider's value at full load (\u{b1}: both \
          ways for curvature, inverted for truncation). Tick \u{394} to use a metric's change over the delta period instead of its value.",
     );
     let hy = MET_TOP - 12;
     t.item(0, (8, hy, 26, 10), ID_STATIC, STATIC, "Solid");
     t.item(0, (36, hy, 96, 10), ID_STATIC, STATIC, "Shape");
-    for (d, drive) in Drive::ALL[..4].iter().enumerate() {
-        t.item(0, (met_in_x(d as i16), hy, 58, 10), ID_STATIC, STATIC, drive.label());
-        t.item(0, (met_in_x(d as i16) + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
+    for (d, drive) in Drive::ALL.iter().enumerate().filter(|(_, d)| !matches!(d, Drive::Curvature | Drive::Truncation)) {
+        let x = met_input_x(d as i32);
+        t.item(0, (x, hy, MET_COMBO_W, 10), ID_STATIC, STATIC, drive.label());
+        t.item(0, (x + MET_DELTA_DX, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
     }
-    t.item(0, (MET_EXPLODE_X, hy, MET_EXPLODE_W, 10), ID_STATIC, STATIC, "\u{229b}");
     t.item(0, (MET_CURVE_X, hy, 82, 10), ID_STATIC, STATIC, "Curvature (-10 to +10)");
-    t.item(0, (MET_CURVE_IN_X, hy, 58, 10), ID_STATIC, STATIC, "Curvature by");
-    t.item(0, (MET_CURVE_IN_X + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
+    t.item(0, (MET_CURVE_IN_X, hy, MET_COMBO_W + 2, 10), ID_STATIC, STATIC, "Curve by");
+    t.item(0, (MET_CURVE_IN_X + MET_DELTA_DX, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
     t.item(0, (MET_BOTH_X, hy, 14, 10), ID_STATIC, STATIC, "\u{b1}");
     t.item(0, (MET_TRUNC_X, hy, 86, 10), ID_STATIC, STATIC, "Truncation (0 to 1)");
-    t.item(0, (MET_TRUNC_IN_X, hy, 58, 10), ID_STATIC, STATIC, "Truncation by");
-    t.item(0, (MET_TRUNC_IN_X + 60, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
+    t.item(0, (MET_TRUNC_IN_X, hy, MET_COMBO_W + 2, 10), ID_STATIC, STATIC, "Trunc. by");
+    t.item(0, (MET_TRUNC_IN_X + MET_DELTA_DX, hy, 14, 10), ID_STATIC, STATIC, "\u{394}");
     t.item(0, (MET_INV_X, hy, 14, 10), ID_STATIC, STATIC, "\u{b1}");
     for k in 0..rows {
         let y = MET_TOP + k * MET_ROW;
@@ -3012,11 +3021,7 @@ fn metrics_template() -> (Vec<u32>, usize) {
         t.item(BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, (8, y + 1, 26, 10), (ID_MET_ON + k32) as u16, BUTTON, &(k + 1).to_string());
         t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (36, y, 96, 200), (ID_MET_SHAPE + k32) as u16, COMBOBOX, "");
         for d in 0..INS {
-            let x = match d {
-                0..4 => met_in_x(d as i16),
-                4 => MET_CURVE_IN_X,
-                _ => MET_TRUNC_IN_X,
-            };
+            let x = met_input_x(d);
             let i = k32 * INS + d;
             if d == 4 {
                 t.slider(TBS_NOTICKS, (MET_CURVE_X, y, 64, 12), ID_MET_CURVE + k32);
@@ -3026,11 +3031,8 @@ fn metrics_template() -> (Vec<u32>, usize) {
                 t.slider(TBS_NOTICKS, (MET_TRUNC_X, y, 64, 12), ID_MET_TRUNC + k32);
                 t.item(0, (MET_TRUNC_X + 66, y + 2, 20, 10), (ID_MET_TRUNC_VAL + k32) as u16, STATIC, "0");
             }
-            t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (x, y, 58, 160), (ID_MET_IN + i) as u16, COMBOBOX, "");
-            t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (x + 60, y + 1, 14, 10), (ID_MET_DELTA + i) as u16, BUTTON, "");
-            if d == 0 {
-                t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (MET_EXPLODE_X, y + 1, MET_EXPLODE_W, 10), (ID_MET_EXPLODE + k32) as u16, BUTTON, "");
-            }
+            t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, (x, y, MET_COMBO_W, 160), (ID_MET_IN + i) as u16, COMBOBOX, "");
+            t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (x + MET_DELTA_DX, y + 1, 14, 10), (ID_MET_DELTA + i) as u16, BUTTON, "");
             if d == 4 {
                 t.item(BS_AUTOCHECKBOX | WS_TABSTOP, (MET_BOTH_X, y + 1, 14, 10), (ID_MET_CURVE_BOTH + k32) as u16, BUTTON, "");
             }
@@ -3133,7 +3135,6 @@ unsafe fn metrics_fill(h: HWND, e: &MetricsEdit) {
             CheckDlgButton(h, ID_MET_CURVE_BOTH + k32, b.curve_both as u32);
             set_trunc(h, k32, truncation);
             CheckDlgButton(h, ID_MET_TRUNC_INV + k32, b.trunc_invert as u32);
-            CheckDlgButton(h, ID_MET_EXPLODE + k32, b.explode as u32);
             for (d, input) in b.inputs.iter().enumerate() {
                 let i = k32 * INS + d as i32;
                 let key = input.metric.as_ref().map_or_else(|| "off".to_string(), |m| m.key());
@@ -3291,10 +3292,7 @@ unsafe fn metrics_enable(h: HWND) {
                 EnableWindow(GetDlgItem(h, ID_MET_IN + i), on as i32);
                 let set = input_pick(h, ID_MET_IN + i) > 0;
                 EnableWindow(GetDlgItem(h, ID_MET_DELTA + i), (on && set) as i32);
-                if d == 0 {
-                    // explode only means something with a size input
-                    EnableWindow(GetDlgItem(h, ID_MET_EXPLODE + k), (on && set) as i32);
-                }
+
                 if d == 4 {
                     // ± only means something with a curvature input
                     EnableWindow(GetDlgItem(h, ID_MET_CURVE_BOTH + k), (on && set) as i32);
@@ -3335,8 +3333,7 @@ unsafe fn metrics_take(h: HWND) -> Result<MetricsEdit, String> {
             }
             let curve_both = inputs[4].metric.is_some() && IsDlgButtonChecked(h, ID_MET_CURVE_BOTH + k) == 1;
             let trunc_invert = inputs[5].metric.is_some() && IsDlgButtonChecked(h, ID_MET_TRUNC_INV + k) == 1;
-            let explode = inputs[0].metric.is_some() && IsDlgButtonChecked(h, ID_MET_EXPLODE + k) == 1;
-            solids.push(Binding { solid, inputs, curvature: get_curve(h, k), curve_both, truncation: get_trunc(h, k), trunc_invert, explode });
+            solids.push(Binding { solid, inputs, curvature: get_curve(h, k), curve_both, truncation: get_trunc(h, k), trunc_invert });
         }
         if solids.is_empty() {
             return Err("Tick at least one solid.".into());
@@ -3399,8 +3396,15 @@ unsafe extern "system" fn metrics_dialog(h: HWND, msg: u32, w: usize, l: isize) 
                     tips.push((ID_MET_CURVE_BOTH + k, help("metric_curvature_both").into()));
                     tips.push((ID_MET_TRUNC + k, help("metric_truncation").into()));
                     tips.push((ID_MET_TRUNC_INV + k, help("metric_truncation_invert").into()));
-                    tips.push((ID_MET_EXPLODE + k, "solids explode beyond range".into()));
-                    let inputs = ["metric_size", "metric_spin", "metric_colour", "metric_complexity", "metric_curvature_input", "metric_truncation_input"];
+                    let inputs = [
+                        "metric_size",
+                        "metric_spin",
+                        "metric_colour",
+                        "metric_complexity",
+                        "metric_curvature_input",
+                        "metric_truncation_input",
+                        "metric_expansion",
+                    ];
                     for (d, key) in inputs.iter().enumerate() {
                         let i = k * INS + d as i32;
                         tips.push((ID_MET_IN + i, help(key).into()));
@@ -3646,14 +3650,14 @@ mod tests {
         assert_eq!(items, n);
         // (plus the curvature and truncation columns: 4 headers each; per
         // row a slider, its value, an input and Δ box and a ± box each)
-        // (and the size column's explode box: a header and per row a box)
-        assert_eq!(n, 1 + 19 + screensaver::MAX_SOLIDS * 21 + 3 + 4);
+        // (and the expansion column: 2 headers, per row an input and Δ box)
+        assert_eq!(n, 1 + 20 + screensaver::MAX_SOLIDS * 22 + 3 + 4);
         assert_eq!((curve_label(4), curve_label(0), curve_label(-10)), ("+4".to_string(), "0".to_string(), "-10".to_string()));
         assert_eq!((trunc_label(0), trunc_label(35), trunc_label(100)), ("0".to_string(), "0.35".to_string(), "1".to_string()));
         let rows = screensaver::MAX_SOLIDS as i32;
         assert!(ID_MET_IN + INS * rows <= ID_MET_DELTA, "input ids don't run into the Δ boxes");
         assert!(ID_MET_DELTA + INS * rows <= 3800, "nor the Δ boxes into anything else");
-        assert!(ID_MET_CURVE_BOTH + rows <= ID_MET_TRUNC && ID_MET_TRUNC_INV + rows <= ID_MET_EXPLODE && ID_MET_EXPLODE + rows <= ID_MET_IN);
+        assert!(ID_MET_CURVE_BOTH + rows <= ID_MET_TRUNC && ID_MET_TRUNC_INV + rows <= ID_MET_IN);
         // (at 1.76 pixels a dialog unit, as on a 125% display, 1470 pixels)
         const { assert!(MET_W < 840, "the Metrics dialog fits a 1600-pixel-wide screen") };
         // the truncated solids are left out of the shape drop-down, shown as

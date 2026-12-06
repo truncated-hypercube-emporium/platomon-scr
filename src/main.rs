@@ -794,7 +794,7 @@ fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
         .with_ground(&cfg.ground_params());
     scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
     scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
-    scene.set_bursting(&SlotSpec::bursting(slots), cfg.explode_radius);
+    scene.set_expansion_radius(cfg.explode_radius);
     scene
 }
 
@@ -1197,6 +1197,9 @@ fn run(
         }
         for (i, &t) in drives.truncations().iter().enumerate() {
             scene.aim_truncation(i, t);
+        }
+        for (i, &e) in drives.expansions().iter().enumerate() {
+            scene.aim_expansion(i, e);
         }
         scene.update(channels, &anim, dt);
         scene.color_values(cfg.color_by, drives.color_channels(), &mut levels);

@@ -201,7 +201,7 @@ pub fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
         Scene::arranged(&layouts, &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots)).with_ground(&cfg.ground_params());
     scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
     scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
-    scene.set_bursting(&SlotSpec::bursting(slots), cfg.explode_radius);
+    scene.set_expansion_radius(cfg.explode_radius);
     scene
 }
 
@@ -983,7 +983,7 @@ pub const TUNABLES: [Tunable; 54] = [
     tunable!(Tuning, "max_scale", "Largest solid size", 0.5, 1.5, 0.05, "Size of a solid whose metric is at full load."),
     tunable!(Tuning, "idle_spin", "Idle spin (rad/s)", 0.0, 1.0, 0.05, "How fast a solid spins when its metric is idle."),
     tunable!(Tuning, "max_spin", "Fastest spin (rad/s)", 0.5, 8.0, 0.25, "How fast a solid spins at full load."),
-    tunable!(Tuning, "explode_radius", "Explosion radius", 0.0, 2.0, 0.05, "Solids with the Metrics dialog's explode box: how far their faces fly at full size, as a share of the solid's diameter (0.75 = standard)."),
+    tunable!(Tuning, "explode_radius", "Expansion radius", 0.0, 2.0, 0.05, "Solids with an Expansion input (Metrics dialog): how far their faces fly at its full load, as a share of the solid's diameter (0.75 = standard)."),
     tunable!(Tuning, "exposure", "Exposure", 0.3, 3.0, 0.1, "Overall picture brightness before it is turned into glyphs."),
     tunable!(Tuning, "bounce_period", "Bounce period (s)", 0.5, 8.0, 0.25, "Bounce layout: seconds per hop, from one end of a solid's path to the other. Every solid keeps the same rhythm, so they never meet where their paths cross."),
     tunable!(Tuning, "bounce_response", "Bounce response", 0.0, 1.0, 0.05, "Bounce layout: how much a solid's load sets how high it hops. 0 = every hop the full height; 1 = an idle solid's hops stay low (a fifth of the height) and a busy one's rise to the full height. Each hop takes its height as it leaves the floor."),
@@ -1264,6 +1264,7 @@ pub fn help(key: &str) -> &'static str {
         "metric_curvature_both" => "\u{b1}: the curvature input sweeps both ways: the slider's curvature reversed when idle (-6 for +6), flat at half load, the slider's curvature at full load. Unticked: flat when idle.",
         "metric_truncation" => "The solid's truncation, 0 to 1: every corner is cut off, from none at 0 to down to its edges' midpoints at 1 (a cube becomes a cuboctahedron, a tetrahedron an octahedron). The truncated solids are points on the way: a cube at 0.59 is the truncated cube, a tetrahedron, octahedron or icosahedron at 0.67 its truncated self. With a truncation input, the truncation it reaches at the input's full load. Changes show in a running preview.",
         "metric_truncation_input" => "What sets how far the solid's corners are cut: none when idle, the slider's truncation at full load (any metric: CPU, RAM, disk, network, GPU, temperatures, clocks, voltages...). Off: the slider's truncation all the time.",
+        "metric_expansion" => "Expansion: what pushes the solid's faces apart. Idle, it is whole; as the load rises it turns hollow and its faces fly out along their normals as thin plates, at full load as far as Expansion radius in Tuning says (and back together as the load falls). Like Size, but for the faces (any metric: CPU, RAM, disk, network, GPU, temperatures, clocks, voltages...). Off: always whole.",
         "metric_truncation_invert" => "\u{b1}: the truncation input is inverted: the slider's truncation when idle, none at full load (the solid sharpens as it gets busy). Unticked: none when idle.",
         "split_cpu" => "Split the CPU into its cores: every solid driven by the whole CPU becomes one solid per logical core (CPU0, CPU1, ...), alike in everything else. Up to 32 solids in all.",
         "metric_spin" => "What sets how fast the solid spins (rx/read on one axis and tx/write on the other for network and disks). Off: the idle spin.",
@@ -2544,7 +2545,7 @@ mod tests {
             assert!(!seen.contains(&m), "{m:?}: each its own component");
             seen.push(m.clone());
             for d in Drive::ALL {
-                let want = if d == Drive::Complexity { None } else { Some(&m) };
+                let want = if matches!(d, Drive::Complexity | Drive::Expansion) { None } else { Some(&m) };
                 assert_eq!(b.input(d).metric.as_ref(), want, "{d:?}");
             }
             assert!(b.curvature > 0.0 && b.truncation > 0.0);

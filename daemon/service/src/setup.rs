@@ -42,13 +42,29 @@ fn run(args: &str) -> Result<String, String> {
     if out.status.success() { Ok(text) } else { Err(format!("sc {}: {text}", args.split(' ').next().unwrap_or(""))) }
 }
 
-/// Where the service lives: from the registry, not the environment (which
-/// whoever starts the installer could change).
+/// Where the service lives, `Program Files\platomon\sensors` (beside the
+/// metrics daemon): from the registry, not the environment (which whoever
+/// starts the installer could change).
 fn home() -> Result<PathBuf, String> {
-    pawnio::machine_value(r"SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir")
-        .map(|d| Path::new(&d).join("platomon-service"))
-        .filter(|p| p.is_absolute())
-        .ok_or("can't find Program Files".into())
+    platomon_proto::place::sensors().ok_or("can't find Program Files".into())
+}
+
+/// Where earlier versions put it, `Program Files\platomon-service`.
+fn old_home() -> Option<PathBuf> {
+    platomon_proto::place::program_files().map(|p| p.join("platomon-service"))
+}
+
+/// Remove the service's files from `dir`, and `dir` if that empties it.
+fn remove_files(dir: &Path) -> Result<(), String> {
+    for f in [EXE, MODULE, LPC_MODULE] {
+        let p = dir.join(f);
+        if p.exists() {
+            patiently(|| std::fs::remove_file(&p)).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+    }
+    // (only if empty: nothing in it that isn't the service's goes)
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
 }
 
 fn exists() -> bool {
@@ -86,15 +102,10 @@ pub fn uninstall() -> Result<(), String> {
         stop();
         run(&format!("delete {SERVICE_NAME}"))?;
     }
-    for f in [EXE, MODULE, LPC_MODULE] {
-        let p = dir.join(f);
-        if p.exists() {
-            patiently(|| std::fs::remove_file(&p)).map_err(|e| format!("{}: {e}", p.display()))?;
-        }
+    if let Some(old) = old_home() {
+        remove_files(&old)?;
     }
-    // (only if empty: nothing in it that isn't the service's goes)
-    let _ = std::fs::remove_dir(&dir);
-    Ok(())
+    remove_files(&dir)
 }
 
 /// Install (or update) the service from this program and the modules
@@ -146,6 +157,10 @@ pub fn install() -> Result<(), String> {
         // no half-installed service
         let undone = uninstall();
         return Err(format!("{e}{}", undone.err().map_or(String::new(), |u| format!("\n(and undoing it: {u})"))));
+    }
+    // an earlier version's copy, unless that is this program
+    if let Some(old) = old_home().filter(|o| *o != dir && me.parent() != Some(o.as_path())) {
+        let _ = remove_files(&old);
     }
     Ok(())
 }

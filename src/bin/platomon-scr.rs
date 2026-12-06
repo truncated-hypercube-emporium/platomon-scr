@@ -1516,6 +1516,9 @@ mod win {
             for (i, &t) in drives.truncations().iter().enumerate() {
                 scene.aim_truncation(i, t);
             }
+            for (i, &e) in drives.expansions().iter().enumerate() {
+                scene.aim_expansion(i, e);
+            }
             if floor_sound && let Some(sh) = &sound {
                 scene.ground.hear(sh.loud, sh.place, dt);
             }

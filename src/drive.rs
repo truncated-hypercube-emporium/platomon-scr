@@ -1,9 +1,9 @@
 //! Per-solid inputs: which metric drives each solid's size, spin, colour,
-//! complexity (its shape), curvature and truncation, as the metric's value
+//! complexity (its shape), curvature, truncation and expansion, as the metric's value
 //! or as how much it changed over a period (delta).
 //!
 //! A solid is described by a [`Binding`], written
-//! `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]]`: `SHAPE` is
+//! `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION[|EXPANSION]]]`: `SHAPE` is
 //! a solid id or `auto`, each input a metric (`cpu`, `nic:Ethernet`, ...),
 //! `delta:METRIC` for its change, or `off`. `CURVATURE` is a value from -10
 //! to +10, alone (fixed) or as `VALUE@INPUT` (flat when the input is idle,
@@ -11,17 +11,20 @@
 //! idle, flat at half load, `VALUE` at full load). `TRUNCATION` is a factor
 //! from 0 to 1, alone (fixed), as `VALUE@INPUT` (none when idle, `VALUE` at
 //! full load) or `VALUE@INPUT@inv` (inverted: `VALUE` when idle, none at
-//! full load). `SIZE@explode` explodes the solid over the top tenth of its
-//! size range (its faces fly apart, 1.5 times its diameter at the top). [`Drives`] turns the metrics' channels into each solid's
-//! channel every frame.
+//! full load). `EXPANSION` is an input: as its load rises the solid's faces
+//! fly apart, whole when idle, as far as the Expansion radius at full load
+//! (the older `SIZE@explode` reads as the size input driving it too).
+//! [`Drives`] turns the metrics' channels into each solid's channel every
+//! frame.
 
 use std::collections::VecDeque;
 
 use crate::metrics::{Channel, Ema, MetricSpec, MetricsState, Reading, RollingPeak};
 use crate::scene::sdf::{CURVATURE_RANGE, SolidKind, TRUNCATION_RANGE};
 
-/// Inputs per solid: size, spin, colour, complexity, curvature, truncation.
-pub const INPUTS: usize = 6;
+/// Inputs per solid: size, spin, colour, complexity, curvature, truncation,
+/// expansion.
+pub const INPUTS: usize = 7;
 
 /// Most solids the Metrics dialog sets up.
 pub const MAX_SOLIDS: usize = 12;
@@ -50,10 +53,13 @@ pub enum Drive {
     Complexity,
     Curvature,
     Truncation,
+    /// How far its faces fly apart.
+    Expansion,
 }
 
 impl Drive {
-    pub const ALL: [Drive; INPUTS] = [Drive::Size, Drive::Spin, Drive::Color, Drive::Complexity, Drive::Curvature, Drive::Truncation];
+    pub const ALL: [Drive; INPUTS] =
+        [Drive::Size, Drive::Spin, Drive::Color, Drive::Complexity, Drive::Curvature, Drive::Truncation, Drive::Expansion];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -63,6 +69,7 @@ impl Drive {
             Drive::Complexity => "complexity",
             Drive::Curvature => "curvature",
             Drive::Truncation => "truncation",
+            Drive::Expansion => "expansion",
         }
     }
 
@@ -74,6 +81,7 @@ impl Drive {
             Drive::Complexity => "Complexity",
             Drive::Curvature => "Curvature",
             Drive::Truncation => "Truncation",
+            Drive::Expansion => "Expansion",
         }
     }
 
@@ -160,7 +168,8 @@ pub fn truncation_text(t: f32) -> String {
 /// The truncation field's inverted marker: `VALUE@INPUT@inv`.
 const INV: &str = "inv";
 
-/// The size field's explode marker: `SIZE@explode`.
+/// The size field's old explode marker, `SIZE@explode`: read as the size
+/// input driving expansion too.
 const EXPLODE: &str = "explode";
 
 /// A solid's truncation setting.
@@ -253,9 +262,6 @@ pub struct Binding {
     pub truncation: f32,
     /// The truncation input is inverted: the factor when idle, none at full load.
     pub trunc_invert: bool,
-    /// Over the top tenth of its size range the solid explodes
-    /// ([`crate::scene::burst_at`]).
-    pub explode: bool,
 }
 
 impl Eq for Binding {}
@@ -266,22 +272,21 @@ impl Binding {
         let i = Input::abs(metric);
         Self {
             solid: None,
-            inputs: [i.clone(), i.clone(), i, Input::OFF, Input::OFF, Input::OFF],
+            inputs: [i.clone(), i.clone(), i, Input::OFF, Input::OFF, Input::OFF, Input::OFF],
             curvature: 0.0,
             curve_both: false,
             truncation: 0.0,
             trunc_invert: false,
-            explode: false,
         }
     }
 
-    /// `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY|CURVATURE|TRUNCATION`; missing
-    /// spin and colour follow size, missing complexity is off, missing
-    /// curvature and truncation 0.
+    /// `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY|CURVATURE|TRUNCATION|EXPANSION`;
+    /// missing spin and colour follow size, missing complexity and
+    /// expansion are off, missing curvature and truncation 0.
     pub fn parse(s: &str) -> Result<Self, String> {
         let f: Vec<&str> = s.split('|').map(str::trim).collect();
-        if f.len() < 2 || f.len() > 7 {
-            return Err(format!("expected SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY|CURVATURE|TRUNCATION, got '{s}'"));
+        if f.len() < 2 || f.len() > 8 {
+            return Err(format!("expected SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY|CURVATURE|TRUNCATION|EXPANSION, got '{s}'"));
         }
         let solid = match f[0] {
             "" => None,
@@ -303,11 +308,13 @@ impl Binding {
             Some(v) => parse_truncation(v).map_err(|e| format!("'{s}': {e}"))?,
             None => (0.0, Input::OFF, false),
         };
-        let inputs = [size.clone(), at(2, &size)?, at(3, &size)?, at(4, &Input::OFF)?, curve_in, trunc_in];
+        // (the old explode marker: the size input expands it too)
+        let expansion = at(7, if explode { &size } else { &Input::OFF })?;
+        let inputs = [size.clone(), at(2, &size)?, at(3, &size)?, at(4, &Input::OFF)?, curve_in, trunc_in, expansion];
         if inputs.iter().all(|i| i.metric.is_none()) {
             return Err(format!("'{s}': a solid needs at least one input"));
         }
-        Ok(Self { solid, inputs, curvature, curve_both, truncation, trunc_invert, explode })
+        Ok(Self { solid, inputs, curvature, curve_both, truncation, trunc_invert })
     }
 
     /// Its curvature setting.
@@ -320,18 +327,17 @@ impl Binding {
         Trunc { value: self.truncation, invert: self.trunc_invert && self.inputs[5].metric.is_some() }
     }
 
-    /// The binding's text; the curvature and truncation fields only when
-    /// set (curvature `0` when only truncation is).
+    /// The binding's text; the curvature, truncation and expansion fields
+    /// only when set (curvature and truncation `0` when only a later one is).
     pub fn text(&self) -> String {
         let shape = self.solid.map_or("auto", |k| k.id());
-        let mut inputs: Vec<String> = self.inputs[..4].iter().map(Input::text).collect();
-        if self.explode {
-            inputs[0] = format!("{}@{EXPLODE}", inputs[0]);
-        }
+        let inputs: Vec<String> = self.inputs[..4].iter().map(Input::text).collect();
+        let expand = &self.inputs[6];
+        let expand_tail = if expand.metric.is_some() { format!("|{}", expand.text()) } else { String::new() };
         let trunc = &self.inputs[5];
         let trunc_tail = match (trunc.metric.is_some(), self.truncation != 0.0) {
-            (false, false) => String::new(),
-            (false, true) => format!("|{}", truncation_text(self.truncation)),
+            (false, false) if expand_tail.is_empty() => String::new(),
+            (false, _) => format!("|{}", truncation_text(self.truncation)),
             (true, _) => format!("|{}@{}{}", truncation_text(self.truncation), trunc.text(), if self.trunc_invert { "@inv" } else { "" }),
         };
         let curve = &self.inputs[4];
@@ -340,7 +346,7 @@ impl Binding {
             (false, _) => format!("|{}", curvature_text(self.curvature)),
             (true, _) => format!("|{}@{}{}", curvature_text(self.curvature), curve.text(), if self.curve_both { "@both" } else { "" }),
         };
-        format!("{shape}|{}{tail}{trunc_tail}", inputs.join("|"))
+        format!("{shape}|{}{tail}{trunc_tail}{expand_tail}", inputs.join("|"))
     }
 
     pub fn input(&self, d: Drive) -> &Input {
@@ -409,6 +415,8 @@ pub struct Drives {
     /// Each solid's truncation setting, and its truncation now.
     trunc_set: Vec<Trunc>,
     truncation: Vec<f32>,
+    /// Each solid's expansion now, 0 (whole) ..= 1 (as far as it flies).
+    expansion: Vec<f32>,
     /// Each solid's inputs (to match them up with a previous run's).
     inputs: Vec<[Input; INPUTS]>,
     /// Complexity: the shape each solid starts from (its index in the
@@ -462,6 +470,7 @@ impl Drives {
             curvature,
             trunc_set,
             truncation,
+            expansion: vec![0.0; n],
             inputs: solids.iter().map(|s| s.1.clone()).collect(),
             step: vec![0; n],
             base,
@@ -505,7 +514,7 @@ impl Drives {
                     _ => (c.available, now, c.activity),
                 };
             }
-            let [size, spin, color, cplx, curve, trunc] = vals;
+            let [size, spin, color, cplx, curve, trunc, expand] = vals;
             let on = |d: Drive, v: (bool, [f32; 3], f32)| links[d.index()].src.is_some() && v.0;
             self.channels[i] = Channel {
                 available: vals.iter().zip(Drive::ALL).any(|(&v, d)| on(d, v)),
@@ -529,6 +538,9 @@ impl Drives {
             } else {
                 self.trunc_set[i].value
             };
+            // expansion: its input's level (whole without one, or while it
+            // has no reading)
+            self.expansion[i] = if on(Drive::Expansion, expand) { expand.1[0].clamp(0.0, 1.0) } else { 0.0 };
             if on(Drive::Complexity, cplx) {
                 let steps = self.ladder.len() - 1 - self.base[i];
                 let target = cplx.1[0].clamp(0.0, 1.0) * steps as f32;
@@ -559,6 +571,12 @@ impl Drives {
     /// Each solid's truncation factor now, 0..=1.
     pub fn truncations(&self) -> &[f32] {
         &self.truncation
+    }
+
+    /// Each solid's expansion now: 0 (whole) ..= 1 (its faces as far out as
+    /// they fly).
+    pub fn expansions(&self) -> &[f32] {
+        &self.expansion
     }
 
     /// Carry on from `old` (the drives before a settings change): each
@@ -627,13 +645,20 @@ mod tests {
         assert!(Binding::parse("auto|fan").is_err());
         assert_eq!(Binding::parse("auto|cpu-temp|cpu:2|gpu-volt").unwrap().text(), "auto|cpu-temp|cpu:2|gpu-volt|off");
         assert_eq!(Input::parse("DELTA:gpu").unwrap().text(), "delta:gpu");
-        // exploding: marked on the size field, which spin and colour follow without it
-        let b = Binding::parse("cube|delta:cpu@explode").unwrap();
-        assert!(b.explode && b.inputs[1] == b.inputs[0] && b.inputs[0] == Input { metric: Some(spec("cpu")), delta: true });
-        assert_eq!(b.text(), "cube|delta:cpu@explode|delta:cpu|delta:cpu|off");
+        // expansion: the eighth field, an input (curvature and truncation
+        // written as 0 before it); the old explode marker on the size field
+        // reads as the size input expanding it too
+        let b = Binding::parse("cube|cpu|cpu|cpu|off|0|0|delta:gpu").unwrap();
+        assert_eq!(b.inputs[6], Input { metric: Some(spec("gpu")), delta: true });
+        assert_eq!(b.text(), "cube|cpu|cpu|cpu|off|0|0|delta:gpu");
         assert_eq!(Binding::parse(&b.text()).unwrap(), b);
-        assert!(!Binding::parse("cube|cpu").unwrap().explode);
+        let b = Binding::parse("cube|delta:cpu@explode").unwrap();
+        assert!(b.inputs[6] == b.inputs[0] && b.inputs[1] == b.inputs[0] && b.inputs[0] == Input { metric: Some(spec("cpu")), delta: true });
+        assert_eq!(b.text(), "cube|delta:cpu|delta:cpu|delta:cpu|off|0|0|delta:cpu");
+        assert_eq!(Binding::parse("cube|cpu").unwrap().inputs[6], Input::OFF);
+        assert_eq!(Binding::parse("auto|off|off|off|off|0|0|ram").unwrap().primary(), Some(&spec("ram")), "expansion alone is an input");
         assert!(Binding::parse("cube|cpu@boom").is_err());
+        assert!(Binding::parse("cube|cpu|cpu|cpu|off|0|0|cpu|x").is_err(), "nine fields");
         // curvature: fixed, or scaled by an input; only written when set
         let b = Binding::parse("auto|cpu|cpu|cpu|off|-6").unwrap();
         assert_eq!((b.curvature, b.inputs[4].clone()), (-6.0, Input::OFF));
@@ -691,7 +716,7 @@ mod tests {
         assert!(Binding::parse("auto|cpu|cpu|cpu|off|0|1.5").is_err());
         assert!(Binding::parse("auto|cpu|cpu|cpu|off|0|-0.1").is_err());
         assert!(Binding::parse("auto|cpu|cpu|cpu|off|0|0.5@inv").is_err(), "inverted needs an input");
-        assert!(Binding::parse("auto|cpu|cpu|cpu|off|0|0.5|x").is_err(), "eight fields");
+        assert!(Binding::parse("auto|cpu|cpu|cpu|off|0|0.5|fan").is_err(), "no such expansion input");
         assert_eq!((truncation_text(0.5), truncation_text(1.0), truncation_text(0.333)), ("0.5".to_string(), "1".to_string(), "0.33".to_string()));
         let solids = [
             (SolidKind::Cube, Binding::parse("cube|cpu|cpu|cpu|off|0|0.6").unwrap().inputs, Curve::FLAT, Trunc::fixed(0.6)),
@@ -719,6 +744,25 @@ mod tests {
         assert_eq!(m2.channel(0).level, level, "the metrics keep their smoothed values");
     }
 
+    #[test]
+    fn expansion_follows_its_input() {
+        let solids = [
+            (SolidKind::Cube, Binding::parse("cube|cpu").unwrap().inputs, Curve::FLAT, Trunc::NONE),
+            (SolidKind::Cube, Binding::parse("cube|ram|ram|ram|off|0|0|cpu").unwrap().inputs, Curve::FLAT, Trunc::NONE),
+            (SolidKind::Cube, Binding::parse("cube|cpu|cpu|cpu|off|0|0|gpu").unwrap().inputs, Curve::FLAT, Trunc::NONE),
+        ];
+        let mut d = Drives::new(&solids, 10.0);
+        assert_eq!(d.expansions(), [0.0, 0.0, 0.0], "whole until there is a reading");
+        let mut m = MetricsState::new(&Config::default(), d.sources());
+        let mut seq = 0;
+        run(&mut d, &mut m, &mut seq, 40.0, 20.0);
+        let e = d.expansions();
+        assert_eq!(e[0], 0.0, "no expansion input: whole");
+        assert!((e[1] - 0.4).abs() < 0.02, "40% load: 0.4: {}", e[1]);
+        assert_eq!(e[2], 0.0, "no GPU here in the test: whole");
+        run(&mut d, &mut m, &mut seq, 90.0, 20.0);
+        assert!((d.expansions()[1] - 0.9).abs() < 0.02, "and on up: {}", d.expansions()[1]);
+    }
     fn raw(seq: u64, cpu: f32) -> RawMetrics {
         RawMetrics { seq, elapsed: 0.25, cpu_total: Some(cpu), cpu_self: Some(0.0), mem_used: Some(4), mem_total: Some(8), ..RawMetrics::default() }
     }

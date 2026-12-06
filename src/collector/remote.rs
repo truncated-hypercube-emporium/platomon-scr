@@ -23,18 +23,25 @@ const STALE: Duration = Duration::from_secs(5);
 /// A daemon that doesn't stay up is started again no sooner than this.
 const RELAUNCH: Duration = Duration::from_secs(10);
 
-/// Start the user's daemon: the one in platomon's own folder, no other. It
-/// outlives platomon and exits by itself when nobody asks any more; but ends
-/// with a screensaver ([`super::end_daemon_with_us`]).
+const MISSING: &str = "platomond.exe is missing (it belongs in Program Files\\platomon\\sensors, or beside this program)";
+
+/// The daemon platomon starts: the one beside this program (as built), else
+/// the installed one in `Program Files\platomon\sensors`; no other.
+fn daemon_exe() -> Option<std::path::PathBuf> {
+    let beside = std::env::current_exe().ok().map(|e| e.with_file_name("platomond.exe"));
+    let installed = platomon_proto::place::sensors().map(|d| d.join("platomond.exe"));
+    beside.into_iter().chain(installed).find(|p| p.is_file())
+}
+
+/// Start the user's daemon ([`daemon_exe`]). It outlives platomon and exits
+/// by itself when nobody asks any more; but ends with a screensaver
+/// ([`super::end_daemon_with_us`]).
 fn start_daemon(name: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const INHERIT: u32 = 1;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("platomond.exe");
-    if !exe.is_file() {
-        return Err("platomond.exe is missing (it belongs beside this program)".into());
-    }
+    let exe = daemon_exe().ok_or(MISSING)?;
     let dir = exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     // whoever reads our output must not wait for the daemon to end too
     for which in [-10i32, -11, -12] {
@@ -197,9 +204,9 @@ pub(super) fn run(shared: Shared, stop: Stop, source: Source, interval: Duration
                 }
             }
             // (why it is missing stays the reason while it is)
-            let missing = launch && launched.is_some() && std::env::current_exe().is_ok_and(|e| !e.with_file_name("platomond.exe").is_file());
+            let missing = launch && launched.is_some() && daemon_exe().is_none();
             if missing && opened.is_err() {
-                trouble = Some("platomond.exe is missing (it belongs beside this program)".into());
+                trouble = Some(MISSING.into());
             }
             link = opened.ok();
             if let Ok(mut s) = source.lock() {
